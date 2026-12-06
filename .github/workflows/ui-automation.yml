@@ -116,11 +116,13 @@ jobs:
           for _ in $(seq 1 50); do xdpyinfo -display :99 >/dev/null 2>&1 && break; sleep 0.2; done
           xdpyinfo -display :99 >/dev/null
           openbox &
-          for _ in $(seq 1 50); do xprop -root _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1 && break; sleep 0.2; done
-          # The bare read is the assertion, not the loop above it: a window manager
+          # xprop exits 0 with "no such atom on any window" while the property is
+          # still missing, so its exit status says nothing: look for the window id.
+          for _ in $(seq 1 50); do xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' && break; sleep 0.2; done
+          # This read is the assertion, not the loop above it: a window manager
           # that never came up must fail the job here rather than let every probe
           # quietly assert against the undecorated fallback.
-          xprop -root _NET_SUPPORTING_WM_CHECK
+          xprop -root _NET_SUPPORTING_WM_CHECK | grep 'window id'
 
           failed=()
           for probe in scripts/automation_*.py; do

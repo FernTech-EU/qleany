@@ -195,7 +195,7 @@ def main():
         # US-GEN-04: the text filter.
         search = next(
             n for n in tree.nodes(session)
-            if n.get("role") == "TextInput" and (n.get("bounds", {}).get("x") or 0) > 353
+            if n.get("role") == "SearchInput" and (n.get("bounds", {}).get("x") or 0) > 353
         )
         session.tools.set_value(node=search["id"], value="zzzz-no-such-file")
         session.settle(**SETTLE)
@@ -209,7 +209,7 @@ def main():
         )
         search = next(
             n for n in tree.nodes(session)
-            if n.get("role") == "TextInput" and (n.get("bounds", {}).get("x") or 0) > 353
+            if n.get("role") == "SearchInput" and (n.get("bounds", {}).get("x") or 0) > 353
         )
         session.tools.set_value(node=search["id"], value="Cargo")
         session.settle(**SETTLE)

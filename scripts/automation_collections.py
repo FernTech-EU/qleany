@@ -24,8 +24,13 @@ def reorder(session, report, path, column, collection, title):
     source, target = visible[0], visible[2]
     report.check([n['label'] for n in visible[:3]] == before[:3], f'{title}: initial order')
     b = target['bounds']
-    session.tools.drag_node(node=source['id'], to_x=b['x'] + b['width'] * 0.4,
-                            to_y=b['y'] + b['height'] - 3)
+    # A short list can clip its third row, and a drop below the list's own edge
+    # lands nowhere. Stay inside the list: the point is still in the row's lower
+    # half, which is what drops after it.
+    bottom = min([b['y'] + b['height']] + [
+        l['y'] + l['height'] for l in (n.get('bounds') for n in tree.nodes(session) if n.get('role') == 'ListBox')
+        if l and l['x'] <= b['x'] < l['x'] + l['width'] and l['y'] <= b['y'] < l['y'] + l['height']])
+    session.tools.drag_node(node=source['id'], to_x=b['x'] + b['width'] * 0.4, to_y=bottom - 3)
     expected = before[1:3] + before[:1] + before[3:]
     report.check(wait(session, lambda: labels(session, column)[:3] == expected[:3]),
                  f'{title}: pointer drag changes order')
