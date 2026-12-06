@@ -209,9 +209,17 @@ impl CheckViewModel {
 
         let me = self.clone();
         let tick = ctx.frame_tick();
+        let quiet_wake = wake.clone();
         ctx.effect(&tick, move |_| {
             if me.settle.tick() {
                 me.run();
+            } else if me.settle.is_pending() {
+                // The burst is still in flight and the check runs on the first
+                // quiet tick after it. The tick fires only on a frame somebody
+                // asked for, and the event's own wake paid for this one, so ask
+                // for the next: without it the check waits for an unrelated
+                // frame, such as a caret blink, and a checkbox edit has none.
+                quiet_wake.set(Some(std::time::Instant::now()));
             }
         });
 
