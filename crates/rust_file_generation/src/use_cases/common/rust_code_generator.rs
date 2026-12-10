@@ -340,7 +340,8 @@ pub(crate) fn generate_code_with_snapshot(snapshot: &GenerationSnapshot) -> Resu
     Ok(code)
 }
 
-/// Removes the spaces and tabs at the end of every line.
+/// Removes the spaces and tabs at the end of every line, and nothing else:
+/// each line keeps the ending it had, `\n` or `\r\n`.
 ///
 /// A template's `{% if %}` lines render as indentation with nothing after it.
 /// rustfmt removes those, except inside an expression it gives up on, such as a
@@ -351,13 +352,15 @@ pub(crate) fn generate_code_with_snapshot(snapshot: &GenerationSnapshot) -> Resu
 fn strip_trailing_whitespace(code: &str) -> String {
     let mut out = String::with_capacity(code.len());
     for line in code.split_inclusive('\n') {
-        let (body, newline) = match line.strip_suffix('\n') {
-            Some(body) => (body, "\n"),
-            None => (line, ""),
+        let (body, ending) = if let Some(body) = line.strip_suffix("\r\n") {
+            (body, "\r\n")
+        } else if let Some(body) = line.strip_suffix('\n') {
+            (body, "\n")
+        } else {
+            (line, "")
         };
-        let body = body.strip_suffix('\r').unwrap_or(body);
         out.push_str(body.trim_end_matches([' ', '\t']));
-        out.push_str(newline);
+        out.push_str(ending);
     }
     out
 }

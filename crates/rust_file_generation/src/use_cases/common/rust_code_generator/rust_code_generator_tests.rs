@@ -1685,9 +1685,16 @@ fn rendered_rust_has_no_trailing_whitespace() {
 #[test]
 fn strip_trailing_whitespace_keeps_line_endings_and_content() {
     assert_eq!(
-        super::strip_trailing_whitespace("fn a() {  \n    \n\tb(); \t\r\n}"),
+        super::strip_trailing_whitespace("fn a() {  \n    \n\tb(); \t\n}"),
         "fn a() {\n\n\tb();\n}"
     );
+    // A CRLF line keeps its CRLF, a LF line its LF, in the same text.
+    assert_eq!(
+        super::strip_trailing_whitespace("a  \r\n\t\r\nb \nc\r\n"),
+        "a\r\n\r\nb\nc\r\n"
+    );
+    // No final newline is added or removed.
+    assert_eq!(super::strip_trailing_whitespace("x \r\ny  "), "x\r\ny");
     assert_eq!(super::strip_trailing_whitespace(""), "");
     assert_eq!(super::strip_trailing_whitespace("x\n"), "x\n");
 }
