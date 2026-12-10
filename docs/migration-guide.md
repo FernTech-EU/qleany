@@ -94,6 +94,26 @@ expose at all.
 | cancelled | `Ok(None)` | `Err`, downcasts to `OperationError::Cancelled` |
 | unknown id | `Ok(None)` | `Err`, downcasts to `OperationError::NotFound(id)` |
 
+A result that `store_operation_result()` is given while the operation still
+runs (a partial result) is returned at once as `Ok(Some(dto))`, as it always
+was. What changes for it is the end: once the operation has failed or been
+cancelled the getter returns that error, where it used to keep returning the
+partial result. `get_operation_result()` still returns it.
+
+An answer other than "still running" is final. A cancellation and the end of
+the worker are now settled under one lock, so exactly one of them decides:
+
+- If `cancel_operation()` comes first, the operation is `Cancelled` for good,
+  whatever it goes on to return, and no result is stored. The worker used to be
+  able to overwrite `Cancelled` with `Completed` or `Failed`, and store a result,
+  after a caller had been told the operation was cancelled.
+- If the operation ends first, `cancel_operation()` changes nothing and emits
+  no `LongOperationEvent::Cancelled`; it used to emit one for an operation that
+  had completed. It still returns `true`, which says the id is known.
+- The final event (`Completed`, `Failed`, `Cancelled`) is sent after the status
+  is written, so a listener that asks for the result on receiving it gets it.
+  It used to be sent just before, and could be answered "still running".
+
 `common::long_operation` gains the `OperationError` enum and
 `LongOperationManager::get_operation_outcome()`, which the typed getters call;
 `frontend::commands::long_operation_commands` gains `get_operation_outcome()`.

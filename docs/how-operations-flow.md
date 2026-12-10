@@ -230,7 +230,7 @@ get_[use_case_name]_result(id)   → returns the output DTO
 
 In Rust the result getter returns `Ok(None)` while the operation runs and an error once it has failed or been cancelled, so polling it is enough to learn how the operation ended.
 
-To cancel, call `cancel_operation(id)` on the long operation manager.
+To cancel, call `cancel_operation(id)` on the long operation manager. The cancellation and the end of the operation are settled under one lock: if the cancellation comes first the operation is cancelled for good, whatever it returns afterwards, and stores no result; if the operation has already ended, cancelling it changes nothing and emits no event. Either way, an answer other than "still running" is final.
 
 ### C++/Qt
 
@@ -638,7 +638,7 @@ event_hub.send_event(Event {
 });
 ```
 
-On failure, no result is stored, and the controller's `get_*_result()` returns the failure: an `Err` that downcasts to `common::long_operation::OperationError::Failed(reason)`. A cancelled operation returns `OperationError::Cancelled`, and an id the manager does not track `OperationError::NotFound`. `Ok(None)` is left with one meaning, "still running", so a caller may poll `get_*_result()` alone. The error message is also available through `get_operation_status()` and through the event's JSON payload.
+On failure, no result is stored, and the controller's `get_*_result()` returns the failure: an `Err` that downcasts to `common::long_operation::OperationError::Failed(reason)`. A cancelled operation returns `OperationError::Cancelled`, and an id the manager does not track `OperationError::NotFound`. `Ok(None)` is left with one meaning, "still running", so a caller may poll `get_*_result()` alone. (A result handed to `store_operation_result()` while the operation runs is returned as `Ok(Some(..))` until the operation ends.) The error message is also available through `get_operation_status()` and through the event's JSON payload.
 
 `LongOperationManager::get_operation_result()`, the untyped getter, still returns `None` for all of these; `get_operation_outcome()` is its pollable counterpart, and what the typed getters call.
 
