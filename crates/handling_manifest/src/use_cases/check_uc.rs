@@ -337,6 +337,11 @@ pub const WARNING_RULES: &[Rule] = &[
         severity: "warning",
         description: "A transient entity should not be undoable or heritage-only: its rows are not saved, so they have no place in an undo history, and the flag is not inherited",
     },
+    Rule {
+        id: "W08",
+        severity: "warning",
+        description: "A DTO enum variant references a name declared both as an entity enum and, with other values, as an enum of its feature's DTOs: the feature's enum is the one used",
+    },
 ];
 
 // Rust reserved keywords (2024 edition) + reserved for future use
@@ -1780,6 +1785,9 @@ impl CheckUseCase {
             let mut dto_names_per_feature: HashMap<&str, HashSet<String>> = HashMap::new();
             // A feature's DTO enums share one module (Rust) or header (C++).
             let mut dto_enums_per_feature: HashMap<&str, EnumDefinitions> = HashMap::new();
+            // The enum names DTO enum variants reference, for W08:
+            // (feature, referenced name, where, variant).
+            let mut dto_variant_references: Vec<(&str, String, String, String)> = Vec::new();
 
             for uc in &use_cases {
                 let dto_ids: Vec<EntityId> =
@@ -1917,6 +1925,28 @@ impl CheckUseCase {
                                             has_cpp_target,
                                             &mut critical_errors,
                                         );
+                                        for parsed in vals.iter().filter_map(|v| {
+                                            enum_variant_parser::parse_enum_variant(v).ok()
+                                        }) {
+                                            for reference in
+                                                enum_variant_parser::collect_references(&parsed)
+                                            {
+                                                let entry = (
+                                                    feature_name,
+                                                    reference,
+                                                    format!(
+                                                        "DTO '{}', field '{}'",
+                                                        dto.name, df.name
+                                                    ),
+                                                    parsed.name.clone(),
+                                                );
+                                                // A variant may name one enum
+                                                // several times.
+                                                if !dto_variant_references.contains(&entry) {
+                                                    dto_variant_references.push(entry);
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1927,6 +1957,32 @@ impl CheckUseCase {
                             uc.name, dto_id
                         ));
                     }
+                }
+            }
+
+            // W08 — a name declared both as an entity enum and as an enum of
+            // the referencing feature's DTOs means the feature's enum: it is
+            // the nearer of the two, declared in the module the variant is
+            // generated in. With the same values on both sides nobody can
+            // tell; with other values the author may have meant the other.
+            for (feature_name, reference, location, variant) in &dto_variant_references {
+                let Some((entity_values, entity_location)) = entity_enums.first.get(reference)
+                else {
+                    continue;
+                };
+                let Some((dto_values, dto_location)) = dto_enums_per_feature
+                    .get(feature_name)
+                    .and_then(|enums| enums.first.get(reference))
+                else {
+                    continue;
+                };
+                if entity_values != dto_values {
+                    warnings.push(format!(
+                        "{}: enum variant '{}' references '{}', which is both an entity enum \
+                         ({}) and, with other values, an enum of the DTOs of feature '{}' ({}); \
+                         the feature's enum is the one used",
+                        location, variant, reference, entity_location, feature_name, dto_location
+                    ));
                 }
             }
         }

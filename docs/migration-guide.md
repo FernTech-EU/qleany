@@ -65,6 +65,25 @@ An entity enum variant naming a DTO enum was already refused; the message now
 says why (`common` does not depend on the feature crates) instead of "unknown
 type". A manifest that generated compiling code is not affected.
 
+### New warning: W08, a variant naming an enum declared on both sides
+
+A name declared both as an entity enum and as an enum of a feature's DTOs
+stands, in a variant of that feature's DTOs, for the feature's enum: the nearer
+of the two, generated in the module the variant itself is generated in. An
+entity enum variant cannot name a DTO enum (C45), so there it is the entity
+enum. This was how the generators behaved; it is now stated in the
+[manifest reference](manifest-reference.md#complex-enum-variants-rust-only).
+
+With the same values on both sides nobody can tell the two apart and the check
+says nothing. With other values the check warns:
+
+> **W08**: A DTO enum variant references a name declared both as an entity enum
+> and, with other values, as an enum of its feature's DTOs: the feature's enum
+> is the one used
+
+Nothing changes in the generated code. If the entity's enum was meant, rename
+the feature's.
+
 ### New check: C51, two mobile bridge types with one name
 
 The bridge names what it mirrors by gluing names together: an entity enum `E`

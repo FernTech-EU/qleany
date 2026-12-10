@@ -334,6 +334,8 @@ For inner types you can use:
 
   A feature's DTO enums live in the feature's own module, so another feature cannot name them, and neither can an entity. To use the same enum in two features, declare it in a DTO of each (each feature generates its own) or make it an entity enum.
 
+  One name may be declared both as an entity enum and as an enum of a feature's DTOs; they are two enums, each generated in its own module. A variant of that feature's DTOs naming it then means the feature's enum, the nearer one. A variant of an entity enum means the entity enum, the only one it can reach. If the two declare different values, the check warns about each DTO variant that names it (**W08**), since the entity's may have been meant.
+
 Only available when the manifest language is `rust`. The check command will tell you if you try to use them with a C++ target.
 
 If you enabled the mobile bridge (iOS/Android), these work too. UniFFI's `#[derive(uniffi::Enum)]` handles tuple and struct variants natively, generating proper Swift/Kotlin bindings. Keep in mind that UniFFI copies enums by value across FFI, so avoid putting large data in variants if performance matters.

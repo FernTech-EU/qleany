@@ -172,3 +172,94 @@ fn a_name_nothing_declares_is_an_unknown_type() {
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].contains("references unknown type 'NoSuchType'"));
 }
+
+/// The warnings about a variant naming an enum declared on both sides.
+fn shadow_warnings(f: &Fixture) -> Vec<String> {
+    controller::check(&f.db, &f.hub)
+        .unwrap()
+        .warnings
+        .into_iter()
+        .filter(|w| w.contains("is both an entity enum"))
+        .collect()
+}
+
+/// Gives the DTO enum `enum_name` of project_management other values, in
+/// every DTO field declaring it (rule C50 wants them equal).
+fn set_dto_enum_values(manifest: &mut Value, enum_name: &str, values: &[&str]) {
+    for dto in ["CreateProjectDto", "ProjectStatsResultDto"] {
+        for field in dto_fields(manifest, dto)
+            .iter_mut()
+            .filter(|f| f["enum_name"].as_str() == Some(enum_name))
+        {
+            field["enum_values"] = values.iter().map(|v| Value::from(*v)).collect();
+        }
+    }
+}
+
+#[test]
+fn the_shadowing_rule_is_listed() {
+    assert!(
+        controller::get_check_rules()
+            .iter()
+            .any(|rule| rule.id == "W08" && rule.severity == "warning")
+    );
+}
+
+/// A name declared as an entity enum and as an enum of the feature's DTOs
+/// means the feature's enum in a variant of that feature. The example does
+/// it: `ProjectStatus` is declared by the `Project` entity and by
+/// project_management's DTOs, and `ProjectChange` names it. With the same
+/// values on both sides there is nothing to tell.
+#[test]
+fn a_name_declared_on_both_sides_with_the_same_values_is_accepted_silently() {
+    let f = Fixture::new(|_| {});
+    let report = controller::check(&f.db, &f.hub).unwrap();
+    assert!(
+        report.critical_errors.is_empty(),
+        "{:?}",
+        report.critical_errors
+    );
+    assert_eq!(shadow_warnings(&f), Vec::<String>::new());
+}
+
+/// With other values the reference still means the feature's enum, and the
+/// check says so: the author may have meant the entity's.
+#[test]
+fn a_name_declared_on_both_sides_with_other_values_is_reported() {
+    let f = Fixture::new(|m| set_dto_enum_values(m, "ProjectStatus", &["Draft", "Final"]));
+    let report = controller::check(&f.db, &f.hub).unwrap();
+    assert!(
+        report.critical_errors.is_empty(),
+        "{:?}",
+        report.critical_errors
+    );
+    let entity = "Entity 'Project', field 'status'";
+    let dto = "Feature 'project_management', DTO 'CreateProjectDto', field 'initial_status'";
+    let warning = |variant: &str| {
+        format!(
+            "DTO 'ProjectStatsResultDto', field 'last_change': enum variant '{variant}' \
+             references 'ProjectStatus', which is both an entity enum ({entity}) and, with \
+             other values, an enum of the DTOs of feature 'project_management' ({dto}); the \
+             feature's enum is the one used"
+        )
+    };
+    assert_eq!(
+        shadow_warnings(&f),
+        vec![warning("StatusMoved"), warning("Reviewed")]
+    );
+}
+
+/// Two enums of one name with other values are not a problem in themselves:
+/// each is generated in its own module. Only a reference is worth a word.
+#[test]
+fn a_name_declared_on_both_sides_that_no_variant_names_is_not_reported() {
+    // TaskDifficulty: an entity enum, and an enum of ProjectStatsResultDto.
+    let f = Fixture::new(|m| set_dto_enum_values(m, "TaskDifficulty", &["Low", "High"]));
+    let report = controller::check(&f.db, &f.hub).unwrap();
+    assert!(
+        report.critical_errors.is_empty(),
+        "{:?}",
+        report.critical_errors
+    );
+    assert_eq!(shadow_warnings(&f), Vec::<String>::new());
+}
