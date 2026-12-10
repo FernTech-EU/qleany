@@ -334,7 +334,32 @@ pub(crate) fn generate_code_with_snapshot(snapshot: &GenerationSnapshot) -> Resu
         ));
     };
 
+    if snapshot.file.inner.name.ends_with(".rs") {
+        return Ok(strip_trailing_whitespace(&code));
+    }
     Ok(code)
+}
+
+/// Removes the spaces and tabs at the end of every line.
+///
+/// A template's `{% if %}` lines render as indentation with nothing after it.
+/// rustfmt removes those, except inside an expression it gives up on, such as a
+/// call whose path is wider than the line limit: there it leaves the blank
+/// line as it is and reports "left behind trailing whitespace", on every later
+/// `cargo fmt` of the generated project too. Rendered Rust therefore never
+/// carries any.
+fn strip_trailing_whitespace(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    for line in code.split_inclusive('\n') {
+        let (body, newline) = match line.strip_suffix('\n') {
+            Some(body) => (body, "\n"),
+            None => (line, ""),
+        };
+        let body = body.strip_suffix('\r').unwrap_or(body);
+        out.push_str(body.trim_end_matches([' ', '\t']));
+        out.push_str(newline);
+    }
+    out
 }
 
 /// Build parsed variant VMs from raw enum_values strings.

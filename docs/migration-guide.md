@@ -8,6 +8,18 @@ This document covers breaking changes between manifest schema versions and how t
 
 **Qleany version**: unreleased
 
+The manifest schema remains **v6**.
+
+### Fixed: trailing whitespace left in generated Rust
+
+A template's conditional lines render as indentation with nothing after it.
+rustfmt removes those, except inside an expression it cannot format, which in
+the mobile bridge is every call whose path is wider than the line limit
+(`update_<entity>_with_relationships_multi` for a non-undoable entity with a
+long name). Generation printed `left behind trailing whitespace`, and
+`cargo fmt` refused the file afterwards. Rendered `.rs` files no longer end a
+line with a space or a tab. Regenerate the affected file; no other file changes.
+
 ---
 
 ## v2.0.2 to v2.1.0: Shared enum names, and Teksilo 0.29

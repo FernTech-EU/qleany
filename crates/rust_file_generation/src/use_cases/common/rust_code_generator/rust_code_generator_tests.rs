@@ -1644,3 +1644,42 @@ fn entity_table_checks_ownership_through_the_junction_index() {
     );
     assert_is_valid_rust(&code, "common_entity_table");
 }
+
+/// rustfmt leaves a whitespace-only line alone inside an expression it cannot
+/// format, and then refuses the file ("left behind trailing whitespace"). The
+/// per-entity bridge module had one in every call whose path is wider than the
+/// line limit, where the `stack_id` argument of an undoable entity would be.
+#[test]
+fn rendered_rust_has_no_trailing_whitespace() {
+    let mut file = junction_model_file(
+        "thing_commands.rs",
+        "mobile_bridge_entity_commands",
+        Some(2),
+    );
+    file.relative_path = "mobile_bridge/src/".into();
+    file.group = "mobile_bridge".into();
+    let snap = junction_model_snapshot(file);
+    let code = super::generate_code_with_snapshot(&snap).expect("render the bridge module");
+
+    assert!(code.contains("pub fn update_thing_with_relationships_multi("));
+    for (number, line) in code.lines().enumerate() {
+        assert_eq!(
+            line.trim_end_matches([' ', '\t', '\r']),
+            line.trim_end_matches('\r'),
+            "line {} of the rendered module ends in whitespace",
+            number + 1
+        );
+    }
+}
+
+/// Only Rust sources are stripped: two trailing spaces are a line break in
+/// Markdown, so a README keeps its text as the template wrote it.
+#[test]
+fn strip_trailing_whitespace_keeps_line_endings_and_content() {
+    assert_eq!(
+        super::strip_trailing_whitespace("fn a() {  \n    \n\tb(); \t\r\n}"),
+        "fn a() {\n\n\tb();\n}"
+    );
+    assert_eq!(super::strip_trailing_whitespace(""), "");
+    assert_eq!(super::strip_trailing_whitespace("x\n"), "x\n");
+}
