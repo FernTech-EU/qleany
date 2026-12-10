@@ -1,5 +1,5 @@
 schema:
-  version: 6
+  version: 7
 global:
   language: cpp-qt
   application_name: FullCppQtApp

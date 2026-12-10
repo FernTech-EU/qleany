@@ -16,7 +16,7 @@ Real-world manifests you can reference:
 
 ```yaml
 schema:
-  version: 6
+  version: 7
 
 global:
   language: cpp-qt          # rust, cpp-qt
@@ -69,7 +69,7 @@ entities:
 
 ```yaml
 schema:
-  version: 6
+  version: 7
 
 global:
   language: cpp-qt

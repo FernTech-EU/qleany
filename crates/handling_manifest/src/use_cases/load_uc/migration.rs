@@ -31,6 +31,9 @@ pub fn migrate_to_current(value: &mut Value) -> Result<()> {
     if version <= 5 {
         migrate_v5_to_v6(value);
     }
+    if version <= 6 {
+        migrate_v6_to_v7(value);
+    }
 
     Ok(())
 }
@@ -64,6 +67,14 @@ fn migrate_v4_to_v5(value: &mut Value) {
 fn migrate_v5_to_v6(value: &mut Value) {
     if let Some(schema) = value.get_mut("schema").and_then(|s| s.as_object_mut()) {
         schema.insert("version".to_string(), Value::Number(6.into()));
+    }
+}
+
+/// Migrate a v6 manifest to v7: additive change (`transient` on entities),
+/// just bump version.
+fn migrate_v6_to_v7(value: &mut Value) {
+    if let Some(schema) = value.get_mut("schema").and_then(|s| s.as_object_mut()) {
+        schema.insert("version".to_string(), Value::Number(7.into()));
     }
 }
 
@@ -199,10 +210,31 @@ mod tests {
         assert_eq!(value["schema"]["version"], CURRENT_SCHEMA_VERSION);
     }
 
+    /// v7 adds the optional `transient` entity key: a v6 manifest needs no
+    /// edit, and one that already uses the key keeps it.
     #[test]
-    fn test_v6_passes_through() {
+    fn test_migrate_v6_to_v7() {
         let mut value = json!({
             "schema": { "version": 6 },
+            "global": { "language": "rust", "application_name": "Test", "organisation": { "name": "Test", "domain": "test.com" }, "prefix_path": "" },
+            "entities": [
+                { "name": "Hit", "transient": true, "fields": [] },
+                { "name": "Note", "fields": [] }
+            ],
+            "features": [],
+            "ui": {}
+        });
+
+        migrate_to_current(&mut value).unwrap();
+        assert_eq!(value["schema"]["version"], CURRENT_SCHEMA_VERSION);
+        assert_eq!(value["entities"][0]["transient"], true);
+        assert!(value["entities"][1].get("transient").is_none());
+    }
+
+    #[test]
+    fn test_v7_passes_through() {
+        let mut value = json!({
+            "schema": { "version": 7 },
             "global": { "language": "rust", "application_name": "Test", "organisation": { "name": "Test", "domain": "test.com" }, "prefix_path": "" },
             "entities": [],
             "features": [

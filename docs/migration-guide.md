@@ -8,7 +8,14 @@ This document covers breaking changes between manifest schema versions and how t
 
 **Qleany version**: unreleased
 
-The manifest schema remains **v6**.
+The manifest schema goes to **v7**, for the new `transient` entity option. The
+change is additive, so an existing manifest needs no edit: `qleany` migrates a
+v6 manifest in memory on load, whether or not it already uses the key, and
+writes the new version the next time it saves.
+
+A manifest saved at v7 is rejected by Qleany 2.1.0 and older with *"Manifest
+schema version 7 is newer than supported version 6"*. Keep a v6 copy if an
+older generator still has to read it.
 
 ### Fixed: trailing whitespace left in generated Rust
 
@@ -195,9 +202,14 @@ the decision is taken on the whole event:
   relationship updates; it had no `data`. Regenerate
   `common/src/direct_access/*/*_repository.rs` to get it.
 
+- The option is optional and defaults to `false`: a manifest that does not use
+  it generates the same `is_mutation()` as before. It is what takes the schema
+  to **v7**, as `is_list` took it to v5 and `rust_teksilo` to v6: an older
+  Qleany then says the manifest is newer than it supports, where it would
+  otherwise fail schema validation on a key it does not know.
 - New warning **W07**: a transient entity should be neither `undoable` (an undo
   history is made of edits to saved data) nor `only_for_heritage` (the flag is
-  not inherited).
+  not inherited). An entity that is both gets both warnings.
 - The manifest editor has a **Transient** checkbox on the entity form, and
   `qleany show entity` and `qleany list entities --format json` report the flag.
 - To adopt it, add `transient: true` to the entities concerned and regenerate

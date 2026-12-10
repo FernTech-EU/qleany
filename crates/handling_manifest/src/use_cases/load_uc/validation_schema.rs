@@ -9,8 +9,8 @@ pub fn json_validation_schema() -> serde_json::Value {
                 "properties": {
                     "version": {
                         "type": "integer",
-                        "minimum": 6,
-                        "maximum": 6
+                        "minimum": 7,
+                        "maximum": 7
                     }
                 },
                 "required": ["version"],

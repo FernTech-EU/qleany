@@ -1,6 +1,6 @@
 ---
 schema:
-  version: 6
+  version: 7
 global:
   language: {{ language }}
   application_name: {{ application_name }}
