@@ -167,11 +167,21 @@ In the mobile bridge, `<feature>_get_<use_case>_result` fails with
 from the `...ResultAsync` wrappers, Swift throws the matching `MobileError`
 cases. `reason` is the operation's own message.
 
-The bridge calls the frontend getter once, then reads the operation's status
-from the long operation manager and lets it decide, so it does not depend on
-the getter reporting failures: a bridge regenerated alone over backend crates
-from Qleany 2.1.0 or older gives the same five answers. Regenerating those
-crates is then needed only for the Rust-side getters and `OperationError`.
+The bridge asks the frontend getter, then reads the operation's status from the
+long operation manager and lets the status decide; the getter's answer is used
+only for an operation that completed. So it does not depend on what the getter
+reports: a bridge regenerated alone over backend crates from Qleany 2.1.0 or
+older gives the same five answers, and does not return the partial result those
+getters hand over for an operation that still runs, failed or was cancelled.
+When the getter said "not yet" and the status then says "completed", the getter
+is asked once more, so one call never answers "still running" for an operation
+that had ended when it returned.
+
+One thing a bridge cannot do over those older crates: their manager forgets an
+operation in `cleanup_finished_operations()`. After that call, a failed or
+cancelled operation is `OperationNotFound`, or, if it had stored a partial
+result, is answered with that result. Regenerating `common/src/long_operation.rs`
+removes both. The bridge itself never calls the cleanup.
 
 A long operation with no output DTO made the bridge fail to compile, since
 UniFFI cannot lower `Option<()>`. Its bridge result method now returns `bool`,
