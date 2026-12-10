@@ -193,9 +193,74 @@ fn test_result_of_a_cancelled_operation_is_cancelled() {
         Some(OperationStatus::Cancelled)
     );
     assert_eq!(lo::get_operation_result(&ctx, &id), None);
+    // One final event, and nothing after it. The cancellation used to be
+    // announced twice, by the call and by the worker, with the progress this
+    // use case reports on its way out in between.
     let kinds = long_operation_events(&events);
-    assert!(kinds.contains(&LongOperationEvent::Cancelled), "{kinds:?}");
+    assert_eq!(
+        kinds.iter().filter(|kind| **kind == LongOperationEvent::Cancelled).count(),
+        1,
+        "{kinds:?}"
+    );
+    assert_eq!(kinds.last(), Some(&LongOperationEvent::Cancelled), "{kinds:?}");
     assert!(!kinds.contains(&LongOperationEvent::Completed), "{kinds:?}");
+
+    ctx.shutdown();
+}
+
+/// A result the operation stores for itself while it runs is a partial
+/// result: the typed getter never returns it as the operation's result, and
+/// how the operation ended is the same answer after the cleanup that drops
+/// its handle. A stored string without a handle used to be read there as a
+/// completed operation.
+#[test]
+fn test_a_partial_result_is_never_the_result_of_the_operation() {
+    let ctx = AppContext::new();
+    let partial = ExportResultDto {
+        data: "half of it".to_string(),
+        ..Default::default()
+    };
+    let store_partial = |id: &str| {
+        lock_or_recover(&ctx.long_operation_manager)
+            .store_operation_result(id, partial.clone())
+            .unwrap()
+    };
+    let outcome = |id: &str| {
+        pm::get_export_project_data_result(&ctx, id)
+            .map_err(|err| err.downcast_ref::<OperationError>().cloned())
+    };
+
+    // Cancelled with a partial result stored.
+    let cancelled = pm::export_project_data(&ctx, &export("wait")).unwrap();
+    store_partial(&cancelled);
+    assert_eq!(outcome(&cancelled), Ok(None));
+    assert!(lo::cancel_operation(&ctx, &cancelled));
+    wait_until_finished(&ctx, &cancelled);
+
+    // Failed with a partial result stored: the use case fails at once, so
+    // the partial result is stored first, under the id it will be given.
+    lock_or_recover(&ctx.long_operation_manager)
+        .store_operation_result("op_2", partial.clone())
+        .unwrap();
+    let failed = pm::export_project_data(&ctx, &export("fail")).unwrap();
+    assert_eq!(failed, "op_2");
+    wait_until_finished(&ctx, &failed);
+
+    for _ in 0..2 {
+        assert_eq!(outcome(&cancelled), Err(Some(OperationError::Cancelled)));
+        assert_eq!(
+            outcome(&failed),
+            Err(Some(OperationError::Failed("disk full".to_string())))
+        );
+        assert_eq!(
+            lo::get_operation_status(&ctx, &failed),
+            Some(OperationStatus::Failed("disk full".to_string()))
+        );
+        // The partial result is still there for who asks for the string.
+        assert!(lo::get_operation_result(&ctx, &cancelled).is_some());
+        lo::cleanup_finished_operations(&ctx);
+        assert!(lo::list_operations(&ctx).is_empty());
+    }
 
     ctx.shutdown();
 }

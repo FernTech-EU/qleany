@@ -638,9 +638,11 @@ event_hub.send_event(Event {
 });
 ```
 
-On failure, no result is stored, and the controller's `get_*_result()` returns the failure: an `Err` that downcasts to `common::long_operation::OperationError::Failed(reason)`. A cancelled operation returns `OperationError::Cancelled`, and an id the manager does not track `OperationError::NotFound`. `Ok(None)` is left with one meaning, "still running", so a caller may poll `get_*_result()` alone. (A result handed to `store_operation_result()` while the operation runs is returned as `Ok(Some(..))` until the operation ends.) The error message is also available through `get_operation_status()` and through the event's JSON payload.
+On failure, no result is stored, and the controller's `get_*_result()` returns the failure: an `Err` that downcasts to `common::long_operation::OperationError::Failed(reason)`. A cancelled operation returns `OperationError::Cancelled`, and an id that was never issued `OperationError::NotFound`. `Ok(None)` is left with one meaning, "still running", and `Ok(Some(..))` with one, "completed", so a caller may poll `get_*_result()` alone, and the answer of an operation that has ended does not change, `cleanup_finished_operations()` included. An operation whose result cannot be serialized has failed. A result handed to `store_operation_result()` while the operation runs is a partial result: the typed getters never return it. The error message is also available through `get_operation_status()` and through the event's JSON payload.
 
-`LongOperationManager::get_operation_result()`, the untyped getter, still returns `None` for all of these; `get_operation_outcome()` is its pollable counterpart, and what the typed getters call.
+`LongOperationManager::get_operation_result()`, the untyped getter, returns the string last stored for the id: the result of a completed operation, or a partial result, which is kept when the operation fails or is cancelled. It says nothing about how the operation ended; `get_operation_outcome()` is its pollable counterpart, and what the typed getters call.
+
+Each operation sends one final event (`Completed`, `Failed` or `Cancelled`), after its status and result are written, and no `Progress` event after it. A cancellation is announced by `cancel_operation()`; the worker that notices it later sends nothing.
 
 ### Summary
 

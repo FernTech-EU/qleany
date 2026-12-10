@@ -101,25 +101,57 @@ expose at all.
 | cancelled | `Ok(None)` | `Err`, downcasts to `OperationError::Cancelled` |
 | unknown id | `Ok(None)` | `Err`, downcasts to `OperationError::NotFound(id)` |
 
-A result that `store_operation_result()` is given while the operation still
-runs (a partial result) is returned at once as `Ok(Some(dto))`, as it always
-was. What changes for it is the end: once the operation has failed or been
-cancelled the getter returns that error, where it used to keep returning the
-partial result. `get_operation_result()` still returns it.
+`Ok(Some(dto))` means "completed" and nothing else. A result that
+`store_operation_result()` is given while the operation still runs (a partial
+result) used to be returned by the typed getter as if it were the operation's
+result: while it ran, after it had failed or been cancelled, and for good. It
+is not returned by the typed getters any more, at any time. It is still stored,
+it is kept when the operation fails or is cancelled, and
+`get_operation_result()`, the untyped getter, returns it; that getter says
+nothing about how the operation ended. Code that showed a partial result by
+polling the typed getter reads `get_operation_result()` instead and
+deserializes the string itself. `store_operation_result()` returns an error for
+an operation that has completed, whose result it would replace.
 
-An answer other than "still running" is final. A cancellation and the end of
-the worker are now settled under one lock, so exactly one of them decides:
+An answer other than "still running" is final, for as long as the application
+runs. The manager now keeps how every operation ended:
+`cleanup_finished_operations()` drops the handles (the operation is no longer
+listed and its progress is gone) and `get_operation_status()`,
+`get_operation_outcome()` and the typed getters go on answering. They used to
+forget a failed or cancelled operation there, and report one that had stored a
+partial result as completed. `OperationError::NotFound` is therefore an id
+that was never issued. The record of an operation is its id and its status, and
+it is not pruned, like its result string.
+
+A cancellation and the end of the worker are settled under one lock, so
+exactly one of them decides:
 
 - If `cancel_operation()` comes first, the operation is `Cancelled` for good,
-  whatever it goes on to return, and no result is stored. The worker used to be
-  able to overwrite `Cancelled` with `Completed` or `Failed`, and store a result,
-  after a caller had been told the operation was cancelled.
+  whatever it goes on to return, and its result is not stored. The worker used
+  to be able to overwrite `Cancelled` with `Completed` or `Failed`, and store a
+  result, after a caller had been told the operation was cancelled.
 - If the operation ends first, `cancel_operation()` changes nothing and emits
   no `LongOperationEvent::Cancelled`; it used to emit one for an operation that
   had completed. It still returns `true`, which says the id is known.
-- The final event (`Completed`, `Failed`, `Cancelled`) is sent after the status
-  is written, so a listener that asks for the result on receiving it gets it.
-  It used to be sent just before, and could be answered "still running".
+- An operation whose result cannot be serialized has failed: its status is
+  `Failed` with the serializer's message and it sends `Failed`. It used to be
+  `Completed`, send `Completed`, and have no result to give.
+- A panic in the worker outside the use case's own code (while the result is
+  serialized, say) is a failure too. It used to kill the worker thread and
+  leave the operation `Running`, and its waiters asleep, for good.
+
+Each operation sends one final event (`Completed`, `Failed` or `Cancelled`),
+and no `Progress` after it:
+
+- A cancelled operation used to send `Cancelled` twice, once from
+  `cancel_operation()` and once from the worker when it noticed, with the
+  progress it reported in between. It is sent once now, by
+  `cancel_operation()`.
+- Progress an operation reports after it has been settled is still stored, and
+  `get_operation_progress()` returns it; no event is sent for it.
+- The final event is sent after the status and the result are written, so a
+  listener that asks for the result on receiving it gets it. It used to be sent
+  just before, and could be answered "still running".
 
 `common::long_operation` gains the `OperationError` enum and
 `LongOperationManager::get_operation_outcome()`, which the typed getters call;

@@ -137,15 +137,15 @@ pub enum OperationStatus {
 /// `anyhow::Error`: recover it with `err.downcast_ref::<OperationError>()`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OperationError {
-    /// The operation returned an error or panicked; this is its message.
+    /// The operation returned an error or panicked, or its result could not
+    /// be serialized; this is the message.
     #[error("operation failed: {0}")]
     Failed(String),
     /// The operation was cancelled before it ended, whatever it went on to
     /// do or return afterwards.
     #[error("operation cancelled")]
     Cancelled,
-    /// No operation of this id is tracked: it never existed, or it ended
-    /// without a result and `cleanup_finished_operations` dropped it since.
+    /// No operation of this id was ever started.
     #[error("unknown operation: {0}")]
     NotFound(String),
 }
@@ -179,12 +179,9 @@ pub trait LongOperation: Send + 'static {
 
 // Trait for operation handles (type-erased)
 trait OperationHandleTrait: Send {
-    fn get_status(&self) -> OperationStatus;
     fn get_progress(&self) -> OperationProgress;
-    /// `true` if this call cancelled the operation, `false` if it had
-    /// already ended.
-    fn cancel(&self) -> bool;
-    fn is_finished(&self) -> bool;
+    /// Ask the operation to stop at its next checkpoint.
+    fn request_stop(&self);
 }
 
 /// Lock a mutex, recovering from poisoning by returning the inner value — and
@@ -309,40 +306,132 @@ impl std::fmt::Debug for OperationCompletion {
 
 // Concrete handle implementation
 struct OperationHandle {
-    status: Arc<Mutex<OperationStatus>>,
     progress: Arc<Mutex<OperationProgress>>,
     cancel_flag: Arc<AtomicBool>,
     _join_handle: thread::JoinHandle<()>,
 }
 
 impl OperationHandleTrait for OperationHandle {
-    fn get_status(&self) -> OperationStatus {
-        lock_or_recover(&self.status).clone()
-    }
-
     fn get_progress(&self) -> OperationProgress {
         lock_or_recover(&self.progress).clone()
     }
 
-    fn cancel(&self) -> bool {
-        // The status lock is what decides between this call and the worker
-        // settling the operation: whoever takes it first while the status is
-        // `Running` writes the final status, and the other one keeps it.
-        let mut status = lock_or_recover(&self.status);
-        if matches!(*status, OperationStatus::Running) {
-            self.cancel_flag.store(true, Ordering::Relaxed);
-            *status = OperationStatus::Cancelled;
-            true
-        } else {
-            false
-        }
+    fn request_stop(&self) {
+        self.cancel_flag.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The status of every operation this manager has started, by id.
+///
+/// One lock for all of them, and the only place a status is written. An
+/// operation leaves `Running` exactly once, through [`settle`](Self::settle),
+/// called by its worker when it ends and by `cancel_operation`: whichever
+/// comes first decides, and the other finds the operation settled. What
+/// belongs to that moment is done under the same lock: the result of a
+/// completed operation is stored, and the one final event is sent. Progress
+/// events are sent under it too, and only while the operation runs, so none
+/// follows the final event.
+///
+/// A status is never removed: how an operation ended stays known for the life
+/// of the manager, after `cleanup_finished_operations` as before it.
+struct OperationStatuses {
+    by_id: Mutex<HashMap<String, OperationStatus>>,
+    results: Arc<Mutex<HashMap<String, String>>>,
+    event_hub: Mutex<Option<Arc<EventHub>>>,
+}
+
+impl OperationStatuses {
+    fn get(&self, id: &str) -> Option<OperationStatus> {
+        lock_or_recover(&self.by_id).get(id).cloned()
     }
 
-    fn is_finished(&self) -> bool {
-        matches!(
-            self.get_status(),
-            OperationStatus::Completed | OperationStatus::Cancelled | OperationStatus::Failed(_)
-        )
+    fn is_running(&self, id: &str) -> bool {
+        matches!(self.get(id), Some(OperationStatus::Running))
+    }
+
+    /// Move `id` from `Running` to `outcome` and announce it; `false`, and
+    /// nothing done, if the operation has already ended or is unknown.
+    ///
+    /// `result` is the serialized result of an operation that completed.
+    fn settle(&self, id: &str, outcome: OperationStatus, result: Option<String>) -> bool {
+        debug_assert!(!matches!(outcome, OperationStatus::Running));
+        let mut by_id = lock_or_recover(&self.by_id);
+        match by_id.get_mut(id) {
+            Some(status) if matches!(*status, OperationStatus::Running) => {
+                // The status first: whatever follows, the operation has ended.
+                *status = outcome.clone();
+            }
+            _ => return false,
+        }
+        if let Some(result) = result {
+            lock_or_recover(&self.results).insert(id.to_string(), result);
+        }
+        if let Some(event_hub) = lock_or_recover(&self.event_hub).as_ref() {
+            let (event, data) = match &outcome {
+                OperationStatus::Failed(err) => (
+                    LongOperationEvent::Failed,
+                    serde_json::json!({"id": id, "error": err}),
+                ),
+                OperationStatus::Cancelled => {
+                    (LongOperationEvent::Cancelled, serde_json::json!({"id": id}))
+                }
+                OperationStatus::Completed | OperationStatus::Running => {
+                    (LongOperationEvent::Completed, serde_json::json!({"id": id}))
+                }
+            };
+            event_hub.send_event(Event {
+                origin: Origin::LongOperation(event),
+                ids: vec![],
+                data: Some(data.to_string()),
+            });
+        }
+        true
+    }
+
+    /// Send a progress event, unless the operation has ended.
+    fn announce_progress(&self, id: &str, progress: &OperationProgress) {
+        let by_id = lock_or_recover(&self.by_id);
+        if !matches!(by_id.get(id), Some(OperationStatus::Running)) {
+            return;
+        }
+        if let Some(event_hub) = lock_or_recover(&self.event_hub).as_ref() {
+            let payload = serde_json::json!({
+                "id": id,
+                "percentage": progress.percentage,
+                "message": progress.message,
+            })
+            .to_string();
+            event_hub.send_event(Event {
+                origin: Origin::LongOperation(LongOperationEvent::Progress),
+                ids: vec![],
+                data: Some(payload),
+            });
+        }
+    }
+}
+
+/// Held by a worker for as long as it runs. Whatever makes the worker end,
+/// a panic outside the operation's own code included, the operation does not
+/// stay `Running` and the threads waiting for it are woken.
+struct WorkerGuard {
+    id: String,
+    statuses: Arc<OperationStatuses>,
+    completion: Arc<OperationCompletion>,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        self.statuses.settle(
+            &self.id,
+            OperationStatus::Failed(
+                "the operation's worker ended without reporting an outcome".to_string(),
+            ),
+            None,
+        );
+        // Publish completion **last** — after the result is stored, the final
+        // status written and the event emitted — so any thread woken by this
+        // observes a fully-settled operation.
+        self.completion.mark_finished(&self.id);
     }
 }
 
@@ -351,6 +440,9 @@ pub struct LongOperationManager {
     operations: Arc<Mutex<HashMap<String, Box<dyn OperationHandleTrait>>>>,
     next_id: Arc<Mutex<u64>>,
     results: Arc<Mutex<HashMap<String, String>>>, // Store serialized results
+    /// How every operation started here stands, or ended. See
+    /// [`OperationStatuses`].
+    statuses: Arc<OperationStatuses>,
     event_hub: Option<Arc<EventHub>>,
     /// Signalled by each worker as it ends; lets callers block until an
     /// operation finishes rather than polling. See [`OperationCompletion`].
@@ -375,10 +467,16 @@ impl std::fmt::Debug for LongOperationManager {
 
 impl LongOperationManager {
     pub fn new() -> Self {
+        let results = Arc::new(Mutex::new(HashMap::new()));
         Self {
             operations: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(Mutex::new(0)),
-            results: Arc::new(Mutex::new(HashMap::new())),
+            statuses: Arc::new(OperationStatuses {
+                by_id: Mutex::new(HashMap::new()),
+                results: Arc::clone(&results),
+                event_hub: Mutex::new(None),
+            }),
+            results,
             event_hub: None,
             completion: Arc::new(OperationCompletion::new()),
         }
@@ -387,6 +485,7 @@ impl LongOperationManager {
     /// Inject the event hub to allow sending long operation related events
     pub fn set_event_hub(&mut self, event_hub: &Arc<EventHub>) {
         self.event_hub = Some(Arc::clone(event_hub));
+        *lock_or_recover(&self.statuses.event_hub) = Some(Arc::clone(event_hub));
     }
 
     /// Start a new long operation and return its ID
@@ -406,121 +505,76 @@ impl LongOperationManager {
             });
         }
 
-        let status = Arc::new(Mutex::new(OperationStatus::Running));
         let progress = Arc::new(Mutex::new(OperationProgress::new(0.0, None)));
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
-        let status_clone = status.clone();
+        lock_or_recover(&self.statuses.by_id).insert(id.clone(), OperationStatus::Running);
+
         let progress_clone = progress.clone();
         let cancel_flag_clone = cancel_flag.clone();
-        let results_clone = self.results.clone();
         let id_clone = id.clone();
-        let event_hub_opt = self.event_hub.clone();
+        let statuses = self.statuses.clone();
         let completion_clone = self.completion.clone();
 
         let join_handle = thread::spawn(move || {
+            // Dropped when this closure ends, however it ends: it settles the
+            // operation if nothing below did, and publishes completion.
+            let _guard = WorkerGuard {
+                id: id_clone.clone(),
+                statuses: statuses.clone(),
+                completion: completion_clone,
+            };
+
             let progress_callback = {
                 let progress = progress_clone.clone();
-                let event_hub_opt = event_hub_opt.clone();
+                let statuses = statuses.clone();
                 let id_for_cb = id_clone.clone();
                 Box::new(move |prog: OperationProgress| {
                     *lock_or_recover(&progress) = prog.clone();
-                    if let Some(event_hub) = &event_hub_opt {
-                        let payload = serde_json::json!({
-                            "id": id_for_cb,
-                            "percentage": prog.percentage,
-                            "message": prog.message,
-                        }).to_string();
-                        event_hub.send_event(Event {
-                            origin: Origin::LongOperation(LongOperationEvent::Progress),
-                            ids: vec![],
-                            data: Some(payload),
-                        });
-                    }
+                    statuses.announce_progress(&id_for_cb, &prog);
                 }) as Box<dyn Fn(OperationProgress) + Send>
             };
 
-            // Catch a panic in the operation body so a background failure is
-            // reported as `Failed` (with the panic message) instead of leaving
-            // the operation stuck at `Running` and the thread silently dead.
-            let operation_result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                || operation.execute(progress_callback, cancel_flag_clone.clone()),
-            )) {
-                Ok(result) => result,
-                Err(payload) => {
-                    let msg = payload
-                        .downcast_ref::<&str>()
-                        .map(|s| s.to_string())
-                        .or_else(|| payload.downcast_ref::<String>().cloned())
-                        .unwrap_or_else(|| "operation panicked".to_string());
-                    Err(anyhow::anyhow!("operation panicked: {msg}"))
-                }
-            };
-
-            // Serialized before the status lock is taken: a result can be
-            // large, and `cancel()` waits on that lock.
-            let outcome: std::result::Result<Option<String>, String> = match &operation_result {
-                Ok(result) => Ok(serde_json::to_string(result).ok()),
-                Err(e) => Err(e.to_string()),
-            };
-
-            // Settle the operation. `cancel()` writes `Cancelled` under this
-            // same lock, and only over `Running`, so exactly one of the two
-            // writes the final status: once a caller has been told `Cancelled`
-            // it stays cancelled, with no result stored, whatever the
-            // operation returned; and a cancellation that arrives after this
-            // block changes nothing. The result is stored under the lock too,
-            // so a status of `Completed` means the result is there to read.
-            let final_status = {
-                let mut status = lock_or_recover(&status_clone);
-                if matches!(*status, OperationStatus::Running) {
-                    *status = match outcome {
-                        Ok(serialized) => {
-                            if let Some(serialized) = serialized {
-                                lock_or_recover(&results_clone)
-                                    .insert(id_clone.clone(), serialized);
-                            }
-                            OperationStatus::Completed
-                        }
-                        Err(reason) => OperationStatus::Failed(reason),
-                    };
-                }
-                status.clone()
-            };
-
-            // Emit the final event, after the status it reports is written: a
-            // listener that reacts to it by asking for the outcome finds it.
-            if let Some(event_hub) = &event_hub_opt {
-                let (event, data) = match &final_status {
-                    OperationStatus::Completed => (
-                        LongOperationEvent::Completed,
-                        serde_json::json!({"id": id_clone}).to_string(),
-                    ),
-                    OperationStatus::Cancelled => (
-                        LongOperationEvent::Cancelled,
-                        serde_json::json!({"id": id_clone}).to_string(),
-                    ),
-                    OperationStatus::Failed(err) => (
-                        LongOperationEvent::Failed,
-                        serde_json::json!({"id": id_clone, "error": err}).to_string(),
-                    ),
-                    OperationStatus::Running => (
-                        LongOperationEvent::Progress,
-                        serde_json::json!({"id": id_clone}).to_string(),
-                    ),
+            // Run the operation and serialize what it returns. A panic in
+            // either is caught, so a background failure is reported as
+            // `Failed` (with the panic message) instead of leaving the
+            // operation stuck at `Running` and the thread silently dead. A
+            // result that cannot be serialized is a failure too: there would
+            // be nothing to hand to whoever asks for it.
+            let outcome: std::result::Result<String, String> =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    operation
+                        .execute(progress_callback, cancel_flag_clone.clone())
+                        .map_err(|e| e.to_string())
+                        .and_then(|result| {
+                            serde_json::to_string(&result).map_err(|e| {
+                                format!("the operation's result could not be serialized: {e}")
+                            })
+                        })
+                })) {
+                    Ok(outcome) => outcome,
+                    Err(payload) => {
+                        let msg = payload
+                            .downcast_ref::<&str>()
+                            .map(|s| s.to_string())
+                            .or_else(|| payload.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "operation panicked".to_string());
+                        Err(format!("operation panicked: {msg}"))
+                    }
                 };
-                event_hub.send_event(Event { origin: Origin::LongOperation(event), ids: vec![], data: Some(data) });
-            }
 
-            // Publish completion **last** — after the result is stored, the
-            // final status written and the event emitted — so any thread woken
-            // by this observes a fully-settled operation rather than racing the
-            // bookkeeping that follows it.
-            completion_clone.mark_finished(&id_clone);
+            // Settle the operation, unless `cancel_operation` already has:
+            // then it stays cancelled, with no result stored, whatever the
+            // operation returned, and nothing more is announced.
+            match outcome {
+                Ok(serialized) => {
+                    statuses.settle(&id_clone, OperationStatus::Completed, Some(serialized))
+                }
+                Err(reason) => statuses.settle(&id_clone, OperationStatus::Failed(reason), None),
+            };
         });
 
         let handle = OperationHandle {
-            status,
             progress,
             cancel_flag,
             _join_handle: join_handle,
@@ -532,10 +586,13 @@ impl LongOperationManager {
         id
     }
 
-    /// Get the status of an operation
+    /// Get the status of an operation, or `None` for an id that was never
+    /// issued.
+    ///
+    /// A status other than `Running` is final, and stays known after
+    /// [`cleanup_finished_operations`](Self::cleanup_finished_operations).
     pub fn get_operation_status(&self, id: &str) -> Option<OperationStatus> {
-        let operations = lock_or_recover(&self.operations);
-        operations.get(id).map(|handle| handle.get_status())
+        self.statuses.get(id)
     }
 
     /// Get the progress of an operation
@@ -546,26 +603,23 @@ impl LongOperationManager {
 
     /// Cancel an operation.
     ///
-    /// Returns `true` if the operation is tracked, `false` for an unknown id.
-    /// `true` does not say the operation was cancelled: one that has already
-    /// completed or failed keeps that status, and no `Cancelled` event is
-    /// emitted for it. Ask [`get_operation_status`](Self::get_operation_status)
-    /// or [`get_operation_outcome`](Self::get_operation_outcome), whose answer
+    /// Returns `true` if the operation is tracked, `false` for an unknown id
+    /// or one that was cleaned up. `true` does not say the operation was
+    /// cancelled: one that has already completed or failed keeps that status,
+    /// and no `Cancelled` event is emitted for it. Ask
+    /// [`get_operation_status`](Self::get_operation_status) or
+    /// [`get_operation_outcome`](Self::get_operation_outcome), whose answer
     /// is final once it is no longer "running".
+    ///
+    /// An operation that is cancelled is so from this call on: the
+    /// `Cancelled` event is sent here, once, and it is the last event of the
+    /// operation. Its code is asked to stop through its cancel flag and may
+    /// run on for a while; what it reports or returns meanwhile is dropped.
     pub fn cancel_operation(&self, id: &str) -> bool {
         let operations = lock_or_recover(&self.operations);
         if let Some(handle) = operations.get(id) {
-            // Emit the cancelled event at once, without waiting for the
-            // worker to notice, and only if this call did cancel.
-            if handle.cancel()
-                && let Some(event_hub) = &self.event_hub
-            {
-                let payload = serde_json::json!({"id": id}).to_string();
-                event_hub.send_event(Event {
-                    origin: Origin::LongOperation(LongOperationEvent::Cancelled),
-                    ids: vec![],
-                    data: Some(payload),
-                });
+            if self.statuses.settle(id, OperationStatus::Cancelled, None) {
+                handle.request_stop();
             }
             true
         } else {
@@ -573,16 +627,21 @@ impl LongOperationManager {
         }
     }
 
-    /// Check if an operation is finished
+    /// Check if an operation is finished; `None` if it is not tracked.
     pub fn is_operation_finished(&self, id: &str) -> Option<bool> {
         let operations = lock_or_recover(&self.operations);
-        operations.get(id).map(|handle| handle.is_finished())
+        operations.get(id).map(|_| !self.statuses.is_running(id))
     }
 
-    /// Remove finished operations from memory
+    /// Remove finished operations from memory: their handle and progress.
+    ///
+    /// How each one ended stays known: `get_operation_status` and
+    /// `get_operation_outcome` answer for it as before. It is no longer
+    /// listed, and `get_operation_progress`, `is_operation_finished` and
+    /// `cancel_operation` treat it as unknown.
     pub fn cleanup_finished_operations(&self) {
         let mut operations = lock_or_recover(&self.operations);
-        operations.retain(|_, handle| !handle.is_finished());
+        operations.retain(|id, _| self.statuses.is_running(id));
     }
 
     /// Get list of all operation IDs
@@ -596,60 +655,79 @@ impl LongOperationManager {
         let operations = lock_or_recover(&self.operations);
         operations
             .iter()
-            .map(|(id, handle)| (id.clone(), handle.get_status(), handle.get_progress()))
+            .filter_map(|(id, handle)| {
+                Some((id.clone(), self.statuses.get(id)?, handle.get_progress()))
+            })
             .collect()
     }
     
-    /// Store an operation result
+    /// Store a result for an operation while it runs: a partial result.
+    ///
+    /// [`get_operation_result`](Self::get_operation_result) returns it. The
+    /// result of an operation that completes is stored by the manager and
+    /// replaces it; if the operation fails or is cancelled it stays, as what
+    /// the operation had produced. It is never taken for the result of a
+    /// completed operation: `get_operation_outcome` and the typed getters
+    /// return a result only once the status is `Completed`.
     pub fn store_operation_result<T: serde::Serialize>(&self, id: &str, result: T) -> Result<()> {
         let serialized = serde_json::to_string(&result)?;
-        let mut results = lock_or_recover(&self.results);
-        results.insert(id.to_string(), serialized);
+        // Under the status lock, so that it cannot land after the result of
+        // an operation that is completing and replace it.
+        let by_id = lock_or_recover(&self.statuses.by_id);
+        if matches!(by_id.get(id), Some(OperationStatus::Completed)) {
+            return Err(anyhow::anyhow!(
+                "operation {id} has completed: its result is not replaced"
+            ));
+        }
+        lock_or_recover(&self.results).insert(id.to_string(), serialized);
         Ok(())
     }
-    
-    /// Get an operation result
+
+    /// The string last stored for an operation: the result of a completed
+    /// one, or what [`store_operation_result`](Self::store_operation_result)
+    /// was given.
     ///
-    /// `None` does not mean "not yet": a failed or cancelled operation never
-    /// stores a result. To poll, use [`get_operation_outcome`](Self::get_operation_outcome).
+    /// It does not say how the operation ended: `None` is not "not yet" (a
+    /// failed or cancelled operation stores nothing), and `Some` is not
+    /// "completed" (a partial result outlives a failure). To poll, use
+    /// [`get_operation_outcome`](Self::get_operation_outcome).
     pub fn get_operation_result(&self, id: &str) -> Option<String> {
         let results = lock_or_recover(&self.results);
         results.get(id).cloned()
     }
 
-    /// What an operation has produced so far, in a form a caller can poll:
+    /// How an operation stands, in a form a caller can poll:
     ///
-    /// - `Ok(None)`: still running, with nothing stored yet. Nothing else
-    ///   returns `Ok(None)`.
-    /// - `Ok(Some(json))`: the serialized result. It is the result of a
-    ///   completed operation, or what [`store_operation_result`](Self::store_operation_result)
-    ///   was last given for one that is still running (a partial result).
-    /// - `Err(OperationError::Failed(reason))`: it returned an error or panicked.
+    /// - `Ok(None)`: still running. Nothing else returns `Ok(None)`.
+    /// - `Ok(Some(json))`: completed; its serialized result. Nothing else
+    ///   returns `Ok(Some(..))`: a partial result stored while the operation
+    ///   runs is not returned here.
+    /// - `Err(OperationError::Failed(reason))`: it returned an error, it
+    ///   panicked, or its result could not be serialized.
     /// - `Err(OperationError::Cancelled)`: it was cancelled before it ended.
-    /// - `Err(OperationError::NotFound(id))`: no such operation is tracked.
+    /// - `Err(OperationError::NotFound(id))`: no operation of this id was
+    ///   ever started.
     ///
-    /// An answer other than "running" is final: a later call gives the same
-    /// one, until [`cleanup_finished_operations`](Self::cleanup_finished_operations)
-    /// drops the operation. The result of a completed operation outlives that
-    /// cleanup; the reason of a failed one does not.
+    /// An answer other than "running" is final: every later call gives the
+    /// same one, [`cleanup_finished_operations`](Self::cleanup_finished_operations)
+    /// or not.
     pub fn get_operation_outcome(&self, id: &str) -> Result<Option<String>, OperationError> {
-        // The status is read before the result. A worker stores its result
-        // and leaves `Running` under one lock, so a status of `Completed` read
-        // here means the result is already stored.
-        match self.get_operation_status(id) {
-            Some(OperationStatus::Running) => Ok(self.get_operation_result(id)),
-            Some(OperationStatus::Failed(reason)) => Err(OperationError::Failed(reason)),
+        // One lock for the status and the result: an operation is settled,
+        // and the result of a completed one stored, under it.
+        let by_id = lock_or_recover(&self.statuses.by_id);
+        match by_id.get(id) {
+            Some(OperationStatus::Running) => Ok(None),
+            Some(OperationStatus::Failed(reason)) => Err(OperationError::Failed(reason.clone())),
             Some(OperationStatus::Cancelled) => Err(OperationError::Cancelled),
-            Some(OperationStatus::Completed) => match self.get_operation_result(id) {
-                Some(result) => Ok(Some(result)),
-                None => Err(OperationError::Failed(
-                    "the operation completed but its result could not be serialized".to_string(),
-                )),
-            },
-            None => match self.get_operation_result(id) {
-                Some(result) => Ok(Some(result)),
-                None => Err(OperationError::NotFound(id.to_string())),
-            },
+            Some(OperationStatus::Completed) => {
+                match lock_or_recover(&self.results).get(id).cloned() {
+                    Some(result) => Ok(Some(result)),
+                    None => Err(OperationError::Failed(
+                        "the operation completed but its result is missing".to_string(),
+                    )),
+                }
+            }
+            None => Err(OperationError::NotFound(id.to_string())),
         }
     }
 
@@ -980,11 +1058,10 @@ mod tests {
             manager.get_operation_outcome(&op_id),
             Err(OperationError::Cancelled)
         );
-        let events = long_operation_events(&events);
-        assert!(events.contains(&LongOperationEvent::Cancelled), "{events:?}");
-        assert!(
-            !events.contains(&LongOperationEvent::Completed),
-            "a cancelled operation announced its completion: {events:?}"
+        assert_eq!(
+            long_operation_events(&events),
+            vec![LongOperationEvent::Started, LongOperationEvent::Cancelled],
+            "a cancelled operation announces its cancellation, once, and nothing else"
         );
     }
 
@@ -1045,39 +1122,258 @@ mod tests {
         );
     }
 
-    /// A result stored while the operation runs (a partial result) is
-    /// returned at once, as `get_operation_result` always did; the status
-    /// decides only once the operation has ended.
+    /// A result stored while the operation runs is a partial result. The
+    /// outcome, which the typed getters return, never takes it for the
+    /// operation's result: not while it runs, not once it has been cancelled,
+    /// and not after the cleanup that drops the handle, where a stored string
+    /// without a handle used to be read as a completed operation.
     #[test]
-    fn a_result_stored_while_running_is_returned_until_the_operation_ends() {
+    fn a_partial_result_is_never_reported_as_the_result() {
         let manager = LongOperationManager::new();
         let op_id = manager.start_operation(FileProcessingOperation {
             _file_path: "/tmp/test".to_string(),
             total_files: 5,
         });
-        assert_eq!(manager.get_operation_outcome(&op_id), Ok(None));
 
         manager.store_operation_result(&op_id, "so far").unwrap();
+        assert_eq!(manager.get_operation_outcome(&op_id), Ok(None));
+        // It is there for who asks for it by that name.
         assert_eq!(
-            manager.get_operation_outcome(&op_id),
-            Ok(Some("\"so far\"".to_string()))
+            manager.get_operation_result(&op_id),
+            Some("\"so far\"".to_string())
         );
 
         manager.cancel_operation(&op_id);
-        assert_eq!(
-            manager.get_operation_outcome(&op_id),
-            Err(OperationError::Cancelled)
-        );
-        // The partial result is still there for who wants it.
+        assert!(manager.wait_for_operation(&op_id, Some(Duration::from_secs(5))));
+        for _ in 0..2 {
+            assert_eq!(
+                manager.get_operation_outcome(&op_id),
+                Err(OperationError::Cancelled)
+            );
+            assert_eq!(
+                manager.get_operation_status(&op_id),
+                Some(OperationStatus::Cancelled)
+            );
+            manager.cleanup_finished_operations();
+        }
         assert_eq!(
             manager.get_operation_result(&op_id),
             Some("\"so far\"".to_string())
         );
     }
 
-    /// The result of a completed operation survives the cleanup that drops its
-    /// handle; an id that was never issued, or a failure that was cleaned up, is
-    /// reported as unknown instead of as "still running".
+    /// Stores a partial result under its own id, then fails.
+    pub struct PartialThenFailing {
+        store: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl LongOperation for PartialThenFailing {
+        type Output = u32;
+
+        fn execute(
+            &self,
+            _progress_callback: Box<dyn Fn(OperationProgress) + Send>,
+            _cancel_flag: Arc<AtomicBool>,
+        ) -> Result<Self::Output> {
+            if let Some(store) = lock_or_recover(&self.store).take() {
+                store();
+            }
+            Err(anyhow!("disk full"))
+        }
+    }
+
+    /// The same for a failure: it stays a failure after the cleanup.
+    #[test]
+    fn a_failure_stays_a_failure_after_cleanup_with_a_partial_result_stored() {
+        let manager = Arc::new(LongOperationManager::new());
+        // Ids are issued in sequence, so the first operation is `op_1`.
+        let store = {
+            let manager = Arc::clone(&manager);
+            Box::new(move || manager.store_operation_result("op_1", 3_u32).unwrap())
+                as Box<dyn FnOnce() + Send>
+        };
+        let op_id = manager.start_operation(PartialThenFailing {
+            store: Mutex::new(Some(store)),
+        });
+        assert_eq!(op_id, "op_1");
+        assert!(manager.wait_for_operation(&op_id, Some(Duration::from_secs(5))));
+        assert_eq!(manager.get_operation_result(&op_id), Some("3".to_string()));
+
+        let failed = Err(OperationError::Failed("disk full".to_string()));
+        assert_eq!(manager.get_operation_outcome(&op_id), failed);
+        manager.cleanup_finished_operations();
+        assert_eq!(
+            manager.get_operation_outcome(&op_id),
+            failed,
+            "a failed operation turned into a completed one once cleaned up"
+        );
+    }
+
+    /// Completes with a value `serde_json` refuses: a map whose keys are not
+    /// strings.
+    pub struct RefusedResultOperation;
+
+    impl LongOperation for RefusedResultOperation {
+        type Output = std::collections::BTreeMap<(u8, u8), u8>;
+
+        fn execute(
+            &self,
+            _progress_callback: Box<dyn Fn(OperationProgress) + Send>,
+            _cancel_flag: Arc<AtomicBool>,
+        ) -> Result<Self::Output> {
+            Ok(std::collections::BTreeMap::from([((1, 2), 3)]))
+        }
+    }
+
+    /// An operation whose result cannot be serialized has failed: it used to
+    /// be `Completed`, announce `Completed`, and hand over whatever partial
+    /// result was stored, or nothing, forever.
+    #[test]
+    fn a_result_that_cannot_be_serialized_is_a_failure() {
+        let event_hub = Arc::new(EventHub::new());
+        let events = event_hub.subscribe_receiver();
+        let mut manager = LongOperationManager::new();
+        manager.set_event_hub(&event_hub);
+
+        let op_id = manager.start_operation(RefusedResultOperation);
+        assert!(manager.wait_for_operation(&op_id, Some(Duration::from_secs(5))));
+
+        match manager.get_operation_outcome(&op_id) {
+            Err(OperationError::Failed(reason)) => assert!(
+                reason.contains("could not be serialized") && reason.contains("key must be a string"),
+                "unexpected reason: {reason}"
+            ),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+        let events = long_operation_events(&events);
+        assert_eq!(
+            events,
+            vec![LongOperationEvent::Started, LongOperationEvent::Failed]
+        );
+    }
+
+    pub struct PanicsWhenSerialized;
+
+    impl serde::Serialize for PanicsWhenSerialized {
+        fn serialize<S: serde::Serializer>(
+            &self,
+            _serializer: S,
+        ) -> std::result::Result<S::Ok, S::Error> {
+            panic!("serializer exploded")
+        }
+    }
+
+    pub struct PanickingResultOperation;
+
+    impl LongOperation for PanickingResultOperation {
+        type Output = PanicsWhenSerialized;
+
+        fn execute(
+            &self,
+            _progress_callback: Box<dyn Fn(OperationProgress) + Send>,
+            _cancel_flag: Arc<AtomicBool>,
+        ) -> Result<Self::Output> {
+            Ok(PanicsWhenSerialized)
+        }
+    }
+
+    /// A panic after the operation's own code has returned, here while its
+    /// result is serialized, must not leave the operation `Running` and its
+    /// waiters asleep: the worker thread used to die there.
+    #[test]
+    fn a_panic_while_the_worker_settles_does_not_leave_the_operation_running() {
+        let manager = LongOperationManager::new();
+        let op_id = manager.start_operation(PanickingResultOperation);
+
+        assert!(
+            manager.wait_for_operation(&op_id, Some(Duration::from_secs(5))),
+            "the waiter was never woken"
+        );
+        match manager.get_operation_outcome(&op_id) {
+            Err(OperationError::Failed(reason)) => {
+                assert!(reason.contains("serializer exploded"), "{reason}")
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
+    /// Reports progress until it is told to stop, then once more, and
+    /// returns a value.
+    pub struct ChattyOperation {
+        started: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    impl LongOperation for ChattyOperation {
+        type Output = u32;
+
+        fn execute(
+            &self,
+            progress_callback: Box<dyn Fn(OperationProgress) + Send>,
+            cancel_flag: Arc<AtomicBool>,
+        ) -> Result<Self::Output> {
+            progress_callback(OperationProgress::new(10.0, None));
+            if let Some(started) = lock_or_recover(&self.started).take() {
+                let _ = started.send(());
+            }
+            while !cancel_flag.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            progress_callback(OperationProgress::new(90.0, Some("wrapping up".to_string())));
+            Ok(1)
+        }
+    }
+
+    /// One final event per operation, and nothing after it: a cancellation
+    /// used to be announced twice, by `cancel_operation` and again by the
+    /// worker when it noticed, with the progress the operation went on
+    /// reporting in between.
+    #[test]
+    fn a_cancelled_operation_announces_it_once_and_nothing_after() {
+        let event_hub = Arc::new(EventHub::new());
+        let events = event_hub.subscribe_receiver();
+        let mut manager = LongOperationManager::new();
+        manager.set_event_hub(&event_hub);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let op_id = manager.start_operation(ChattyOperation {
+            started: Mutex::new(Some(started_tx)),
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(manager.cancel_operation(&op_id));
+        assert!(manager.wait_for_operation(&op_id, Some(Duration::from_secs(5))));
+
+        assert_eq!(
+            long_operation_events(&events),
+            vec![
+                LongOperationEvent::Started,
+                LongOperationEvent::Progress,
+                LongOperationEvent::Cancelled,
+            ]
+        );
+        // The progress the operation reported last is still readable.
+        assert_eq!(
+            manager.get_operation_progress(&op_id).unwrap().percentage,
+            90.0
+        );
+    }
+
+    /// The result of a completed operation is the manager's to store.
+    #[test]
+    fn the_result_of_a_completed_operation_is_not_replaced() {
+        let manager = LongOperationManager::new();
+        let op_id = manager.start_operation(InstantOperation);
+        assert!(manager.wait_for_operation(&op_id, Some(Duration::from_secs(5))));
+
+        assert!(manager.store_operation_result(&op_id, 0_u32).is_err());
+        assert_eq!(
+            manager.get_operation_outcome(&op_id),
+            Ok(Some("42".to_string()))
+        );
+    }
+
+    /// How an operation ended survives the cleanup that drops its handle,
+    /// for a completed one and for a failed one alike; an id that was never
+    /// issued is reported as unknown instead of as "still running".
     #[test]
     fn the_outcome_of_a_completed_or_unknown_operation() {
         let manager = LongOperationManager::new();
@@ -1097,8 +1393,15 @@ mod tests {
         );
         assert_eq!(
             manager.get_operation_outcome(&failed),
-            Err(OperationError::NotFound(failed.clone()))
+            Err(OperationError::Failed("disk full".to_string()))
         );
+        assert_eq!(
+            manager.get_operation_status(&failed),
+            Some(OperationStatus::Failed("disk full".to_string()))
+        );
+        // Cleaned up: no longer listed, and its handle is gone.
+        assert!(manager.list_operations().is_empty());
+        assert!(manager.get_operation_progress(&failed).is_none());
         assert_eq!(
             manager.get_operation_outcome("op_never"),
             Err(OperationError::NotFound("op_never".to_string()))

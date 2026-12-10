@@ -56,8 +56,10 @@ pub fn get_fill_code_in_rust_files_progress(
 /// The result of a fill_code_in_rust_files operation, for a caller that polls.
 ///
 /// `Ok(None)` means the operation is still running, and nothing else does.
-/// An operation that failed, was cancelled, or is not known returns an error
-/// that downcasts to `common::long_operation::OperationError`.
+/// `Ok(Some(_))` is returned only for an operation that completed, and from
+/// then on. An operation that failed, was cancelled, or is not known returns
+/// an error that downcasts to `common::long_operation::OperationError`; that
+/// answer does not change either, `cleanup_finished_operations` included.
 pub fn get_fill_code_in_rust_files_result(
     long_operation_manager: &LongOperationManager,
     operation_id: &str,
@@ -100,8 +102,10 @@ pub fn get_generate_rust_files_progress(
 /// The result of a generate_rust_files operation, for a caller that polls.
 ///
 /// `Ok(None)` means the operation is still running, and nothing else does.
-/// An operation that failed, was cancelled, or is not known returns an error
-/// that downcasts to `common::long_operation::OperationError`.
+/// `Ok(Some(_))` is returned only for an operation that completed, and from
+/// then on. An operation that failed, was cancelled, or is not known returns
+/// an error that downcasts to `common::long_operation::OperationError`; that
+/// answer does not change either, `cleanup_finished_operations` included.
 pub fn get_generate_rust_files_result(
     long_operation_manager: &LongOperationManager,
     operation_id: &str,

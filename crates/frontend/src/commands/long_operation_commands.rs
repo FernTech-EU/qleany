@@ -38,18 +38,22 @@ pub fn is_operation_finished(ctx: &AppContext, operation_id: &str) -> Option<boo
         .is_operation_finished(operation_id)
 }
 
-/// The serialized (JSON) result of a completed operation, if any. Feature
-/// commands expose a typed `get_<uc>_result`; this is the untyped fallback.
-/// `None` is also what a failed or cancelled operation returns: to poll, use
+/// The string last stored for an operation: the serialized (JSON) result of
+/// one that completed, or what an operation stored for itself with
+/// `store_operation_result` before it ended (a partial result), which is kept
+/// when it fails or is cancelled. It says nothing about how the operation
+/// ended: to poll, use the typed `get_<uc>_result` of the feature commands or
 /// [`get_operation_outcome`].
 pub fn get_operation_result(ctx: &AppContext, operation_id: &str) -> Option<String> {
     common::long_operation::lock_or_recover(&ctx.long_operation_manager)
         .get_operation_result(operation_id)
 }
 
-/// What an operation has produced so far: `Ok(None)` while it runs,
-/// `Ok(Some(json))` once it has completed, and the reason there is no result
-/// otherwise (failed, cancelled, or unknown id).
+/// How an operation ended: `Ok(None)` while it runs, `Ok(Some(json))` once it
+/// has completed, and the reason there is no result otherwise (failed,
+/// cancelled, or an id that was never issued). A partial result is never
+/// returned here, and the answer of an operation that has ended is the same
+/// for as long as the application runs.
 pub fn get_operation_outcome(
     ctx: &AppContext,
     operation_id: &str,
@@ -70,7 +74,9 @@ pub fn get_operations_summary(
     common::long_operation::lock_or_recover(&ctx.long_operation_manager).get_operations_summary()
 }
 
-/// Drop finished (completed/cancelled/failed) operations to free memory.
+/// Drop the handles of finished (completed/cancelled/failed) operations:
+/// they are no longer listed and their progress is gone. How each ended, and
+/// its result, stay available.
 pub fn cleanup_finished_operations(ctx: &AppContext) {
     common::long_operation::lock_or_recover(&ctx.long_operation_manager)
         .cleanup_finished_operations();
