@@ -2009,3 +2009,60 @@ fn is_mutation_leaves_out_transient_entities() {
         "{body}"
     );
 }
+
+/// `is_mutation_event` (frontend) and `asks_for_save` (mobile bridge) decide
+/// on a whole event. Their bodies change shape with the manifest: a `matches!`
+/// needs at least one pattern, so no saved entity, and no saved entity
+/// pointing at a transient one, each take another branch of the template.
+/// Every shape must render as valid Rust. What the functions answer is tested
+/// where they run: the tests generated next to them, and
+/// `tests/rust/functional/src/test_mobile_auto_save.rs`.
+#[test]
+fn mutation_decisions_render_for_every_mix_of_transient_entities() {
+    // Folder points at Thing and Tag, Thing at Tag.
+    let mixes: [&[&str]; 5] = [
+        &[],
+        &["Thing"],
+        &["Tag"],
+        &["Folder"],
+        &["Folder", "Thing", "Tag"],
+    ];
+    for (file_name, template, relative_path, decision) in [
+        (
+            "flat_event.rs",
+            "frontend_flat_event",
+            "frontend/src/",
+            "is_mutation_event",
+        ),
+        (
+            "events.rs",
+            "mobile_bridge_events",
+            "mobile_bridge/src/",
+            "asks_for_save",
+        ),
+    ] {
+        for transient in mixes {
+            let mut file = junction_model_file(file_name, template, None);
+            file.relative_path = relative_path.into();
+            let mut snap = junction_model_snapshot(file);
+            for entity in snap.entities.values_mut() {
+                entity.inner.transient = transient.contains(&entity.pascal_name.as_str());
+            }
+            let code = super::generate_code_with_snapshot(&snap)
+                .unwrap_or_else(|e| panic!("render {template} with {transient:?}: {e:#}"));
+            assert_is_valid_rust(&code, template);
+
+            // A saved entity's relationship toward a transient one is named
+            // in the decision, and only then.
+            let bodies = fn_bodies(&code, decision);
+            assert_eq!(bodies.len(), 1, "{decision} is defined once");
+            let names_thing_list = bodies[0].contains("(FlatEventKind::FolderUpdated, Some(\"");
+            let folder_saved_with_transient_target = !transient.contains(&"Folder")
+                && (transient.contains(&"Thing") || transient.contains(&"Tag"));
+            assert_eq!(
+                names_thing_list, folder_saved_with_transient_target,
+                "{template} with {transient:?}:\n{code}"
+            );
+        }
+    }
+}

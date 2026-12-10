@@ -628,8 +628,11 @@ impl<'a> {{ s.entities[e].pascal_name }}Repository<'a> {
                 if reconciled == live_list { None } else { Some(reconciled) }
             };
             if let Some(reconciled) = new_list {
+                // A relationship-only update, reported like the ones the
+                // relationship setters emit: the field and its ids in `data`.
+                let data = format!("{{ r.field_pascal_name }}:{}", reconciled.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(","));
                 write_or_recover(&store.jn_{{ s.entities[e].snake_name }}_from_{{ s.entities[r.inner.left_entity].snake_name }}_{{ r.field_snake_name }}).insert(left, reconciled);
-                event_buffer.push(Event { origin: Origin::DirectAccess(DirectAccessEntity::{{ s.entities[r.inner.left_entity].pascal_name }}(EntityEvent::Updated)), ids: vec![left], data: None });
+                event_buffer.push(Event { origin: Origin::DirectAccess(DirectAccessEntity::{{ s.entities[r.inner.left_entity].pascal_name }}(EntityEvent::Updated)), ids: vec![left], data: Some(data) });
             }
         }
         Ok(())

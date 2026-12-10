@@ -114,16 +114,34 @@ impl From<Event> for FlatEvent {
 {%- set_global saved_entities = saved_entities | concat(with=ent.pascal_name) %}
 {%- endif %}
 {%- endfor %}
-/// Returns `true` if this event kind is a mutation of saved data: an entity
-/// created, updated or removed.
+{#- Relationship fields of a saved entity that point at a transient one: the
+    owner's junction list changes when a transient row is created, removed or
+    re-linked, and that list is not saved data. -#}
+{%- set_global has_transient_links = false %}
+{%- for eid, ent in s.entities %}
+{%- if not ent.inner.transient %}
+{%- for rid, r in ent.forward_relationships %}
+{%- if s.entities[r.inner.right_entity].inner.transient %}
+{%- set_global has_transient_links = true %}
+{%- endif %}
+{%- endfor %}
+{%- endif %}
+{%- endfor %}
+/// Returns `true` if events of this kind are mutations of saved data: an
+/// entity created, updated or removed.
 ///
 /// The events of an entity the manifest declares `transient` are left out.
 /// Its rows are session state the application does not save (search results,
-/// a list of recent files), so a change to them is no reason to save. This is
-/// what the mobile bridge's auto-save listener is driven by.
+/// a list of recent files), so a change to them is no reason to save.
 ///
 /// Feature use case events are not mutations: what a use case writes through
 /// the repositories is reported by the entity events of the rows it touched.
+///
+/// A kind alone cannot tell every case apart: creating or removing a
+/// transient row that a saved entity owns, or points at, also emits that
+/// entity's `Updated`, for its relationship list. When you hold the event,
+/// ask [`is_mutation_event`], which reads the event's `data` and leaves those
+/// out too.
 pub fn is_mutation(kind: &FlatEventKind) -> bool {
     {%- if saved_entities | length > 0 %}
     use FlatEventKind::*;
@@ -138,6 +156,51 @@ pub fn is_mutation(kind: &FlatEventKind) -> bool {
     // Every entity of the manifest is transient.
     let _ = kind;
     false
+    {%- endif %}
+}
+
+/// Returns `true` if this event reports a change to saved data. This is the
+/// question to ask before saving, and what the mobile bridge's auto-save
+/// listener is driven by.
+///
+/// It is [`is_mutation`] of the event's kind, less one case the kind cannot
+/// show: the `Updated` of a saved entity that only reports a change to one
+/// of its relationships toward a transient entity. A repository emits it
+/// when a transient row is created under its owner, removed, moved, or
+/// linked to and unlinked from a saved entity, with the relationship field
+/// in `data` (`"<Field>:<ids>"`). The rows listed are not saved, so neither
+/// is the list.
+///
+/// An `Updated` without `data` is a change to the entity itself and stays a
+/// mutation, including the one `update_with_relationships` emits, which
+/// writes the scalar fields and every relationship in one go.
+pub fn is_mutation_event(event: &FlatEvent) -> bool {
+    if !is_mutation(&event.kind) {
+        return false;
+    }
+    {%- if has_transient_links %}
+    let relationship_field = event
+        .data
+        .as_deref()
+        .and_then(|data| data.split_once(':'))
+        .map(|(field, _)| field);
+    !matches!(
+        (&event.kind, relationship_field),
+        {%- set_global first_link = true %}
+        {%- for eid, ent in s.entities %}
+        {%- if not ent.inner.transient %}
+        {%- for rid, r in ent.forward_relationships %}
+        {%- if s.entities[r.inner.right_entity].inner.transient %}
+        {% if not first_link %}|{% endif %} (FlatEventKind::{{ ent.pascal_name }}Updated, Some("{{ r.field_pascal_name }}"))
+        {%- set_global first_link = false %}
+        {%- endif %}
+        {%- endfor %}
+        {%- endif %}
+        {%- endfor %}
+    )
+    {%- else %}
+    // No saved entity has a relationship toward a transient one.
+    true
     {%- endif %}
 }
 
@@ -184,5 +247,36 @@ mod tests {
         assert!(!is_mutation(&FlatEventKind::Reset));
         assert!(!is_mutation(&FlatEventKind::UndoPerformed));
         assert!(!is_mutation(&FlatEventKind::LongOperationStarted));
+    }
+
+    #[test]
+    fn test_is_mutation_event() {
+        let event = |kind: FlatEventKind, data: Option<&str>| FlatEvent {
+            kind,
+            ids: vec![1],
+            data: data.map(str::to_string),
+        };
+        {%- for eid, ent in s.entities %}
+        {%- if ent.inner.transient %}
+        assert!(!is_mutation_event(&event(FlatEventKind::{{ ent.pascal_name }}Created, None)));
+        assert!(!is_mutation_event(&event(FlatEventKind::{{ ent.pascal_name }}Updated, None)));
+        assert!(!is_mutation_event(&event(FlatEventKind::{{ ent.pascal_name }}Removed, None)));
+        {%- else %}
+        assert!(is_mutation_event(&event(FlatEventKind::{{ ent.pascal_name }}Created, None)));
+        assert!(is_mutation_event(&event(FlatEventKind::{{ ent.pascal_name }}Updated, None)));
+        assert!(is_mutation_event(&event(FlatEventKind::{{ ent.pascal_name }}Removed, None)));
+        {%- for rid, r in ent.forward_relationships %}
+        {%- if s.entities[r.inner.right_entity].inner.transient %}
+        // {{ r.field_pascal_name }} lists {{ s.entities[r.inner.right_entity].pascal_name }} rows, which are transient.
+        assert!(!is_mutation_event(&event(FlatEventKind::{{ ent.pascal_name }}Updated, Some("{{ r.field_pascal_name }}:1,2"))));
+        assert!(!is_mutation_event(&event(FlatEventKind::{{ ent.pascal_name }}Updated, Some("{{ r.field_pascal_name }}:"))));
+        {%- else %}
+        assert!(is_mutation_event(&event(FlatEventKind::{{ ent.pascal_name }}Updated, Some("{{ r.field_pascal_name }}:1,2"))));
+        {%- endif %}
+        {%- endfor %}
+        {%- endif %}
+        {%- endfor %}
+        assert!(!is_mutation_event(&event(FlatEventKind::Reset, None)));
+        assert!(!is_mutation_event(&event(FlatEventKind::UndoPerformed, None)));
     }
 }

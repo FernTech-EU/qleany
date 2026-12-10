@@ -13,7 +13,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use frontend::flat_event::{self, FlatEventKind};
+use frontend::flat_event::FlatEventKind;
 use frontend::FlatEvent;
 
 /// UniFFI-compatible mirror of `frontend::FlatEventKind`.
@@ -119,9 +119,11 @@ pub trait MobileEventListener: Send + Sync + 'static {
 
 /// Callback interface for auto-save notifications.
 ///
-/// Called whenever an entity mutation event is received (created, updated,
-/// or removed), except for an entity the manifest declares `transient`: its
-/// rows are session state the application does not save. The mobile app can
+/// Called whenever an event reports a change to saved data: an entity
+/// created, updated or removed. An entity the manifest declares `transient`
+/// does not count: its rows are session state the application does not save.
+/// Neither does the update a saved entity reports for its list of such rows,
+/// when one is created under it, removed, or linked to it. The mobile app can
 /// use this to trigger persistence.
 ///
 /// Loading or closing a document creates and removes saved entities like any
@@ -132,6 +134,79 @@ pub trait MobileEventListener: Send + Sync + 'static {
 #[uniffi::export(callback_interface)]
 pub trait MobileAutoSaveListener: Send + Sync + 'static {
     fn on_save_needed(&self);
+}
+
+/// Whether an event reports a change to saved data, which is when the
+/// auto-save listener is called.
+///
+/// It is so for the created, updated and removed events of every entity the
+/// manifest does not declare `transient`, with one exception: the `Updated`
+/// of such an entity that only reports a change to one of its relationships
+/// toward a transient entity. A repository emits it when a transient row is
+/// created under its owner, removed, moved, or linked to and unlinked from a
+/// saved entity, and names the relationship field in `data`
+/// (`"<Field>:<ids>"`). The rows listed are not saved, so neither is the list.
+///
+/// Decided here from the manifest the bridge was generated from. It gives the
+/// answer of `frontend::flat_event::is_mutation_event()`, without needing a
+/// `frontend` crate recent enough to have it.
+pub(crate) fn asks_for_save(event: &FlatEvent) -> bool {
+    {%- set_global saved_count = 0 %}
+    {%- set_global has_transient_links = false %}
+    {%- for eid, ent in s.entities %}
+    {%- if not ent.inner.transient %}
+    {%- set_global saved_count = saved_count + 1 %}
+    {%- for rid, r in ent.forward_relationships %}
+    {%- if s.entities[r.inner.right_entity].inner.transient %}
+    {%- set_global has_transient_links = true %}
+    {%- endif %}
+    {%- endfor %}
+    {%- endif %}
+    {%- endfor %}
+    {%- if saved_count > 0 %}
+    let saved_entity = matches!(
+        event.kind,
+        {%- set_global first_saved = true %}
+        {%- for eid, ent in s.entities %}
+        {%- if not ent.inner.transient %}
+        {% if not first_saved %}|{% endif %} FlatEventKind::{{ ent.pascal_name }}Created
+        | FlatEventKind::{{ ent.pascal_name }}Updated
+        | FlatEventKind::{{ ent.pascal_name }}Removed
+        {%- set_global first_saved = false %}
+        {%- endif %}
+        {%- endfor %}
+    );
+    {%- if has_transient_links %}
+    if !saved_entity {
+        return false;
+    }
+    let relationship_field = event
+        .data
+        .as_deref()
+        .and_then(|data| data.split_once(':'))
+        .map(|(field, _)| field);
+    !matches!(
+        (&event.kind, relationship_field),
+        {%- set_global first_link = true %}
+        {%- for eid, ent in s.entities %}
+        {%- if not ent.inner.transient %}
+        {%- for rid, r in ent.forward_relationships %}
+        {%- if s.entities[r.inner.right_entity].inner.transient %}
+        {% if not first_link %}|{% endif %} (FlatEventKind::{{ ent.pascal_name }}Updated, Some("{{ r.field_pascal_name }}"))
+        {%- set_global first_link = false %}
+        {%- endif %}
+        {%- endfor %}
+        {%- endif %}
+        {%- endfor %}
+    )
+    {%- else %}
+    saved_entity
+    {%- endif %}
+    {%- else %}
+    // Every entity of the manifest is transient.
+    let _ = event;
+    false
+    {%- endif %}
 }
 
 /// Internal dispatcher that fans out events to registered listeners.
@@ -178,7 +253,7 @@ pub(crate) fn start_event_dispatch(
                 match outcome {
                     Ok(Some(event)) => {
                         let flat: FlatEvent = event.into();
-                        let mutation = flat_event::is_mutation(&flat.kind);
+                        let mutation = asks_for_save(&flat);
                         let mobile_event = MobileEvent {
                             kind: flat.kind.into(),
                             ids: flat.ids,
@@ -235,6 +310,39 @@ mod tests {
         assert_eq!(mobile.kind, MobileEventKind::Reset);
         assert_eq!(mobile.ids, vec![1, 2, 3]);
         assert_eq!(mobile.data, Some("test".to_string()));
+    }
+
+    #[test]
+    fn test_asks_for_save() {
+        let event = |kind: FlatEventKind, data: Option<&str>| FlatEvent {
+            kind,
+            ids: vec![1],
+            data: data.map(str::to_string),
+        };
+        {%- for eid, ent in s.entities %}
+        {%- if ent.inner.transient %}
+        // {{ ent.pascal_name }} is transient: its rows are not saved.
+        assert!(!asks_for_save(&event(FlatEventKind::{{ ent.pascal_name }}Created, None)));
+        assert!(!asks_for_save(&event(FlatEventKind::{{ ent.pascal_name }}Updated, None)));
+        assert!(!asks_for_save(&event(FlatEventKind::{{ ent.pascal_name }}Removed, None)));
+        {%- else %}
+        assert!(asks_for_save(&event(FlatEventKind::{{ ent.pascal_name }}Created, None)));
+        assert!(asks_for_save(&event(FlatEventKind::{{ ent.pascal_name }}Updated, None)));
+        assert!(asks_for_save(&event(FlatEventKind::{{ ent.pascal_name }}Removed, None)));
+        {%- for rid, r in ent.forward_relationships %}
+        {%- if s.entities[r.inner.right_entity].inner.transient %}
+        // {{ r.field_pascal_name }} lists {{ s.entities[r.inner.right_entity].pascal_name }} rows, which are transient.
+        assert!(!asks_for_save(&event(FlatEventKind::{{ ent.pascal_name }}Updated, Some("{{ r.field_pascal_name }}:1,2"))));
+        assert!(!asks_for_save(&event(FlatEventKind::{{ ent.pascal_name }}Updated, Some("{{ r.field_pascal_name }}:"))));
+        {%- else %}
+        assert!(asks_for_save(&event(FlatEventKind::{{ ent.pascal_name }}Updated, Some("{{ r.field_pascal_name }}:1,2"))));
+        {%- endif %}
+        {%- endfor %}
+        {%- endif %}
+        {%- endfor %}
+        assert!(!asks_for_save(&event(FlatEventKind::Reset, None)));
+        assert!(!asks_for_save(&event(FlatEventKind::UndoPerformed, None)));
+        assert!(!asks_for_save(&event(FlatEventKind::LongOperationStarted, None)));
     }
 
     #[test]

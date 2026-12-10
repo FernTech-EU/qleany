@@ -200,11 +200,29 @@ open window. Your `Save` use case does not write them. Declare them `transient`:
 
 A transient entity is generated like any other: same repository, same
 controller, same `SearchResultCreated` / `Updated` / `Removed` events. One thing
-changes. The generated Rust `frontend::flat_event::is_mutation()` answers "did
-saved data change?", and returns `false` for the events of a transient entity.
-The mobile bridge's auto-save listener is driven by it, so filling a table of
-search results no longer asks for a save.
+changes: those events are not mutations of saved data. The generated Rust
+`frontend::flat_event::is_mutation_event()` answers "did saved data change?"
+for an event, and the mobile bridge's auto-save listener fires on the same
+answer, so filling a table of search results no longer asks for a save.
 
+A transient row is seldom alone: a saved entity owns it, or points at it.
+Creating the row under its owner, removing it, or setting such a reference also
+emits the saved entity's `Updated`, for its relationship list, with the field
+in the event's `data` (`"SearchResults:4,5,6"`). That event is left out too:
+the rows it lists are not saved, so neither is the list.
+
+- `is_mutation_event(&FlatEvent)` is the question to ask. `is_mutation(&FlatEventKind)`
+  sees the kind only: it leaves out a transient entity's own events, and cannot
+  tell the owner's relationship update from a real one.
+- An `Updated` without `data` is a change to the entity itself and stays a
+  mutation. That includes `update_<entity>_with_relationships`, which writes
+  the scalar fields and every relationship at once: use `set_<entity>_relationship`
+  to change a list of transient rows without asking for a save.
+- Undo snapshots and savepoints do not look at the flag: a transient row is
+  snapshotted and restored with the tree it belongs to, and the events of the
+  restore are judged the same way (the rows' own events are not mutations, and
+  the back-reference a restore repairs on a saved entity names its field in
+  `data`).
 - `undoable: false` does not imply it. A daily progress history is not
   undoable and is still saved; search results are neither. The two flags are
   independent, so say each one.
@@ -213,7 +231,8 @@ search results no longer asks for a save.
 - A transient entity should not be `undoable`: an undo history is made of edits
   to saved data. `qleany check` warns about that too (**W07**).
 - A transient entity may own saved ones and the reverse. Each entity's own flag
-  decides for its own events.
+  decides for its own events, and a saved entity's relationship toward a
+  transient one is the one case decided on the relationship.
 - The C++/Qt generators accept the option and do not use it yet.
 
 ---

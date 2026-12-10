@@ -173,23 +173,37 @@ An entity may now declare it:
     transient: true
 ```
 
-`is_mutation()` returns `false` for the events of a transient entity, and the
-auto-save listener no longer fires for them. Nothing else about the entity
-changes: same repository, controller, events and bridge methods. See
-[Transient entities](manifest-reference.md#transient-entities).
+`is_mutation()` returns `false` for the events of a transient entity. Nothing
+else about the entity changes: same repository, controller, events and bridge
+methods. See [Transient entities](manifest-reference.md#transient-entities).
 
-- The option is optional and defaults to `false`: a manifest that does not use
-  it generates the same `is_mutation()` as before, and the schema stays at
-  **v6**. A manifest that does use it is refused by Qleany 2.1.0 and older,
-  whose schema does not know the key.
+A transient row usually has a saved owner, or a saved entity pointing at it,
+and creating, removing or linking the row also emits that entity's `Updated`
+for its relationship list. A kind cannot tell that event from a real update, so
+the decision is taken on the whole event:
+
+- `frontend::flat_event` gains `is_mutation_event(&FlatEvent)`: `is_mutation()`
+  of the kind, less the `Updated` of a saved entity whose `data` names a
+  relationship toward a transient entity (`"<Field>:<ids>"`, which the
+  relationship setters have always put there). Call it where you called
+  `is_mutation(&event.kind)` to decide on a save.
+- The mobile bridge's auto-save listener decides the same way, in
+  `mobile_bridge/src/events.rs` itself, from the manifest the bridge is
+  generated from. It no longer calls `frontend::flat_event::is_mutation()`.
+- The `Updated` a repository emits when an undo restore repairs a
+  back-reference now carries `"<Field>:<ids>"` in `data` like the other
+  relationship updates; it had no `data`. Regenerate
+  `common/src/direct_access/*/*_repository.rs` to get it.
+
 - New warning **W07**: a transient entity should be neither `undoable` (an undo
   history is made of edits to saved data) nor `only_for_heritage` (the flag is
   not inherited).
 - The manifest editor has a **Transient** checkbox on the entity form, and
   `qleany show entity` and `qleany list entities --format json` report the flag.
 - To adopt it, add `transient: true` to the entities concerned and regenerate
-  `frontend/src/flat_event.rs`. The mobile bridge calls that function, so its
-  own files do not change.
+  `frontend/src/flat_event.rs` and, with the mobile bridge,
+  `mobile_bridge/src/events.rs`. The bridge file alone is enough for the
+  auto-save listener.
 - The listener still fires while a document is loaded or closed, since that
   creates and removes saved entities. Register it after the load, or ignore the
   calls made meanwhile.

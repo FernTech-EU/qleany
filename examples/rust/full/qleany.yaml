@@ -101,6 +101,15 @@ entities:
         entity: TeamMember
         relationship: one_to_many
         strong: true
+      # A weak reference from a saved entity to a transient one. Setting it
+      # reports a WorkspaceUpdated that is not a mutation of saved data, like
+      # the RootUpdated reported when a System is created under its Root.
+      - name: active_system
+        type: entity
+        entity: System
+        relationship: one_to_one
+        optional: true
+        strong: false
   # Undoable entity with single_model, all primitive field types, all relationship types
   # Covers: string, uuid, boolean, integer, float, datetime, enum
   #         one_to_one required+strong, one_to_one optional+weak,

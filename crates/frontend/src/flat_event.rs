@@ -269,16 +269,21 @@ impl From<Event> for FlatEvent {
         }
     }
 }
-/// Returns `true` if this event kind is a mutation of saved data: an entity
-/// created, updated or removed.
+/// Returns `true` if events of this kind are mutations of saved data: an
+/// entity created, updated or removed.
 ///
 /// The events of an entity the manifest declares `transient` are left out.
 /// Its rows are session state the application does not save (search results,
-/// a list of recent files), so a change to them is no reason to save. This is
-/// what the mobile bridge's auto-save listener is driven by.
+/// a list of recent files), so a change to them is no reason to save.
 ///
 /// Feature use case events are not mutations: what a use case writes through
 /// the repositories is reported by the entity events of the rows it touched.
+///
+/// A kind alone cannot tell every case apart: creating or removing a
+/// transient row that a saved entity owns, or points at, also emits that
+/// entity's `Updated`, for its relationship list. When you hold the event,
+/// ask [`is_mutation_event`], which reads the event's `data` and leaves those
+/// out too.
 pub fn is_mutation(kind: &FlatEventKind) -> bool {
     use FlatEventKind::*;
     matches!(
@@ -323,6 +328,29 @@ pub fn is_mutation(kind: &FlatEventKind) -> bool {
             | UserInterfaceUpdated
             | UserInterfaceRemoved
     )
+}
+
+/// Returns `true` if this event reports a change to saved data. This is the
+/// question to ask before saving, and what the mobile bridge's auto-save
+/// listener is driven by.
+///
+/// It is [`is_mutation`] of the event's kind, less one case the kind cannot
+/// show: the `Updated` of a saved entity that only reports a change to one
+/// of its relationships toward a transient entity. A repository emits it
+/// when a transient row is created under its owner, removed, moved, or
+/// linked to and unlinked from a saved entity, with the relationship field
+/// in `data` (`"<Field>:<ids>"`). The rows listed are not saved, so neither
+/// is the list.
+///
+/// An `Updated` without `data` is a change to the entity itself and stays a
+/// mutation, including the one `update_with_relationships` emits, which
+/// writes the scalar fields and every relationship in one go.
+pub fn is_mutation_event(event: &FlatEvent) -> bool {
+    if !is_mutation(&event.kind) {
+        return false;
+    }
+    // No saved entity has a relationship toward a transient one.
+    true
 }
 
 #[cfg(test)]
@@ -395,5 +423,227 @@ mod tests {
         assert!(!is_mutation(&FlatEventKind::Reset));
         assert!(!is_mutation(&FlatEventKind::UndoPerformed));
         assert!(!is_mutation(&FlatEventKind::LongOperationStarted));
+    }
+
+    #[test]
+    fn test_is_mutation_event() {
+        let event = |kind: FlatEventKind, data: Option<&str>| FlatEvent {
+            kind,
+            ids: vec![1],
+            data: data.map(str::to_string),
+        };
+        assert!(is_mutation_event(&event(FlatEventKind::RootCreated, None)));
+        assert!(is_mutation_event(&event(FlatEventKind::RootUpdated, None)));
+        assert!(is_mutation_event(&event(FlatEventKind::RootRemoved, None)));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::RootUpdated,
+            Some("System:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::RootUpdated,
+            Some("Workspace:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::WorkspaceCreated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::WorkspaceUpdated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::WorkspaceRemoved,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::WorkspaceUpdated,
+            Some("Entities:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::WorkspaceUpdated,
+            Some("Features:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::WorkspaceUpdated,
+            Some("Global:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::WorkspaceUpdated,
+            Some("UserInterface:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::SystemCreated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::SystemUpdated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::SystemRemoved,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::SystemUpdated,
+            Some("Files:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::EntityCreated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::EntityUpdated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::EntityRemoved,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::EntityUpdated,
+            Some("Fields:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::EntityUpdated,
+            Some("InheritsFrom:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::EntityUpdated,
+            Some("Relationships:1,2")
+        )));
+        assert!(is_mutation_event(&event(FlatEventKind::FieldCreated, None)));
+        assert!(is_mutation_event(&event(FlatEventKind::FieldUpdated, None)));
+        assert!(is_mutation_event(&event(FlatEventKind::FieldRemoved, None)));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::FieldUpdated,
+            Some("Entity:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::FeatureCreated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::FeatureUpdated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::FeatureRemoved,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::FeatureUpdated,
+            Some("UseCases:1,2")
+        )));
+        assert!(is_mutation_event(&event(FlatEventKind::FileCreated, None)));
+        assert!(is_mutation_event(&event(FlatEventKind::FileUpdated, None)));
+        assert!(is_mutation_event(&event(FlatEventKind::FileRemoved, None)));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::FileUpdated,
+            Some("Entity:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::FileUpdated,
+            Some("Feature:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::FileUpdated,
+            Some("Field:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::FileUpdated,
+            Some("UseCase:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::UseCaseCreated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::UseCaseUpdated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::UseCaseRemoved,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::UseCaseUpdated,
+            Some("DtoIn:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::UseCaseUpdated,
+            Some("DtoOut:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::UseCaseUpdated,
+            Some("Entities:1,2")
+        )));
+        assert!(is_mutation_event(&event(FlatEventKind::DtoCreated, None)));
+        assert!(is_mutation_event(&event(FlatEventKind::DtoUpdated, None)));
+        assert!(is_mutation_event(&event(FlatEventKind::DtoRemoved, None)));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::DtoUpdated,
+            Some("Fields:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::DtoFieldCreated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::DtoFieldUpdated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::DtoFieldRemoved,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::GlobalCreated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::GlobalUpdated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::GlobalRemoved,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::RelationshipCreated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::RelationshipUpdated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::RelationshipRemoved,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::RelationshipUpdated,
+            Some("LeftEntity:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::RelationshipUpdated,
+            Some("RightEntity:1,2")
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::UserInterfaceCreated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::UserInterfaceUpdated,
+            None
+        )));
+        assert!(is_mutation_event(&event(
+            FlatEventKind::UserInterfaceRemoved,
+            None
+        )));
+        assert!(!is_mutation_event(&event(FlatEventKind::Reset, None)));
+        assert!(!is_mutation_event(&event(
+            FlatEventKind::UndoPerformed,
+            None
+        )));
     }
 }

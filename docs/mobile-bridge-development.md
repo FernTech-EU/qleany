@@ -195,7 +195,9 @@ backend.setEventListener(listener: MyListener())
 
 Register a callback that fires on any mutation of saved data: an entity created, updated or removed, unless the manifest declares that entity [`transient`](manifest-reference.md#transient-entities). Search results, recent files and other session state belong there; without the flag, every row a search writes asks for a save of a document that has not changed.
 
-The listener is driven by `frontend::flat_event::is_mutation()`, which looks at entity events only. Two consequences:
+A saved entity that owns transient rows, or points at one, reports an `Updated` for its relationship list whenever such a row is created under it, removed or linked. The listener does not fire for that event either: it names the relationship field in its `data`, and the rows listed are not saved. A search that fills result rows under a saved root therefore asks for no save, from the first row to the last.
+
+The listener decides like `frontend::flat_event::is_mutation_event()`, on entity events only. The bridge carries that decision itself, generated from the manifest it was generated from, so it does not need a `frontend` crate recent enough to have the function. Two consequences:
 
 - Loading or closing a document creates and removes saved entities like any edit does, so the listener fires then too. Register it once the document is loaded, or ignore the calls made while a load or a close is running.
 - A feature use case that writes through the generated repositories is covered by the entity events of the rows it touched. Its own feature event is not a mutation.
