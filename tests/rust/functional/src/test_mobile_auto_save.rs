@@ -103,11 +103,15 @@ impl Watched {
         }
     }
 
-    /// Dispatches one more event, of a saved entity, and waits for its save:
-    /// everything dispatched before it has then been through the saver.
+    /// Dispatches one more event, of a saved entity, and waits until it has
+    /// been through the saver: everything dispatched before it has then been
+    /// too. The marker is an undoable creation, so its `TagCreated` is
+    /// followed by an `UndoStackChanged`; once that one is recorded, the
+    /// marker's own save is counted. Waiting for the count of saves to move
+    /// would not do: a save still on its way from an earlier event moves it.
     fn flush(&self) {
-        let before = self.saves();
-        self.backend
+        let marker = self
+            .backend
             .create_orphan_tag(
                 None,
                 MobileCreateTagDto {
@@ -117,8 +121,17 @@ impl Watched {
             )
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while self.saves() <= before {
-            assert!(Instant::now() < deadline, "the marker asked for no save");
+        loop {
+            {
+                let events = self.events.lock().unwrap();
+                let recorded = events.iter().position(|event| {
+                    event.kind == MobileEventKind::TagCreated && event.ids == [marker.id]
+                });
+                if recorded.is_some_and(|at| events.len() > at + 1) {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "the marker was not dispatched");
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -361,6 +374,141 @@ fn test_auto_save_listener_ignores_a_weak_reference_to_a_transient_row() {
         w.saves(),
         6,
         "TagCreated, WorkspaceUpdated and the marker; events: {}",
+        w.describe()
+    );
+
+    w.backend.shutdown();
+}
+
+/// `update_<entity>_with_relationships` writes a row and its relationships in
+/// one call. It used to announce a plain `Updated`, without `data`, whatever
+/// had changed, so pointing a saved row at a transient one through it asked
+/// for a save where `set_<entity>_relationship` did not. When only
+/// relationships change it now announces each of them, as the setter does.
+#[test]
+fn test_auto_save_listener_ignores_an_update_that_only_changes_a_transient_relationship() {
+    use mobile_bridge::task_commands::MobileTaskDifficulty;
+    use mobile_bridge::team_member_commands::{MobileCreateTeamMemberDto, MobileMemberRole};
+
+    let w = Watched::new();
+    let workspace = w
+        .backend
+        .create_orphan_workspace(
+            None,
+            MobileCreateWorkspaceDto {
+                projects: vec![],
+                categories: vec![],
+                tags: vec![],
+                selected_tags: vec![],
+                featured_tags: vec![],
+                team_members: vec![],
+                active_system: None,
+            },
+        )
+        .unwrap();
+    let system = w
+        .backend
+        .create_orphan_system(system_dto("session"))
+        .unwrap();
+    let tag = w
+        .backend
+        .create_orphan_tag(
+            None,
+            MobileCreateTagDto {
+                name: "urgent".to_string(),
+                color: "#ff0000".to_string(),
+            },
+        )
+        .unwrap();
+    w.flush();
+    assert_eq!(w.saves(), 3, "WorkspaceCreated, TagCreated and the marker");
+
+    // Only the reference to the transient row changes, then changes back
+    // when the update is undone.
+    let mut pointing = workspace.clone();
+    pointing.active_system = Some(system.id);
+    let updated = w
+        .backend
+        .update_workspace_with_relationships(None, pointing)
+        .unwrap();
+    assert_eq!(updated.active_system, Some(system.id));
+    w.backend.undo(None).unwrap();
+    w.flush();
+    assert_eq!(
+        w.count(MobileEventKind::WorkspaceUpdated, Some("ActiveSystem:")),
+        2,
+        "{}",
+        w.describe()
+    );
+    assert_eq!(
+        w.count(MobileEventKind::WorkspaceUpdated, None),
+        2,
+        "nothing else was announced for the workspace: {}",
+        w.describe()
+    );
+    assert_eq!(
+        w.saves(),
+        4,
+        "only the second marker asks for a save; events: {}",
+        w.describe()
+    );
+
+    // A relationship toward saved rows changed in the same call asks for one.
+    let mut both = workspace.clone();
+    both.active_system = Some(system.id);
+    both.selected_tags = vec![tag.id];
+    w.backend
+        .update_workspace_with_relationships(None, both)
+        .unwrap();
+    w.flush();
+    assert_eq!(
+        w.count(MobileEventKind::WorkspaceUpdated, Some("ActiveSystem:")),
+        3
+    );
+    assert_eq!(
+        w.count(MobileEventKind::WorkspaceUpdated, Some("SelectedTags:")),
+        1,
+        "{}",
+        w.describe()
+    );
+    assert_eq!(
+        w.saves(),
+        6,
+        "the selected tags and the marker; events: {}",
+        w.describe()
+    );
+
+    // A field of the row itself: a plain `Updated`, as before.
+    let member = w
+        .backend
+        .create_orphan_team_member(
+            None,
+            MobileCreateTeamMemberDto {
+                name: "Ada".to_string(),
+                email: "ada@example.org".to_string(),
+                role: MobileMemberRole::Developer,
+                preferred_difficulty: MobileTaskDifficulty::Easy,
+                department: None,
+            },
+        )
+        .unwrap();
+    let mut renamed = member.clone();
+    renamed.name = "Ada L.".to_string();
+    w.backend
+        .update_team_member_with_relationships(None, renamed)
+        .unwrap();
+    w.flush();
+    assert_eq!(w.count(MobileEventKind::TeamMemberUpdated, None), 1);
+    assert_eq!(
+        w.count(MobileEventKind::TeamMemberUpdated, Some("")),
+        0,
+        "a change to the row is announced without a field: {}",
+        w.describe()
+    );
+    assert_eq!(
+        w.saves(),
+        9,
+        "TeamMemberCreated, TeamMemberUpdated and the marker; events: {}",
         w.describe()
     );
 

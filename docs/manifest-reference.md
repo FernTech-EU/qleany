@@ -215,9 +215,12 @@ the rows it lists are not saved, so neither is the list.
   sees the kind only: it leaves out a transient entity's own events, and cannot
   tell the owner's relationship update from a real one.
 - An `Updated` without `data` is a change to the entity itself and stays a
-  mutation. That includes `update_<entity>_with_relationships`, which writes
-  the scalar fields and every relationship at once: use `set_<entity>_relationship`
-  to change a list of transient rows without asking for a save.
+  mutation. `update_<entity>_with_relationships`, which writes the row and
+  every relationship at once, emits it when a field of the row changed. When
+  only relationships changed it emits one `Updated` per changed relationship,
+  with the field in `data`, as `set_<entity>_relationship` does: each is judged
+  on its own, so pointing a saved row at a transient one through either call
+  asks for no save.
 - Undo snapshots and savepoints do not look at the flag: a transient row is
   snapshotted and restored with the tree it belongs to, and the events of the
   restore are judged the same way (the rows' own events are not mutations, and

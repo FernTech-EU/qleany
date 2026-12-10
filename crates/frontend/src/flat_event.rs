@@ -343,8 +343,9 @@ pub fn is_mutation(kind: &FlatEventKind) -> bool {
 /// is the list.
 ///
 /// An `Updated` without `data` is a change to the entity itself and stays a
-/// mutation, including the one `update_with_relationships` emits, which
-/// writes the scalar fields and every relationship in one go.
+/// mutation. `update_with_relationships` emits it when a field of the row
+/// changed, and one `Updated` per changed relationship, with the field in
+/// `data`, when only relationships did.
 pub fn is_mutation_event(event: &FlatEvent) -> bool {
     if !is_mutation(&event.kind) {
         return false;

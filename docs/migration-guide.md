@@ -243,6 +243,17 @@ the decision is taken on the whole event:
   back-reference now carries `"<Field>:<ids>"` in `data` like the other
   relationship updates; it had no `data`. Regenerate
   `common/src/direct_access/*/*_repository.rs` to get it.
+- `update_with_relationships` and `update_with_relationships_multi` emitted one
+  `Updated` without `data` whatever had changed, so pointing a saved row at a
+  transient one through them asked for a save. They now compare the row with
+  what was stored. A row of which only relationships changed gets one `Updated`
+  per changed relationship, with `"<Field>:<ids>"` in `data`, as
+  `set_relationship` emits; so does the undo of such an update. A row of which
+  a scalar field changed, or nothing at all, gets the `Updated` without `data`
+  as before, and in a `_multi` call those rows still share one event. This is
+  in the regenerated repositories too, and it applies with or without a
+  transient entity: a listener that took every `Updated` of these calls to have
+  no `data` now sees the relationship form for a relationship-only change.
 
 - The option is optional and defaults to `false`: a manifest that does not use
   it generates the same `is_mutation()` as before. It is what takes the schema

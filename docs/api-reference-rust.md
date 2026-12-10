@@ -161,6 +161,8 @@ pub fn update_with_relationships(
 
 Updates both scalar fields and relationship (junction table) data. Accepts the full `CarDto`. Use when you need to change relationship fields alongside scalar fields.
 
+The event it emits says what changed. If a scalar field changed (or nothing did), it is one `CarUpdated` without `data`. If only relationships changed, it is one `CarUpdated` per changed relationship with `"<Field>:<ids>"` in `data`, the form `set_relationship` uses.
+
 #### update_with_relationships_multi
 
 ```rust
@@ -174,7 +176,7 @@ pub fn update_with_relationships_multi(
 ) -> Result<Vec<CarDto>>
 ```
 
-Batch version of `update_with_relationships`.
+Batch version of `update_with_relationships`. The entities announced without `data` share one event; those of which only relationships changed get their own, per relationship.
 
 #### remove
 

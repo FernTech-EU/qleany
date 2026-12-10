@@ -258,32 +258,111 @@ impl<'a> SystemRepository<'a> {
         Ok(updated)
     }
 
+    /// Writes the row and its relationships, and announces what changed.
+    ///
+    /// A row of which only relationships changed is announced as
+    /// `set_relationship` announces it: one `Updated` per changed field, with
+    /// `"<Field>:<ids>"` in `data`. So a listener can tell which relationship
+    /// it was, and a change to one that points at rows the application does
+    /// not save is not taken for a change to saved data. Any other row gets a
+    /// plain `Updated` without `data`: one whose own fields changed (its
+    /// relationships may have changed too), one that did not exist, and one
+    /// the call left as it was.
     pub fn update_with_relationships(
         &mut self,
         event_buffer: &mut EventBuffer,
         entity: &System,
     ) -> Result<System, RepositoryError> {
+        let before = self.table.get(&entity.id)?;
         let updated = self.table.update_with_relationships(entity)?;
-        event_buffer.push(Event {
-            origin: Origin::DirectAccess(DirectAccessEntity::System(EntityEvent::Updated)),
-            ids: vec![updated.id],
-            data: None,
-        });
+        Self::announce_update_with_relationships(
+            event_buffer,
+            &[before],
+            std::slice::from_ref(&updated),
+        );
         Ok(updated)
     }
 
+    /// See [`update_with_relationships`](Self::update_with_relationships).
+    /// The rows announced without `data` share one event, as before.
     pub fn update_with_relationships_multi(
         &mut self,
         event_buffer: &mut EventBuffer,
         entities: &[System],
     ) -> Result<Vec<System>, RepositoryError> {
+        let before = self
+            .table
+            .get_multi(&entities.iter().map(|e| e.id).collect::<Vec<_>>())?;
         let updated = self.table.update_with_relationships_multi(entities)?;
-        event_buffer.push(Event {
-            origin: Origin::DirectAccess(DirectAccessEntity::System(EntityEvent::Updated)),
-            ids: updated.iter().map(|e| e.id).collect(),
-            data: None,
-        });
+        Self::announce_update_with_relationships(event_buffer, &before, &updated);
         Ok(updated)
+    }
+
+    fn announce_update_with_relationships(
+        event_buffer: &mut EventBuffer,
+        before: &[Option<System>],
+        updated: &[System],
+    ) {
+        let mut plain: Vec<EntityId> = Vec::new();
+        let mut by_field: Vec<(EntityId, SystemRelationshipField, Vec<EntityId>)> = Vec::new();
+        let before: std::collections::HashMap<EntityId, &System> =
+            before.iter().flatten().map(|row| (row.id, row)).collect();
+        for row in updated {
+            let changed = before
+                .get(&row.id)
+                .map(|before| Self::relationships_changed_alone(before, row))
+                .unwrap_or_default();
+            if changed.is_empty() {
+                plain.push(row.id);
+            } else {
+                by_field.extend(
+                    changed
+                        .into_iter()
+                        .map(|(field, right_ids)| (row.id, field, right_ids)),
+                );
+            }
+        }
+        if !plain.is_empty() {
+            event_buffer.push(Event {
+                origin: Origin::DirectAccess(DirectAccessEntity::System(EntityEvent::Updated)),
+                ids: plain,
+                data: None,
+            });
+        }
+        for (id, field, right_ids) in by_field {
+            event_buffer.push(Event {
+                origin: Origin::DirectAccess(DirectAccessEntity::System(EntityEvent::Updated)),
+                ids: vec![id],
+                data: Some(format!(
+                    "{}:{}",
+                    field,
+                    right_ids
+                        .iter()
+                        .map(|id| id.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )),
+            });
+        }
+    }
+
+    /// The relationships that differ between two states of a row, with their
+    /// new ids, when nothing else differs; empty when a field of the row
+    /// itself changed, or when nothing did.
+    fn relationships_changed_alone(
+        before: &System,
+        updated: &System,
+    ) -> Vec<(SystemRelationshipField, Vec<EntityId>)> {
+        let mut changed = Vec::new();
+        let mut same_row = before.clone();
+        if before.files != updated.files {
+            changed.push((SystemRelationshipField::Files, updated.files.clone()));
+            same_row.files = updated.files.clone();
+        }
+        if same_row != *updated {
+            changed.clear();
+        }
+        changed
     }
 
     pub fn remove(
