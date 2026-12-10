@@ -20,6 +20,26 @@ long name). Generation printed `left behind trailing whitespace`, and
 `cargo fmt` refused the file afterwards. Rendered `.rs` files no longer end a
 line with a space or a tab. Regenerate the affected file; no other file changes.
 
+### Fixed: a DTO enum carrying another enum of its feature
+
+A complex variant may name another enum (`Found(Vec<MentionHit>)`). When that
+enum was declared by the same feature's DTOs, two files were wrong:
+
+- The feature's `dtos.rs` imported it from `common::entities`, a few lines above
+  its own definition of the same name (rustc E0255). Only names the feature does
+  not declare are imported now. A variant using `EntityId` also gets the
+  `use common::types::EntityId;` it lacked.
+- The mobile bridge's `<feature>_commands.rs` defines the mirror as
+  `Mobile<Feature><Enum>` but named it `Mobile<Enum>` inside the variant, a type
+  that does not exist, or the mirror of an entity enum of the same name. It now
+  uses the feature-prefixed name.
+
+When a feature and an entity both declare an enum of one name, a variant of that
+feature's DTOs means the feature's. Regenerate `<feature>/src/dtos.rs` and
+`mobile_bridge/src/<feature>_commands.rs` for the features concerned, and remove
+any hand correction of the `use common::entities::{...}` line. Features without
+such a variant regenerate unchanged.
+
 ---
 
 ## v2.0.2 to v2.1.0: Shared enum names, and Teksilo 0.29

@@ -42,6 +42,23 @@ use serde::{Deserialize, Serialize};
 {%- endfor %}
 {%- endif %}
 {%- endfor %}
+{#- `EntityId` inside a complex variant is spelled bare in the enum. -#}
+{%- set_global needs_entity_id = false %}
+{%- for uc_id, uc in f.use_cases %}
+{%- if uc.dto_in %}
+{%- for df in uc.dto_in.fields %}
+{%- if df.enum_needs_entity_id %}{% set_global needs_entity_id = true %}{% endif %}
+{%- endfor %}
+{%- endif %}
+{%- if uc.dto_out %}
+{%- for df in uc.dto_out.fields %}
+{%- if df.enum_needs_entity_id %}{% set_global needs_entity_id = true %}{% endif %}
+{%- endfor %}
+{%- endif %}
+{%- endfor %}
+{%- if needs_entity_id %}
+use common::types::EntityId;
+{%- endif %}
 {%- if emitted_imports != "|" %}
 use common::entities::{
 {%- set parts = emitted_imports | trim_start_matches(pat="|") | trim_end_matches(pat="|") | split(pat="|") %}

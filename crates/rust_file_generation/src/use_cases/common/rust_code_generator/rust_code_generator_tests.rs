@@ -1683,3 +1683,172 @@ fn strip_trailing_whitespace_keeps_line_endings_and_content() {
     assert_eq!(super::strip_trailing_whitespace(""), "");
     assert_eq!(super::strip_trailing_whitespace("x\n"), "x\n");
 }
+
+/// A feature `mentions` whose one use case returns a DTO with two enums of the
+/// feature's own. `MentionHits` carries the other one, `MentionHit`, in a
+/// complex variant, next to `Kind`, which the feature does not declare and so
+/// stands for an entity enum.
+fn feature_with_nested_dto_enums_snapshot(
+    file_name: &str,
+    template_name: &str,
+) -> GenerationSnapshot {
+    let mut uow = DummyGenerationReadOps::new();
+
+    let mut file = junction_model_file(file_name, template_name, None);
+    file.all_entities = false;
+    file.feature = Some(10);
+    uow.files.insert(1, file);
+
+    uow.features.insert(
+        10,
+        Feature {
+            id: 10,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            name: "mentions".into(),
+            use_cases: vec![100],
+        },
+    );
+    uow.use_cases.insert(
+        100,
+        UseCase {
+            id: 100,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            name: "scan".into(),
+            entities: vec![],
+            undoable: false,
+            read_only: true,
+            long_operation: false,
+            dto_in: None,
+            dto_out: Some(200),
+        },
+    );
+    uow.dtos.insert(
+        200,
+        Dto {
+            id: 200,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            name: "ScanResultDto".into(),
+            fields: vec![500, 501],
+        },
+    );
+    let enum_field = |id: EntityId, name: &str, enum_name: &str, values: &[&str]| DtoField {
+        id,
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        name: name.into(),
+        field_type: common::entities::DtoFieldType::Enum,
+        optional: false,
+        is_list: false,
+        enum_name: Some(enum_name.into()),
+        enum_values: values.iter().map(|v| v.to_string()).collect(),
+    };
+    uow.dto_fields.insert(
+        500,
+        enum_field(
+            500,
+            "row",
+            "MentionHit",
+            &["Empty", "Found { item: EntityId }"],
+        ),
+    );
+    uow.dto_fields.insert(
+        501,
+        enum_field(
+            501,
+            "hits",
+            "MentionHits",
+            &["Empty", "Found(Vec<MentionHit>)", "Tagged(Option<Kind>)"],
+        ),
+    );
+
+    uow.globals.insert(3, base_global());
+    uow.user_interfaces.insert(1, base_user_interface());
+    uow.workspaces.insert(
+        2,
+        Workspace {
+            id: 2,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            manifest_absolute_path: "".into(),
+            global: 3,
+            entities: vec![],
+            features: vec![10],
+            user_interface: 1,
+        },
+    );
+    uow.workspace_features.insert(2, vec![10]);
+    uow.systems.insert(
+        4,
+        System {
+            id: 4,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            version: "1.0.0".into(),
+            files: vec![],
+        },
+    );
+    uow.roots.insert(
+        1,
+        Root {
+            id: 1,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            workspace: Some(2),
+            system: Some(4),
+        },
+    );
+    SnapshotBuilder::for_file_id(&uow, 1, &Vec::new())
+        .expect("snapshot")
+        .0
+}
+
+/// The bridge defines the mirror of a feature's DTO enum as
+/// `Mobile{Feature}{Enum}`. A variant carrying such an enum named it
+/// `Mobile{Enum}`, the name of an entity enum's mirror, which does not exist:
+/// about sixty unresolved types on a manifest with a dozen of these.
+#[test]
+fn mobile_bridge_names_a_nested_feature_enum_with_the_feature_prefix() {
+    let snap = feature_with_nested_dto_enums_snapshot(
+        "mentions_commands.rs",
+        "mobile_bridge_feature_commands",
+    );
+    let code = super::generate_code_with_snapshot(&snap).expect("render the bridge module");
+
+    assert!(code.contains("pub enum MobileMentionsMentionHit {"));
+    assert!(code.contains("pub enum MobileMentionsMentionHits {"));
+    assert!(
+        code.contains("Found(Vec<MobileMentionsMentionHit>),"),
+        "an enum of the feature keeps the feature prefix inside a variant:\n{code}"
+    );
+    assert!(
+        code.contains("Tagged(Option<MobileKind>),"),
+        "an enum the feature does not declare is an entity enum:\n{code}"
+    );
+    assert!(!code.contains("<MobileMentionHit>"));
+    assert_is_valid_rust(&code, "mobile_bridge_feature_commands");
+}
+
+/// `dtos.rs` imported every enum named in a complex variant from
+/// `common::entities`, including the ones it defines itself a few lines down,
+/// which is a name collision (E0255). It also spelled `EntityId` bare without
+/// importing it.
+#[test]
+fn feature_dtos_import_only_what_the_feature_does_not_declare() {
+    let snap = feature_with_nested_dto_enums_snapshot("dtos.rs", "feature_dtos");
+    let code = super::generate_code_with_snapshot(&snap)
+        .expect("render dtos")
+        .replace("\r\n", "\n");
+
+    let entity_imports: Vec<&str> = code
+        .lines()
+        .filter(|line| line.starts_with("use common::entities::"))
+        .collect();
+    assert_eq!(entity_imports, vec!["use common::entities::{Kind};"]);
+    assert!(code.contains("use common::types::EntityId;"));
+    assert!(code.contains("pub enum MentionHit {"));
+    assert!(code.contains("Found(Vec<MentionHit>),"));
+    assert_is_valid_rust(&code, "feature_dtos");
+}

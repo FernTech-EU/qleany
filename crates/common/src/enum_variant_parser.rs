@@ -416,33 +416,70 @@ pub fn variant_to_rust_line(variant: &ParsedEnumVariant) -> std::string::String 
 /// Convert a VariantFieldType to its mobile Rust type string.
 /// EntityId → u64, Uuid → String, DateTime → MobileDateTime, EnumRef → Mobile{Name}.
 pub fn type_to_mobile_rust(vft: &VariantFieldType) -> std::string::String {
+    type_to_mobile_rust_with(vft, &default_mobile_enum_name)
+}
+
+/// The bridge's name for an enum generated from an entity field: `Mobile{Name}`.
+pub fn default_mobile_enum_name(name: &str) -> std::string::String {
+    format!("Mobile{}", name)
+}
+
+/// Same as [`type_to_mobile_rust`], with the caller naming the bridge type of
+/// each referenced enum. The bridge prefixes an enum declared by a feature's
+/// DTOs with the feature name (`MobileBillingInvoiceLine`) and leaves an entity
+/// enum bare (`MobileInvoiceStatus`), so only the caller knows which applies.
+pub fn type_to_mobile_rust_with(
+    vft: &VariantFieldType,
+    mobile_enum_name: &dyn Fn(&str) -> std::string::String,
+) -> std::string::String {
     match vft {
         VariantFieldType::Scalar(s) => s.clone(),
         VariantFieldType::Uuid => "String".to_string(),
         VariantFieldType::DateTime => "MobileDateTime".to_string(),
         VariantFieldType::EntityId => "u64".to_string(),
-        VariantFieldType::EnumRef(name) => format!("Mobile{}", name),
+        VariantFieldType::EnumRef(name) => mobile_enum_name(name),
         VariantFieldType::Option(inner) => {
-            format!("Option<{}>", type_to_mobile_rust(inner))
+            format!(
+                "Option<{}>",
+                type_to_mobile_rust_with(inner, mobile_enum_name)
+            )
         }
         VariantFieldType::Vec(inner) => {
-            format!("Vec<{}>", type_to_mobile_rust(inner))
+            format!("Vec<{}>", type_to_mobile_rust_with(inner, mobile_enum_name))
         }
     }
 }
 
 /// Convert an entire variant to its mobile definition line.
 pub fn variant_to_mobile_line(variant: &ParsedEnumVariant) -> std::string::String {
+    variant_to_mobile_line_with(variant, &default_mobile_enum_name)
+}
+
+/// Same as [`variant_to_mobile_line`], with the caller naming the bridge type
+/// of each referenced enum (see [`type_to_mobile_rust_with`]).
+pub fn variant_to_mobile_line_with(
+    variant: &ParsedEnumVariant,
+    mobile_enum_name: &dyn Fn(&str) -> std::string::String,
+) -> std::string::String {
     match &variant.kind {
         EnumVariantKind::Simple => variant.name.clone(),
         EnumVariantKind::Tuple(fields) => {
-            let types: Vec<std::string::String> = fields.iter().map(type_to_mobile_rust).collect();
+            let types: Vec<std::string::String> = fields
+                .iter()
+                .map(|f| type_to_mobile_rust_with(f, mobile_enum_name))
+                .collect();
             format!("{}({})", variant.name, types.join(", "))
         }
         EnumVariantKind::Struct(fields) => {
             let field_strs: Vec<std::string::String> = fields
                 .iter()
-                .map(|(name, typ)| format!("{}: {}", name, type_to_mobile_rust(typ)))
+                .map(|(name, typ)| {
+                    format!(
+                        "{}: {}",
+                        name,
+                        type_to_mobile_rust_with(typ, mobile_enum_name)
+                    )
+                })
                 .collect();
             format!("{} {{ {} }}", variant.name, field_strs.join(", "))
         }
@@ -764,6 +801,29 @@ mod tests {
     fn test_variant_to_rust_enum_ref() {
         let v = parse_enum_variant("Tagged(ProjectStatus)").unwrap();
         assert_eq!(variant_to_rust_line(&v), "Tagged(ProjectStatus)");
+    }
+
+    #[test]
+    fn test_variant_to_mobile_line_names_enum_refs_through_the_caller() {
+        let v = parse_enum_variant("Found { hits: Vec<MentionHit>, kind: Option<Kind> }").unwrap();
+        assert_eq!(
+            variant_to_mobile_line(&v),
+            "Found { hits: Vec<MobileMentionHit>, kind: Option<MobileKind> }"
+        );
+        let scoped = |name: &str| match name {
+            "MentionHit" => "MobileMentionsMentionHit".to_string(),
+            other => default_mobile_enum_name(other),
+        };
+        assert_eq!(
+            variant_to_mobile_line_with(&v, &scoped),
+            "Found { hits: Vec<MobileMentionsMentionHit>, kind: Option<MobileKind> }"
+        );
+
+        let tuple = parse_enum_variant("Pair(MentionHit, Uuid)").unwrap();
+        assert_eq!(
+            variant_to_mobile_line_with(&tuple, &scoped),
+            "Pair(MobileMentionsMentionHit, String)"
+        );
     }
 
     #[test]

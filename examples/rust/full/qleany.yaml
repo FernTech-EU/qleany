@@ -415,6 +415,16 @@ features:
                 - Empty
                 - "Brief(String)"
                 - "Detailed { description: String, score: i64, metadata: TaskMetadata }"
+            # A complex variant may carry another enum declared by this feature's
+            # DTOs (ProjectStatus, which shadows the entity enum of that name
+            # here) next to an entity enum (TaskMetadata) and an EntityId.
+            - name: last_change
+              type: enum
+              enum_name: ProjectChange
+              enum_values:
+                - Unchanged
+                - "StatusMoved { project_id: EntityId, from: ProjectStatus, to: Option<ProjectStatus> }"
+                - "Reviewed(Vec<ProjectStatus>, TaskMetadata)"
       # Regular command (no flags) with dto_in + dto_out
       # DTO covers: string optional, integer optional, boolean result, datetime result
       - name: archive_project

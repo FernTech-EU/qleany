@@ -14,7 +14,7 @@ use common::types::EntityId;
 use include_dir::{Dir, include_dir};
 use indexmap::IndexMap;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use tera::{Context, Tera};
 
@@ -577,7 +577,6 @@ impl SnapshotBuilder {
 
         // Build relationships maps.
         // We want to include both forward and backward relationships where this entity is involved.
-        use std::collections::HashSet;
         let mut relationships_map: IndexMap<EntityId, Relationship> = IndexMap::new();
 
         // Start with relationships explicitly listed on this entity
@@ -1490,6 +1489,10 @@ impl SnapshotBuilder {
             })
             .collect();
 
+        let mut features_vm = features_vm;
+        let mut use_cases_vm = use_cases_vm;
+        Self::scope_feature_dto_enums(&mut features_vm, &mut use_cases_vm, &mut dtos_vm);
+
         // compute entity_snake if entity scope
         Ok((
             GenerationSnapshot {
@@ -1507,6 +1510,93 @@ impl SnapshotBuilder {
             },
             false,
         ))
+    }
+
+    /// Resolves the enum names a feature's DTO enums refer to in their complex
+    /// variants (`Found(Vec<MentionHit>)`).
+    ///
+    /// A DTO field builds its view model without knowing its feature, so it
+    /// takes every referenced name for an entity enum: imported from
+    /// `common::entities` in the feature's `dtos.rs`, and named `Mobile{Enum}`
+    /// in the mobile bridge. A name the feature's own DTOs declare is neither.
+    /// It is defined in that same `dtos.rs`, where the import collides with
+    /// it, and the bridge defines its mirror as `Mobile{Feature}{Enum}`. The
+    /// feature's own declaration wins over an entity enum of the same name,
+    /// as it does in the feature's module.
+    fn scope_feature_dto_enums(
+        features: &mut IndexMap<EntityId, FeatureVM>,
+        use_cases: &mut IndexMap<EntityId, UseCaseVM>,
+        dtos: &mut IndexMap<EntityId, DtoVM>,
+    ) {
+        fn dtos_of(use_case: &mut UseCaseVM) -> impl Iterator<Item = &mut DtoVM> {
+            use_case
+                .dto_in
+                .iter_mut()
+                .chain(use_case.dto_out.iter_mut())
+        }
+
+        fn apply(dto: &mut DtoVM, feature_pascal_name: &str, own_enums: &HashSet<String>) {
+            let mobile_enum_name = |name: &str| {
+                if own_enums.contains(name) {
+                    format!("Mobile{}{}", feature_pascal_name, name)
+                } else {
+                    enum_variant_parser::default_mobile_enum_name(name)
+                }
+            };
+            for field in &mut dto.fields {
+                if field.inner.field_type != DtoFieldType::Enum {
+                    continue;
+                }
+                field
+                    .external_enum_references
+                    .retain(|name| !own_enums.contains(name));
+                // `parsed_variants` holds one entry per `enum_values` entry.
+                for (parsed, raw) in field
+                    .parsed_variants
+                    .iter_mut()
+                    .zip(&field.inner.enum_values)
+                {
+                    if let Ok(variant) = enum_variant_parser::parse_enum_variant(raw) {
+                        parsed.mobile_line = enum_variant_parser::variant_to_mobile_line_with(
+                            &variant,
+                            &mobile_enum_name,
+                        );
+                    }
+                }
+            }
+        }
+
+        // DTO id -> its feature's name and the enums that feature declares.
+        let mut scopes: HashMap<EntityId, (String, std::rc::Rc<HashSet<String>>)> = HashMap::new();
+        for feature in features.values_mut() {
+            let own_enums: HashSet<String> = feature
+                .use_cases
+                .values()
+                .flat_map(|uc| uc.dto_in.iter().chain(uc.dto_out.iter()))
+                .flat_map(|dto| dto.fields.iter())
+                .filter(|field| field.inner.field_type == DtoFieldType::Enum)
+                .filter_map(|field| field.inner.enum_name.clone())
+                .collect();
+            let own_enums = std::rc::Rc::new(own_enums);
+            let feature_pascal_name = feature.pascal_name.clone();
+            for dto in feature.use_cases.values_mut().flat_map(dtos_of) {
+                apply(dto, &feature_pascal_name, &own_enums);
+                scopes.insert(
+                    dto.inner.id,
+                    (feature_pascal_name.clone(), own_enums.clone()),
+                );
+            }
+        }
+
+        let standalone = use_cases
+            .values_mut()
+            .flat_map(dtos_of)
+            .chain(dtos.values_mut());
+        for dto in standalone {
+            if let Some((feature_pascal_name, own_enums)) = scopes.get(&dto.inner.id) {
+                apply(dto, feature_pascal_name, own_enums);
+            }
+        }
     }
 
     /// Several entities may carry an enum of the same name: a child inherits its
