@@ -1852,3 +1852,53 @@ fn feature_dtos_import_only_what_the_feature_does_not_declare() {
     assert!(code.contains("Found(Vec<MentionHit>),"));
     assert_is_valid_rust(&code, "feature_dtos");
 }
+
+/// A `uniffi::Error` variant becomes a Kotlin class extending
+/// `kotlin.Exception`, with one `val` per field next to an `override val
+/// message` that UniFFI writes itself. A field named `message` is then
+/// declared twice in one class and the generated Kotlin does not compile.
+/// Swift's `Error` has `localizedDescription` the same way.
+#[test]
+fn mobile_error_fields_do_not_redeclare_exception_members() {
+    const EXCEPTION_MEMBERS: [&str; 6] = [
+        "message",
+        "cause",
+        "stackTrace",
+        "localizedMessage",
+        "suppressed",
+        "localizedDescription",
+    ];
+
+    let mut file = junction_model_file("errors.rs", "mobile_bridge_errors", None);
+    file.all_entities = false;
+    let snap = junction_model_snapshot(file);
+    let code = super::generate_code_with_snapshot(&snap).expect("render errors.rs");
+    assert_is_valid_rust(&code, "mobile_bridge_errors");
+
+    let start = code.find("pub enum MobileError {").expect("MobileError");
+    let body = &code[start..start + code[start..].find("\n}").expect("end of MobileError")];
+    let mut fields = Vec::new();
+    for line in body
+        .lines()
+        .filter(|line| line.contains('{') && line.contains('}'))
+    {
+        let inside = &line[line.find('{').unwrap() + 1..line.rfind('}').unwrap()];
+        // The `#[error("…{field}…")]` lines name fields without a type.
+        fields.extend(
+            inside
+                .split(',')
+                .filter_map(|field| field.split_once(':'))
+                .map(|(name, _)| name.trim().to_string()),
+        );
+    }
+    assert!(
+        fields.contains(&"reason".to_string()),
+        "fields found: {fields:?}"
+    );
+    for field in &fields {
+        assert!(
+            !EXCEPTION_MEMBERS.contains(&field.as_str()),
+            "MobileError has a field `{field}`, which a Kotlin or Swift error already declares"
+        );
+    }
+}

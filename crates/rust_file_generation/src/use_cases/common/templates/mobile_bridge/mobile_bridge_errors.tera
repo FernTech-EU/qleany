@@ -2,10 +2,15 @@
 
 //! Error types for the mobile bridge.
 
+// A field of an error must not be named after a member of the exception type
+// the error becomes on a platform. In Kotlin every variant extends
+// `kotlin.Exception`, whose `message` and `cause` a field of that name would
+// redeclare, which does not compile; in Swift the enum conforms to `Error`,
+// which has `localizedDescription`. Hence `reason`, not `message`.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum MobileError {
-    #[error("Operation failed: {message}")]
-    OperationFailed { message: String },
+    #[error("Operation failed: {reason}")]
+    OperationFailed { reason: String },
 
     #[error("Entity not found: {entity} with id {id}")]
     NotFound { entity: String, id: u64 },
@@ -14,7 +19,7 @@ pub enum MobileError {
 impl From<anyhow::Error> for MobileError {
     fn from(err: anyhow::Error) -> Self {
         MobileError::OperationFailed {
-            message: format!("{:#}", err),
+            reason: format!("{:#}", err),
         }
     }
 }

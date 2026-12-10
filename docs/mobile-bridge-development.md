@@ -231,8 +231,10 @@ Flume channels are MPMC (competing consumers). The `MobileBackend` takes the onl
 ### MobileError
 
 All fallible methods return `MobileError`:
-- `OperationFailed { message }`: wraps `anyhow::Error`
+- `OperationFailed { reason }`: wraps `anyhow::Error`; `reason` is its whole context chain
 - `NotFound { entity, id }`: entity not found
+
+In Kotlin each variant is an exception (`MobileException.OperationFailed`), so read `e.reason`; `e.message` is the text UniFFI builds from the fields. In Swift, match `catch MobileError.OperationFailed(let reason)`. The field is not called `message` because a Kotlin exception already has a member of that name, and a field redeclaring it does not compile.
 
 ## Async Wrappers
 

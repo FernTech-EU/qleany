@@ -40,6 +40,23 @@ feature's DTOs means the feature's. Regenerate `<feature>/src/dtos.rs` and
 any hand correction of the `use common::entities::{...}` line. Features without
 such a variant regenerate unchanged.
 
+### Changed: `MobileError::OperationFailed` carries `reason`, not `message`
+
+UniFFI turns each variant of an error into a Kotlin class that extends
+`kotlin.Exception`, with one `val` per field and an `override val message` it
+writes itself. A field named `message` was therefore declared twice in
+`MobileException.OperationFailed`, and the Kotlin bindings of every generated
+bridge failed to compile. The field is now `reason`.
+
+Regenerate `mobile_bridge/src/errors.rs` and the bindings. Code that reads the
+field changes:
+
+| | Before | After |
+|---|---|---|
+| Rust | `MobileError::OperationFailed { message }` | `MobileError::OperationFailed { reason }` |
+| Swift | `catch MobileError.OperationFailed(let message)` | `catch MobileError.OperationFailed(let reason)` |
+| Kotlin | did not compile | `e.reason` on `MobileException.OperationFailed` |
+
 ---
 
 ## v2.0.2 to v2.1.0: Shared enum names, and Teksilo 0.29
