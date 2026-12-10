@@ -106,20 +106,18 @@ pub fn get_generate_rust_files_progress(
     long_operation_manager.get_operation_progress(operation_id)
 }
 
+/// `Ok(None)` means the operation is still running, and nothing else does.
+/// An operation that failed, was cancelled, or is not known returns an error
+/// that downcasts to `common::long_operation::OperationError`.
 pub fn get_generate_rust_files_result(
     long_operation_manager: &LongOperationManager,
     operation_id: &str,
 ) -> Result<Option<GenerateRustFilesReturnDto>> {
-    // Get the operation result as a JSON string
-    let result_json = long_operation_manager.get_operation_result(operation_id);
-
-    // If there's no result, return None
-    if result_json.is_none() {
+    let Some(result_json) = long_operation_manager.get_operation_outcome(operation_id)? else {
         return Ok(None);
-    }
-
+    };
     // Parse the JSON string into a GenerateRustFilesReturnDto
-    let result_dto: GenerateRustFilesReturnDto = serde_json::from_str(&result_json.unwrap())?;
+    let result_dto: GenerateRustFilesReturnDto = serde_json::from_str(&result_json)?;
 
     Ok(Some(result_dto))
 }

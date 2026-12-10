@@ -57,26 +57,28 @@ pub fn get_{{ uc.snake_name }}_progress(
     long_operation_manager.get_operation_progress(operation_id)
 }
 
+/// The result of a {{ uc.snake_name }} operation, for a caller that polls.
+///
+/// `Ok(None)` means the operation is still running, and nothing else does.
+/// An operation that failed, was cancelled, or is not known returns an error
+/// that downcasts to `common::long_operation::OperationError`.
 pub fn get_{{ uc.snake_name }}_result(
     long_operation_manager: &LongOperationManager,
     operation_id: &str,
 ) ->
 Result<Option<{% if uc.dto_out %}{{ uc.dto_out.pascal_name }}{% else %}(){% endif %}>> {
-    // Get the operation result as a JSON string
-    let result_json = long_operation_manager.get_operation_result(operation_id);
-
-    // If there's no result, return None
-    if result_json.is_none() {
-        return Ok(None);
-    }
-
 {%- if uc.dto_out %}
+    let Some(result_json) = long_operation_manager.get_operation_outcome(operation_id)? else {
+        return Ok(None);
+    };
     // Parse the JSON string into a {{ uc.dto_out.pascal_name }}
-    let result_dto: {{ uc.dto_out.pascal_name }} = serde_json::from_str(&result_json.unwrap())?;
+    let result_dto: {{ uc.dto_out.pascal_name }} = serde_json::from_str(&result_json)?;
 
     Ok(Some(result_dto))
 {%- else %}
-    Ok(Some(()))
+    Ok(long_operation_manager
+        .get_operation_outcome(operation_id)?
+        .map(|_| ()))
 {%- endif %}
 }
 

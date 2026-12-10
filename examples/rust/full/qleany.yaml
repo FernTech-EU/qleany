@@ -554,6 +554,11 @@ features:
       # Regular command with no dto_in and no dto_out
       - name: cleanup_completed
         entities: [Task, Comment]
+      # Long operation with no dto_in and no dto_out: its result says only
+      # that it has finished
+      - name: reindex_tasks
+        long_operation: true
+        entities: [Task]
 ui:
   rust_cli: true
   rust_teksilo: true

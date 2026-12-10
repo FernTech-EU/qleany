@@ -7,7 +7,7 @@
 #![allow(unused_imports, dead_code)]
 
 use crate::app_context::AppContext;
-use common::long_operation::{OperationProgress, OperationStatus};
+use common::long_operation::{OperationError, OperationProgress, OperationStatus};
 
 /// Request cancellation of the long operation with `operation_id`.
 /// Returns `true` if the operation existed (was still tracked). The running use
@@ -38,9 +38,22 @@ pub fn is_operation_finished(ctx: &AppContext, operation_id: &str) -> Option<boo
 
 /// The serialized (JSON) result of a completed operation, if any. Feature
 /// commands expose a typed `get_<uc>_result`; this is the untyped fallback.
+/// `None` is also what a failed or cancelled operation returns: to poll, use
+/// [`get_operation_outcome`].
 pub fn get_operation_result(ctx: &AppContext, operation_id: &str) -> Option<String> {
     common::long_operation::lock_or_recover(&ctx.long_operation_manager)
         .get_operation_result(operation_id)
+}
+
+/// What an operation has produced so far: `Ok(None)` while it runs,
+/// `Ok(Some(json))` once it has completed, and the reason there is no result
+/// otherwise (failed, cancelled, or unknown id).
+pub fn get_operation_outcome(
+    ctx: &AppContext,
+    operation_id: &str,
+) -> Result<Option<String>, OperationError> {
+    common::long_operation::lock_or_recover(&ctx.long_operation_manager)
+        .get_operation_outcome(operation_id)
 }
 
 /// Ids of all currently tracked operations.

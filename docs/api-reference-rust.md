@@ -387,7 +387,8 @@ pub fn get_generate_code_progress(
     operation_id: &str,
 ) -> Option<OperationProgress>
 
-// Get result
+// Get result: Ok(None) while running, Ok(Some(dto)) once completed,
+// Err once failed or cancelled, or for an unknown id
 pub fn get_generate_code_result(
     long_operation_manager: &LongOperationManager,
     operation_id: &str,
@@ -438,11 +439,23 @@ if let Some(progress) = controller::get_generate_code_progress(&long_op_manager,
     println!("{}% - {}", progress.percentage, progress.message.unwrap_or_default());
 }
 
-// Get result when done
-if let Some(result) = controller::get_generate_code_result(&long_op_manager, &op_id)? {
-    println!("Generated {} files", result.file_count);
+// Poll for the result. `Ok(None)` means "still running" and nothing else.
+use common::long_operation::OperationError;
+
+match controller::get_generate_code_result(&long_op_manager, &op_id) {
+    Ok(Some(result)) => println!("Generated {} files", result.file_count),
+    Ok(None) => { /* still running: ask again later */ }
+    Err(err) => match err.downcast_ref::<OperationError>() {
+        Some(OperationError::Failed(reason)) => eprintln!("failed: {reason}"),
+        Some(OperationError::Cancelled) => eprintln!("cancelled"),
+        Some(OperationError::NotFound(id)) => eprintln!("no operation {id}"),
+        None => eprintln!("the result could not be read: {err:#}"),
+    },
 }
 ```
+
+To wait without polling, block on `long_op_manager.completion_signal()` (taken
+before releasing any lock on the manager) and read the result once it returns.
 
 ---
 

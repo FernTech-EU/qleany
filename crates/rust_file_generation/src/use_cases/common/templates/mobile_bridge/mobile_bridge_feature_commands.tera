@@ -330,18 +330,32 @@ impl MobileBackend {
         })
     }
 
-    /// Get the result of a {{ uc.snake_name }} operation.
-    /// Returns None if the operation is still in progress.
+    /// Get the result of a {{ uc.snake_name }} operation, for a caller that polls.
+    ///
+{%- if uc.dto_out %}
+    /// Returns None only while the operation is still running. Once it has
+{%- else %}
+    /// The operation has no output, so this returns whether it has completed:
+    /// false only while the operation is still running. Once it has
+{%- endif %}
+    /// ended without a result this fails instead: with `OperationFailed` and
+    /// the reason when it failed, with `OperationCancelled` when it was
+    /// cancelled.
     pub fn {{ feature.snake_name }}_get_{{ uc.snake_name }}_result(
         &self,
         operation_id: String,
-    ) -> Result<Option<{% if uc.dto_out %}Mobile{{ feature.pascal_name }}{{ uc.dto_out.pascal_name }}{% else %}(){% endif %}>, MobileError> {
+    ) -> Result<{% if uc.dto_out %}Option<Mobile{{ feature.pascal_name }}{{ uc.dto_out.pascal_name }}>{% else %}bool{% endif %}, MobileError> {
+        if let Some(error) = self.long_operation_error(&operation_id) {
+            return Err(error);
+        }
         frontend::commands::{{ feature.snake_name }}_commands::get_{{ uc.snake_name }}_result(
             &self.ctx,
             &operation_id,
         )
         {%- if uc.dto_out %}
         .map(|opt| opt.map(Mobile{{ feature.pascal_name }}{{ uc.dto_out.pascal_name }}::from))
+        {%- else %}
+        .map(|done| done.is_some())
         {%- endif %}
         .map_err(MobileError::from)
     }

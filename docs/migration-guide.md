@@ -57,6 +57,55 @@ field changes:
 | Swift | `catch MobileError.OperationFailed(let message)` | `catch MobileError.OperationFailed(let reason)` |
 | Kotlin | did not compile | `e.reason` on `MobileException.OperationFailed` |
 
+### Changed: the result of a long operation says how it ended
+
+A long operation stores a result only when it succeeds. The generated
+`get_<use_case>_result` read that store and nothing else, so it returned
+`Ok(None)` for an operation that had failed or been cancelled, exactly as for
+one still running. A caller polling it waited forever; the documented way out
+was a second call to `get_operation_status()`, which the mobile bridge did not
+expose at all.
+
+`Ok(None)` now means "still running" and nothing else:
+
+| Operation | `get_<use_case>_result` before | now |
+|-----------|-------------------------------|-----|
+| running | `Ok(None)` | `Ok(None)` |
+| completed | `Ok(Some(dto))` | `Ok(Some(dto))` |
+| failed | `Ok(None)` | `Err`, downcasts to `OperationError::Failed(reason)` |
+| cancelled | `Ok(None)` | `Err`, downcasts to `OperationError::Cancelled` |
+| unknown id | `Ok(None)` | `Err`, downcasts to `OperationError::NotFound(id)` |
+
+`common::long_operation` gains the `OperationError` enum and
+`LongOperationManager::get_operation_outcome()`, which the typed getters call;
+`frontend::commands::long_operation_commands` gains `get_operation_outcome()`.
+The signatures of the typed getters are unchanged, and so is
+`get_operation_result()`.
+
+In the mobile bridge, `<feature>_get_<use_case>_result` fails with
+`MobileError::OperationFailed { reason }` or the new
+`MobileError::OperationCancelled`; Kotlin throws
+`MobileException.OperationFailed` / `MobileException.OperationCancelled` from the
+`...ResultAsync` wrappers, Swift throws the matching `MobileError` cases.
+
+A long operation with no output DTO made the bridge fail to compile, since
+UniFFI cannot lower `Option<()>`. Its bridge result method now returns `bool`,
+`false` while it runs and `true` once it has completed, and its Kotlin and Swift
+wrappers return `Boolean` / `Bool` instead of `Unit` / `()`.
+
+Regenerate `common/src/long_operation.rs`, each feature's
+`<feature>_controller.rs`, `frontend/src/commands/long_operation_commands.rs`
+and, with the mobile bridge, `mobile_bridge/src/{backend,errors}.rs`,
+`mobile_bridge/src/<feature>_commands.rs` and the Kotlin and Swift wrappers.
+What to change in your own code:
+
+- A loop that polls `get_<use_case>_result` and treats `Err` as fatal now ends
+  on a failure or a cancellation, which is the point. If it reads the status
+  first to tell them apart, that still works and is no longer needed.
+- Code that relied on `Ok(None)` after a cancellation, or for an id it never
+  started, must handle the error.
+- A `match` on `MobileError` gains the `OperationCancelled` arm.
+
 ---
 
 ## v2.0.2 to v2.1.0: Shared enum names, and Teksilo 0.29

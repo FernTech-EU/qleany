@@ -1684,10 +1684,10 @@ fn strip_trailing_whitespace_keeps_line_endings_and_content() {
     assert_eq!(super::strip_trailing_whitespace("x\n"), "x\n");
 }
 
-/// A feature `mentions` whose one use case returns a DTO with two enums of the
-/// feature's own. `MentionHits` carries the other one, `MentionHit`, in a
-/// complex variant, next to `Kind`, which the feature does not declare and so
-/// stands for an entity enum.
+/// A feature `mentions` with two long operations. `scan` returns a DTO with
+/// two enums of the feature's own: `MentionHits` carries the other one,
+/// `MentionHit`, in a complex variant, next to `Kind`, which the feature does
+/// not declare and so stands for an entity enum. `reindex` has no DTO at all.
 fn feature_with_nested_dto_enums_snapshot(
     file_name: &str,
     template_name: &str,
@@ -1706,7 +1706,22 @@ fn feature_with_nested_dto_enums_snapshot(
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
             name: "mentions".into(),
-            use_cases: vec![100],
+            use_cases: vec![100, 101],
+        },
+    );
+    uow.use_cases.insert(
+        101,
+        UseCase {
+            id: 101,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            name: "reindex".into(),
+            entities: vec![],
+            undoable: false,
+            read_only: false,
+            long_operation: true,
+            dto_in: None,
+            dto_out: None,
         },
     );
     uow.use_cases.insert(
@@ -1719,7 +1734,7 @@ fn feature_with_nested_dto_enums_snapshot(
             entities: vec![],
             undoable: false,
             read_only: true,
-            long_operation: false,
+            long_operation: true,
             dto_in: None,
             dto_out: Some(200),
         },
@@ -1901,4 +1916,52 @@ fn mobile_error_fields_do_not_redeclare_exception_members() {
             "MobileError has a field `{field}`, which a Kotlin or Swift error already declares"
         );
     }
+}
+
+/// `Ok(None)` from a typed result getter must mean "still running" and nothing
+/// else, so the controller asks the manager for the outcome, which is an error
+/// for an operation that failed, was cancelled or is unknown.
+#[test]
+fn feature_controller_result_getters_report_how_the_operation_ended() {
+    let snap =
+        feature_with_nested_dto_enums_snapshot("mentions_controller.rs", "feature_controller");
+    let code = super::generate_code_with_snapshot(&snap).expect("render the controller");
+
+    for getter in ["get_scan_result", "get_reindex_result"] {
+        let bodies = fn_bodies(&code, getter);
+        assert_eq!(bodies.len(), 1, "{getter} is generated once");
+        assert!(
+            bodies[0].contains("get_operation_outcome(operation_id)?"),
+            "{getter} must propagate a failure:\n{}",
+            bodies[0]
+        );
+        assert!(!bodies[0].contains("get_operation_result("));
+    }
+    assert_is_valid_rust(&code, "feature_controller");
+}
+
+/// The bridge's result methods are all a mobile app has to poll: they fail for
+/// an operation that failed or was cancelled. `Option<()>` is not a type UniFFI
+/// can lower, so an operation without an output DTO answers with a boolean.
+#[test]
+fn mobile_bridge_result_methods_report_how_the_operation_ended() {
+    let snap = feature_with_nested_dto_enums_snapshot(
+        "mentions_commands.rs",
+        "mobile_bridge_feature_commands",
+    );
+    let code = super::generate_code_with_snapshot(&snap).expect("render the bridge module");
+
+    for getter in ["mentions_get_scan_result", "mentions_get_reindex_result"] {
+        let bodies = fn_bodies(&code, getter);
+        assert_eq!(bodies.len(), 1, "{getter} is generated once");
+        assert!(
+            bodies[0].contains("if let Some(error) = self.long_operation_error(&operation_id)"),
+            "{getter} must report a failed or cancelled operation:\n{}",
+            bodies[0]
+        );
+    }
+    assert!(!code.contains("Option<()>"));
+    assert!(code.contains("-> Result<Option<MobileMentionsScanResultDto>, MobileError>"));
+    assert!(code.contains("-> Result<bool, MobileError>"));
+    assert_is_valid_rust(&code, "mobile_bridge_feature_commands");
 }

@@ -139,9 +139,33 @@ Feature use cases follow one of five patterns depending on their properties:
 | 2 | non-undoable, no DTO in | `fn {feature}_{uc}() -> Result` |
 | 3 | undoable, has DTO in | `fn {feature}_{uc}(stack_id, dto) -> Result` |
 | 4 | undoable, no DTO in | `fn {feature}_{uc}(stack_id) -> Result` |
-| 5 | long operation | `start_{feature}_{uc}()`, `get_{feature}_{uc}_progress()`, `get_{feature}_{uc}_result()` |
+| 5 | long operation | `{feature}_{uc}()` returns an operation id; `{feature}_get_{uc}_progress(id)`, `{feature}_get_{uc}_result(id)` |
 
 Long operations can be cancelled with `cancel_operation(operation_id)`.
+
+`{feature}_get_{uc}_result(id)` is what a caller polls. Its four answers are distinct:
+
+| Operation | Rust | Kotlin | Swift |
+|-----------|------|--------|-------|
+| still running | `Ok(None)` | `null` | `nil` |
+| completed | `Ok(Some(dto))` | the DTO | the DTO |
+| failed | `Err(MobileError::OperationFailed { reason })` | throws `MobileException.OperationFailed` | throws `MobileError.OperationFailed(reason:)` |
+| cancelled | `Err(MobileError::OperationCancelled)` | throws `MobileException.OperationCancelled` | throws `MobileError.OperationCancelled` |
+
+A use case without an output DTO has nothing to return, so its result method returns a boolean instead: `false` while it runs, `true` once it has completed. It fails the same way.
+
+```kotlin
+suspend fun export(backend: MobileBackend, dto: MobileProjectManagementExportProjectDataDto): MobileProjectManagementExportResultDto {
+    val id = backend.projectManagementExportProjectDataAsync(dto)
+    while (true) {
+        // Throws once the operation has failed or been cancelled.
+        backend.projectManagementGetExportProjectDataResultAsync(id)?.let { return it }
+        delay(100)
+    }
+}
+```
+
+An id the backend does not know is reported as `OperationFailed` too.
 
 ## Event System
 
@@ -233,6 +257,7 @@ Flume channels are MPMC (competing consumers). The `MobileBackend` takes the onl
 All fallible methods return `MobileError`:
 - `OperationFailed { reason }`: wraps `anyhow::Error`; `reason` is its whole context chain
 - `NotFound { entity, id }`: entity not found
+- `OperationCancelled`: a long operation was cancelled, so it has no result
 
 In Kotlin each variant is an exception (`MobileException.OperationFailed`), so read `e.reason`; `e.message` is the text UniFFI builds from the fields. In Swift, match `catch MobileError.OperationFailed(let reason)`. The field is not called `message` because a Kotlin exception already has a member of that name, and a field redeclaring it does not compile.
 

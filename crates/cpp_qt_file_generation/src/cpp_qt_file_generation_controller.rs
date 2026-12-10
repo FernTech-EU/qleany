@@ -65,19 +65,20 @@ pub fn get_generate_cpp_qt_files_progress(
     long_operation_manager.get_operation_progress(operation_id)
 }
 
+/// The result of a generate_cpp_qt_files operation, for a caller that polls.
+///
+/// `Ok(None)` means the operation is still running, and nothing else does.
+/// An operation that failed, was cancelled, or is not known returns an error
+/// that downcasts to `common::long_operation::OperationError`.
 pub fn get_generate_cpp_qt_files_result(
     long_operation_manager: &LongOperationManager,
     operation_id: &str,
 ) -> Result<Option<GenerateCppQtFilesReturnDto>> {
-    // Get the operation result as a JSON string
-    let result_json = long_operation_manager.get_operation_result(operation_id);
-
-    // If there's no result, return None
-    if result_json.is_none() {
+    let Some(result_json) = long_operation_manager.get_operation_outcome(operation_id)? else {
         return Ok(None);
-    }
+    };
     // Parse the JSON string into a GenerateCppQtFilesReturnDto
-    let result_dto: GenerateCppQtFilesReturnDto = serde_json::from_str(&result_json.unwrap())?;
+    let result_dto: GenerateCppQtFilesReturnDto = serde_json::from_str(&result_json)?;
 
     Ok(Some(result_dto))
 }
@@ -100,18 +101,18 @@ pub fn get_fill_code_in_cpp_qt_files_progress(
     long_operation_manager.get_operation_progress(operation_id)
 }
 
+/// The result of a fill_code_in_cpp_qt_files operation, for a caller that polls.
+///
+/// `Ok(None)` means the operation is still running, and nothing else does.
+/// An operation that failed, was cancelled, or is not known returns an error
+/// that downcasts to `common::long_operation::OperationError`.
 pub fn get_fill_code_in_cpp_qt_files_result(
     long_operation_manager: &LongOperationManager,
     operation_id: &str,
 ) -> Result<Option<()>> {
-    // Get the operation result as a JSON string
-    let result_json = long_operation_manager.get_operation_result(operation_id);
-
-    // If there's no result, return None
-    if result_json.is_none() {
-        return Ok(None);
-    }
-    Ok(Some(()))
+    Ok(long_operation_manager
+        .get_operation_outcome(operation_id)?
+        .map(|_| ()))
 }
 
 pub fn generate_cpp_qt_prompt(

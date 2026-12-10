@@ -228,6 +228,8 @@ get_[use_case_name]_progress(id) → returns progress (percentage + message)
 get_[use_case_name]_result(id)   → returns the output DTO
 ```
 
+In Rust the result getter returns `Ok(None)` while the operation runs and an error once it has failed or been cancelled, so polling it is enough to learn how the operation ended.
+
 To cancel, call `cancel_operation(id)` on the long operation manager.
 
 ### C++/Qt
@@ -636,7 +638,9 @@ event_hub.send_event(Event {
 });
 ```
 
-On failure, no result is stored. The controller's `get_*_result()` returns `Ok(None)`, which is **ambiguous**: it also returns `Ok(None)` when the operation is still running. Callers must check the operation status separately via `get_operation_status()` to distinguish "not finished yet" from "failed." The error message is available through the status enum and through the event's JSON payload.
+On failure, no result is stored, and the controller's `get_*_result()` returns the failure: an `Err` that downcasts to `common::long_operation::OperationError::Failed(reason)`. A cancelled operation returns `OperationError::Cancelled`, and an id the manager does not track `OperationError::NotFound`. `Ok(None)` is left with one meaning, "still running", so a caller may poll `get_*_result()` alone. The error message is also available through `get_operation_status()` and through the event's JSON payload.
+
+`LongOperationManager::get_operation_result()`, the untyped getter, still returns `None` for all of these; `get_operation_outcome()` is its pollable counterpart, and what the typed getters call.
 
 ### Summary
 
@@ -649,7 +653,7 @@ On failure, no result is stored. The controller's `get_*_result()` returns `Ok(N
 | Undo fails | Command moved back from redo to undo stack (retryable) | Command re-pushed to undo stack (retryable) |
 | Redo fails | Command dropped from undo stack | Command re-pushed to redo stack (retryable) |
 | Composite undo partially fails | N/A (composites are Rust-only) | Short-circuits; already-undone sub-commands stay committed; composite dropped |
-| Long operation fails | `operationFailed` signal emitted; no result stored | `Failed` status set; `Failed` event emitted; `get_*_result()` returns `None` |
+| Long operation fails | `operationFailed` signal emitted; no result stored | `Failed` status set; `Failed` event emitted; `get_*_result()` returns `Err(OperationError::Failed)` |
 
 ## Where the Code Lives
 

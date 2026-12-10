@@ -9,6 +9,7 @@
 
 use std::sync::{Arc, Mutex};
 use frontend::AppContext;
+use crate::errors::MobileError;
 use crate::events::{
     MobileAutoSaveListener, MobileEventDispatcher, MobileEventListener,
     start_event_dispatch,
@@ -96,5 +97,120 @@ impl MobileBackend {
     pub fn remove_auto_save_listener(&self) {
         let mut disp = self.dispatcher.lock().unwrap();
         disp.auto_save_listener = None;
+    }
+}
+
+impl MobileBackend {
+    /// The error a `<feature>_get_<use_case>_result` method returns for an
+    /// operation that ended without a result: its reason when it failed,
+    /// `OperationCancelled` when it was cancelled. `None` while the operation
+    /// runs, once it has completed, and for an id that is not tracked.
+    ///
+    /// Without it a failure looked like an operation still running: the
+    /// result methods answered "not yet" forever, and only the
+    /// `LongOperationFailed` event said what had happened.
+    pub(crate) fn long_operation_error(&self, operation_id: &str) -> Option<MobileError> {
+        use common::long_operation::OperationStatus;
+
+        let status = common::long_operation::lock_or_recover(&self.ctx.long_operation_manager)
+            .get_operation_status(operation_id);
+        match status {
+            Some(OperationStatus::Failed(reason)) => Some(MobileError::OperationFailed { reason }),
+            Some(OperationStatus::Cancelled) => Some(MobileError::OperationCancelled),
+            Some(OperationStatus::Running) | Some(OperationStatus::Completed) | None => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::long_operation::{LongOperation, OperationProgress};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    /// Ends as soon as it is told to, with the outcome it was given.
+    struct Scripted {
+        fail: bool,
+        release: flume::Receiver<()>,
+    }
+
+    impl LongOperation for Scripted {
+        type Output = u32;
+
+        fn execute(
+            &self,
+            _progress_callback: Box<dyn Fn(OperationProgress) + Send>,
+            cancel_flag: Arc<AtomicBool>,
+        ) -> anyhow::Result<Self::Output> {
+            while self.release.recv_timeout(Duration::from_millis(5)).is_err() {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    anyhow::bail!("stopped at a checkpoint");
+                }
+            }
+            if self.fail {
+                anyhow::bail!("disk full");
+            }
+            Ok(7)
+        }
+    }
+
+    fn start(backend: &MobileBackend, fail: bool) -> (String, flume::Sender<()>) {
+        let (release_tx, release) = flume::bounded(1);
+        let id = common::long_operation::lock_or_recover(&backend.ctx.long_operation_manager)
+            .start_operation(Scripted { fail, release });
+        (id, release_tx)
+    }
+
+    fn wait(backend: &MobileBackend, id: &str) {
+        let completion =
+            common::long_operation::lock_or_recover(&backend.ctx.long_operation_manager)
+                .completion_signal();
+        assert!(completion.wait_for(id, Some(Duration::from_secs(5))));
+    }
+
+    #[test]
+    fn a_failed_operation_reports_its_reason() {
+        let backend = MobileBackend::new();
+        let (id, release) = start(&backend, true);
+        assert!(backend.long_operation_error(&id).is_none(), "still running");
+
+        release.send(()).unwrap();
+        wait(&backend, &id);
+        match backend.long_operation_error(&id) {
+            Some(MobileError::OperationFailed { reason }) => assert_eq!(reason, "disk full"),
+            other => panic!("expected OperationFailed, got {other:?}"),
+        }
+        backend.shutdown();
+    }
+
+    #[test]
+    fn a_cancelled_operation_reports_cancellation() {
+        let backend = MobileBackend::new();
+        let (id, _release) = start(&backend, false);
+
+        assert!(backend.cancel_operation(id.clone()));
+        assert!(matches!(
+            backend.long_operation_error(&id),
+            Some(MobileError::OperationCancelled)
+        ));
+        wait(&backend, &id);
+        assert!(matches!(
+            backend.long_operation_error(&id),
+            Some(MobileError::OperationCancelled)
+        ));
+        backend.shutdown();
+    }
+
+    #[test]
+    fn a_completed_or_unknown_operation_reports_no_error() {
+        let backend = MobileBackend::new();
+        let (id, release) = start(&backend, false);
+        release.send(()).unwrap();
+        wait(&backend, &id);
+
+        assert!(backend.long_operation_error(&id).is_none());
+        assert!(backend.long_operation_error("op_never").is_none());
+        backend.shutdown();
     }
 }

@@ -10,6 +10,7 @@ direct_access = { workspace = true }
 project_management = { workspace = true }
 task_management = { workspace = true }
 frontend = { workspace = true }
+mobile_bridge = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }

@@ -51,6 +51,7 @@ direct_access = { package = "full-rust-app-direct-access", version = "0.0.1", pa
 project_management = { package = "full-rust-app-project-management", version = "0.0.1", path = "tested_project/crates/project_management" }
 task_management = { package = "full-rust-app-task-management", version = "0.0.1", path = "tested_project/crates/task_management" }
 frontend = { package = "full-rust-app-frontend", version = "0.0.1", path = "tested_project/crates/frontend" }
+mobile_bridge = { package = "full-rust-app-mobile-bridge", version = "0.0.1", path = "tested_project/crates/mobile_bridge" }
 
 # Debuginfo, not compilation, dominates a Teksilo project's disk footprint.
 # Measured on examples/rust/full: under Cargo's default `debug = 2` the demo

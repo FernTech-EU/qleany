@@ -293,10 +293,20 @@ suspend fun MobileBackend.{{ full_uc_name | camelCase }}Async(
         )
     }
 
-/** Get the result of a {{ uc.snake_name }} operation asynchronously. */
+/**
+ * Get the result of a {{ uc.snake_name }} operation asynchronously.
+ *
+{%- if uc.dto_out %}
+ * Returns null only while the operation is still running.
+{%- else %}
+ * Returns false only while the operation is still running, true once it has completed.
+{%- endif %}
+ * @throws MobileException.OperationFailed when the operation failed; `reason` says why.
+ * @throws MobileException.OperationCancelled when the operation was cancelled.
+ */
 suspend fun MobileBackend.{{ feature.snake_name | camelCase }}Get{{ uc.pascal_name }}ResultAsync(
     operationId: String
-): {% if uc.dto_out %}Mobile{{ feature.pascal_name }}{{ uc.dto_out.pascal_name }}?{% else %}Unit{% endif %} =
+): {% if uc.dto_out %}Mobile{{ feature.pascal_name }}{{ uc.dto_out.pascal_name }}?{% else %}Boolean{% endif %} =
     withContext(Dispatchers.IO) { {{ feature.snake_name | camelCase }}Get{{ uc.pascal_name }}Result(operationId) }
 
 {%- elif uc.inner.undoable %}
