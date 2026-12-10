@@ -58,7 +58,9 @@ impl MobileBackend {
     ///
     /// This is operation-agnostic: it works for any long operation
     /// started through any feature controller.
-    /// Returns true if the operation was found and cancellation was requested.
+    /// Returns true if the operation is known. That does not say it was
+    /// cancelled: one that had already completed or failed keeps its outcome.
+    /// The operation's result method says how it ended.
     pub fn cancel_operation(&self, operation_id: String) -> bool {
         let lom = self.ctx.long_operation_manager.lock().unwrap();
         lom.cancel_operation(&operation_id)
@@ -102,31 +104,89 @@ impl MobileBackend {
 }
 
 impl MobileBackend {
-    /// The error a `<feature>_get_<use_case>_result` method returns for an
-    /// operation that ended without a result: its reason when it failed,
-    /// `OperationCancelled` when it was cancelled. `None` while the operation
-    /// runs, once it has completed, and for an id that is not tracked.
+    /// What a `<feature>_get_<use_case>_result` method returns, given what the
+    /// frontend getter of that use case answered (`polled`).
     ///
-    /// Without it a failure looked like an operation still running: the
-    /// result methods answered "not yet" forever, and only the
-    /// `LongOperationFailed` event said what had happened.
-    pub(crate) fn long_operation_error(&self, operation_id: &str) -> Option<MobileError> {
-        use common::long_operation::OperationStatus;
-
-        let status = common::long_operation::lock_or_recover(&self.ctx.long_operation_manager)
-            .get_operation_status(operation_id);
-        match status {
-            Some(OperationStatus::Failed(reason)) => Some(MobileError::OperationFailed { reason }),
-            Some(OperationStatus::Cancelled) => Some(MobileError::OperationCancelled),
-            Some(OperationStatus::Running) | Some(OperationStatus::Completed) | None => None,
+    /// The getter is called once, by the caller, and its answer is the result
+    /// when there is one. Otherwise the operation's state is read here, after
+    /// the getter, and decides: see [`settle_long_operation_result`]. Reading
+    /// it second is what makes the answer consistent: the final state of an
+    /// operation does not change, so a failure or a cancellation that lands
+    /// between the two reads is reported as what it is.
+    ///
+    /// The state is asked of the manager through `get_operation_status` and
+    /// `get_operation_result` only, so this compiles and answers the same way
+    /// against backend crates generated before the frontend getters reported
+    /// failures themselves, where `polled` is `Ok(None)` for an operation that
+    /// failed, was cancelled or is unknown.
+    pub(crate) fn long_operation_result<T>(
+        &self,
+        operation_id: &str,
+        polled: anyhow::Result<Option<T>>,
+    ) -> Result<Option<T>, MobileError> {
+        if let Ok(Some(value)) = polled {
+            return Ok(Some(value));
         }
+        let (status, has_result) = {
+            let manager = common::long_operation::lock_or_recover(&self.ctx.long_operation_manager);
+            (
+                manager.get_operation_status(operation_id),
+                manager.get_operation_result(operation_id).is_some(),
+            )
+        };
+        settle_long_operation_result(operation_id, polled, status, has_result)
+    }
+}
+
+/// Decides what a result method returns from the frontend getter's answer
+/// (`polled`) and the operation's state read after it (`status`, and
+/// `has_result`: whether the manager holds a result for the id).
+///
+/// | State | Returned |
+/// |-------|----------|
+/// | the getter has a result | `Ok(Some(result))` |
+/// | failed | `Err(OperationFailed { reason })`, the operation's own message |
+/// | cancelled | `Err(OperationCancelled)` |
+/// | not tracked, and no result kept | `Err(OperationNotFound { operation_id })` |
+/// | completed, and no result stored | `Err(OperationFailed)`: the result could not be serialized |
+/// | running | `Ok(None)` |
+/// | the getter failed for another reason | `Err(OperationFailed)` with the getter's error, e.g. a result that is not of this use case's type |
+///
+/// The state wins over the getter's error, so the reason of a failure is the
+/// operation's message without the getter's context around it, whether or not
+/// the getter reports failures itself.
+pub(crate) fn settle_long_operation_result<T>(
+    operation_id: &str,
+    polled: anyhow::Result<Option<T>>,
+    status: Option<common::long_operation::OperationStatus>,
+    has_result: bool,
+) -> Result<Option<T>, MobileError> {
+    use common::long_operation::OperationStatus;
+
+    match (polled, status) {
+        (Ok(Some(value)), _) => Ok(Some(value)),
+        (_, Some(OperationStatus::Failed(reason))) => Err(MobileError::OperationFailed { reason }),
+        (_, Some(OperationStatus::Cancelled)) => Err(MobileError::OperationCancelled),
+        (_, None) if !has_result => Err(MobileError::OperationNotFound {
+            operation_id: operation_id.to_string(),
+        }),
+        (Ok(None), Some(OperationStatus::Completed)) if !has_result => {
+            Err(MobileError::OperationFailed {
+                reason: "the operation completed but its result could not be serialized"
+                    .to_string(),
+            })
+        }
+        // Still running; or the result arrived between the two reads, and the
+        // next call returns it.
+        (Ok(None), _) => Ok(None),
+        (Err(error), _) => Err(MobileError::from(error)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::long_operation::{LongOperation, OperationProgress};
+    use common::long_operation::{LongOperation, OperationProgress, OperationStatus};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
@@ -170,48 +230,168 @@ mod tests {
         assert!(completion.wait_for(id, Some(Duration::from_secs(5))));
     }
 
+    /// What a typed frontend getter does for a `u32` result, in the two forms
+    /// a backend may have been generated with.
+    #[derive(Clone, Copy, Debug)]
+    enum Getter {
+        /// Reports a failure, a cancellation or an unknown id as an error.
+        ReportsHowItEnded,
+        /// Reads the stored result and nothing else: `Ok(None)` for an
+        /// operation that failed, was cancelled or is unknown, as backends
+        /// generated by Qleany 2.1.0 and older do.
+        ReadsTheResultOnly,
+    }
+
+    const GETTERS: [Getter; 2] = [Getter::ReportsHowItEnded, Getter::ReadsTheResultOnly];
+
+    /// Both forms are written here against `get_operation_status` and
+    /// `get_operation_result`, which every backend has.
+    fn poll(backend: &MobileBackend, getter: Getter, id: &str) -> Result<Option<u32>, MobileError> {
+        use anyhow::Context;
+
+        let polled: anyhow::Result<Option<u32>> = {
+            let manager =
+                common::long_operation::lock_or_recover(&backend.ctx.long_operation_manager);
+            let result = manager.get_operation_result(id);
+            let how_it_ended = match (getter, manager.get_operation_status(id)) {
+                (Getter::ReadsTheResultOnly, _) => Ok(()),
+                (_, Some(OperationStatus::Failed(reason))) => {
+                    Err(anyhow::anyhow!("operation failed: {reason}"))
+                }
+                (_, Some(OperationStatus::Cancelled)) => Err(anyhow::anyhow!("operation cancelled")),
+                (_, None) if result.is_none() => Err(anyhow::anyhow!("unknown operation: {id}")),
+                _ => Ok(()),
+            };
+            how_it_ended
+                .and_then(|()| Ok(result.map(|json| json.parse::<u32>()).transpose()?))
+                .context("getting scripted result")
+        };
+        backend.long_operation_result(id, polled)
+    }
+
+    #[test]
+    fn a_running_operation_has_no_result_yet() {
+        for getter in GETTERS {
+            let backend = MobileBackend::new();
+            let (id, release) = start(&backend, false);
+            assert!(matches!(poll(&backend, getter, &id), Ok(None)), "{getter:?}");
+            release.send(()).unwrap();
+            wait(&backend, &id);
+            backend.shutdown();
+        }
+    }
+
+    #[test]
+    fn a_completed_operation_returns_its_result() {
+        for getter in GETTERS {
+            let backend = MobileBackend::new();
+            let (id, release) = start(&backend, false);
+            release.send(()).unwrap();
+            wait(&backend, &id);
+            assert!(matches!(poll(&backend, getter, &id), Ok(Some(7))), "{getter:?}");
+            backend.shutdown();
+        }
+    }
+
     #[test]
     fn a_failed_operation_reports_its_reason() {
-        let backend = MobileBackend::new();
-        let (id, release) = start(&backend, true);
-        assert!(backend.long_operation_error(&id).is_none(), "still running");
-
-        release.send(()).unwrap();
-        wait(&backend, &id);
-        match backend.long_operation_error(&id) {
-            Some(MobileError::OperationFailed { reason }) => assert_eq!(reason, "disk full"),
-            other => panic!("expected OperationFailed, got {other:?}"),
+        for getter in GETTERS {
+            let backend = MobileBackend::new();
+            let (id, release) = start(&backend, true);
+            release.send(()).unwrap();
+            wait(&backend, &id);
+            match poll(&backend, getter, &id) {
+                // The operation's own message, without the getter's context.
+                Err(MobileError::OperationFailed { reason }) => {
+                    assert_eq!(reason, "disk full", "{getter:?}")
+                }
+                other => panic!("{getter:?}: expected OperationFailed, got {other:?}"),
+            }
+            backend.shutdown();
         }
-        backend.shutdown();
     }
 
     #[test]
     fn a_cancelled_operation_reports_cancellation() {
-        let backend = MobileBackend::new();
-        let (id, _release) = start(&backend, false);
+        for getter in GETTERS {
+            let backend = MobileBackend::new();
+            let (id, _release) = start(&backend, false);
 
-        assert!(backend.cancel_operation(id.clone()));
-        assert!(matches!(
-            backend.long_operation_error(&id),
-            Some(MobileError::OperationCancelled)
-        ));
-        wait(&backend, &id);
-        assert!(matches!(
-            backend.long_operation_error(&id),
-            Some(MobileError::OperationCancelled)
-        ));
-        backend.shutdown();
+            assert!(backend.cancel_operation(id.clone()));
+            // At once, before the worker has noticed, and afterwards.
+            assert!(
+                matches!(poll(&backend, getter, &id), Err(MobileError::OperationCancelled)),
+                "{getter:?}"
+            );
+            wait(&backend, &id);
+            assert!(
+                matches!(poll(&backend, getter, &id), Err(MobileError::OperationCancelled)),
+                "{getter:?}"
+            );
+            backend.shutdown();
+        }
     }
 
     #[test]
-    fn a_completed_or_unknown_operation_reports_no_error() {
-        let backend = MobileBackend::new();
-        let (id, release) = start(&backend, false);
-        release.send(()).unwrap();
-        wait(&backend, &id);
+    fn an_unknown_operation_is_not_found() {
+        for getter in GETTERS {
+            let backend = MobileBackend::new();
+            match poll(&backend, getter, "op_never") {
+                Err(MobileError::OperationNotFound { operation_id }) => {
+                    assert_eq!(operation_id, "op_never", "{getter:?}")
+                }
+                other => panic!("{getter:?}: expected OperationNotFound, got {other:?}"),
+            }
+            backend.shutdown();
+        }
+    }
 
-        assert!(backend.long_operation_error(&id).is_none());
-        assert!(backend.long_operation_error("op_never").is_none());
-        backend.shutdown();
+    /// A failure or a cancellation that lands after the getter answered "not
+    /// yet" and before the state is read is reported as what it is, and one
+    /// the getter already reported is not wrapped as a failure. This is the
+    /// decision itself, on every pair of answers the two reads can give.
+    #[test]
+    fn the_state_read_after_the_getter_decides() {
+        let settle = |polled: anyhow::Result<Option<u32>>, status, has_result| {
+            settle_long_operation_result("op_1", polled, status, has_result)
+        };
+        let cancelled = || anyhow::anyhow!("operation cancelled").context("getting x result");
+
+        // The getter said "running"; the operation ended before the state was read.
+        assert!(matches!(
+            settle(Ok(None), Some(OperationStatus::Cancelled), false),
+            Err(MobileError::OperationCancelled)
+        ));
+        assert!(matches!(
+            settle(Ok(None), Some(OperationStatus::Failed("disk full".into())), false),
+            Err(MobileError::OperationFailed { reason }) if reason == "disk full"
+        ));
+        // It completed in between: not an error, the next call has the result.
+        assert!(matches!(
+            settle(Ok(None), Some(OperationStatus::Completed), true),
+            Ok(None)
+        ));
+        // The getter reported the cancellation itself.
+        assert!(matches!(
+            settle(Err(cancelled()), Some(OperationStatus::Cancelled), false),
+            Err(MobileError::OperationCancelled)
+        ));
+        // A result is a result, whatever is read afterwards.
+        assert!(matches!(
+            settle(Ok(Some(7)), Some(OperationStatus::Cancelled), false),
+            Ok(Some(7))
+        ));
+        // Completed and cleaned up: the result outlives the handle.
+        assert!(matches!(settle(Ok(None), None, true), Ok(None)));
+        // Completed, and nothing was stored.
+        assert!(matches!(
+            settle(Ok(None), Some(OperationStatus::Completed), false),
+            Err(MobileError::OperationFailed { .. })
+        ));
+        // The getter failed on a result that is there: its error is the reason.
+        assert!(matches!(
+            settle(Err(anyhow::anyhow!("invalid type")), Some(OperationStatus::Completed), true),
+            Err(MobileError::OperationFailed { reason }) if reason == "invalid type"
+        ));
     }
 }

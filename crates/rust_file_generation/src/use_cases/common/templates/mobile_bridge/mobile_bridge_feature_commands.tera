@@ -340,24 +340,22 @@ impl MobileBackend {
 {%- endif %}
     /// ended without a result this fails instead: with `OperationFailed` and
     /// the reason when it failed, with `OperationCancelled` when it was
-    /// cancelled.
+    /// cancelled, with `OperationNotFound` when the id is not known. An
+    /// answer other than "still running" is final.
     pub fn {{ feature.snake_name }}_get_{{ uc.snake_name }}_result(
         &self,
         operation_id: String,
     ) -> Result<{% if uc.dto_out %}Option<Mobile{{ feature.pascal_name }}{{ uc.dto_out.pascal_name }}>{% else %}bool{% endif %}, MobileError> {
-        if let Some(error) = self.long_operation_error(&operation_id) {
-            return Err(error);
-        }
-        frontend::commands::{{ feature.snake_name }}_commands::get_{{ uc.snake_name }}_result(
+        let polled = frontend::commands::{{ feature.snake_name }}_commands::get_{{ uc.snake_name }}_result(
             &self.ctx,
             &operation_id,
-        )
+        );
+        self.long_operation_result(&operation_id, polled)
         {%- if uc.dto_out %}
         .map(|opt| opt.map(Mobile{{ feature.pascal_name }}{{ uc.dto_out.pascal_name }}::from))
         {%- else %}
         .map(|done| done.is_some())
         {%- endif %}
-        .map_err(MobileError::from)
     }
 
 {%- elif uc.inner.undoable %}

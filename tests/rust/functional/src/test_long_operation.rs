@@ -32,17 +32,43 @@ fn test_generic_surface_on_empty_context() {
     ctx.shutdown();
 }
 
-// The typed result getters are what a caller polls. The use cases of the
-// generated project are `unimplemented!()` scaffolds, so every long operation
-// started here fails at once: exactly the case where `get_<use_case>_result`
-// used to answer "not yet" forever, leaving the `LongOperationFailed` event as
-// the only trace of the failure.
+// The typed result getters are what a caller polls: `Ok(None)` while the
+// operation runs, its result once it has completed, and an error saying how
+// it ended otherwise. They used to answer "not yet" forever for an operation
+// that had failed or been cancelled.
+//
+// Two use cases of the generated project have a hand-written body here
+// (tests/rust/implemented/): `export_project_data` ends the way its `format`
+// asks, and `reindex_tasks`, which has no output, completes at once. The
+// others are `unimplemented!()` scaffolds, so `import_project` panics, which
+// the manager reports as a failure.
 
-use common::long_operation::{OperationError, lock_or_recover};
+use common::event::{Event, LongOperationEvent, Origin};
+use common::long_operation::{OperationError, OperationStatus, lock_or_recover};
 use frontend::commands::project_management_commands as pm;
 use frontend::commands::task_management_commands as tm;
+use mobile_bridge::project_management_commands::{
+    MobileProjectManagementExportProjectDataDto, MobileProjectManagementImportProjectDto,
+};
 use mobile_bridge::{MobileBackend, MobileError};
+use project_management::{ExportProjectDataDto, ExportResultDto, ImportProjectDto};
 use std::time::{Duration, Instant};
+
+fn export(format: &str) -> ExportProjectDataDto {
+    ExportProjectDataDto {
+        format: format.to_string(),
+        ..Default::default()
+    }
+}
+
+fn mobile_export(format: &str) -> MobileProjectManagementExportProjectDataDto {
+    MobileProjectManagementExportProjectDataDto {
+        project_id: 1,
+        format: format.to_string(),
+        include_comments: false,
+        project_uuid: None,
+    }
+}
 
 fn wait_until_finished(ctx: &AppContext, operation_id: &str) {
     let completion = lock_or_recover(&ctx.long_operation_manager).completion_signal();
@@ -52,31 +78,144 @@ fn wait_until_finished(ctx: &AppContext, operation_id: &str) {
     );
 }
 
+/// The kinds of the long operation events sent so far.
+fn long_operation_events(receiver: &flume::Receiver<Event>) -> Vec<LongOperationEvent> {
+    receiver
+        .try_iter()
+        .filter_map(|event| match event.origin {
+            Origin::LongOperation(kind) => Some(kind),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn test_result_of_a_completed_operation_is_its_dto() {
+    let ctx = AppContext::new();
+
+    let id = pm::export_project_data(&ctx, &export("json")).unwrap();
+    wait_until_finished(&ctx, &id);
+    assert_eq!(
+        pm::get_export_project_data_result(&ctx, &id).unwrap(),
+        Some(ExportResultDto {
+            data: "exported as json".to_string(),
+            // No project was created in this context.
+            total_exported: 0,
+            exported_task_priorities: vec![],
+        })
+    );
+    // Asking again gives the same answer, and so does asking after the
+    // manager has dropped the finished operation.
+    lo::cleanup_finished_operations(&ctx);
+    assert!(
+        pm::get_export_project_data_result(&ctx, &id)
+            .unwrap()
+            .is_some()
+    );
+
+    // Without an output DTO the result is `()`: `Some` once it has completed.
+    let id = tm::reindex_tasks(&ctx).unwrap();
+    wait_until_finished(&ctx, &id);
+    assert_eq!(tm::get_reindex_tasks_result(&ctx, &id).unwrap(), Some(()));
+
+    ctx.shutdown();
+}
+
+#[test]
+fn test_result_of_a_running_operation_is_none() {
+    let ctx = AppContext::new();
+
+    let id = pm::export_project_data(&ctx, &export("wait")).unwrap();
+    assert_eq!(pm::get_export_project_data_result(&ctx, &id).unwrap(), None);
+    assert_eq!(
+        lo::get_operation_status(&ctx, &id),
+        Some(OperationStatus::Running)
+    );
+
+    assert!(lo::cancel_operation(&ctx, &id));
+    wait_until_finished(&ctx, &id);
+    ctx.shutdown();
+}
+
 #[test]
 fn test_result_of_a_failed_operation_is_its_error() {
     let ctx = AppContext::new();
 
-    let with_output =
-        pm::export_project_data(&ctx, &project_management::ExportProjectDataDto::default())
-            .unwrap();
-    wait_until_finished(&ctx, &with_output);
-    let err = pm::get_export_project_data_result(&ctx, &with_output).unwrap_err();
+    // An error returned by the use case.
+    let id = pm::export_project_data(&ctx, &export("fail")).unwrap();
+    wait_until_finished(&ctx, &id);
+    let err = pm::get_export_project_data_result(&ctx, &id).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<OperationError>(),
+        Some(&OperationError::Failed("disk full".to_string())),
+        "{err:#}"
+    );
+
+    // A panic in the use case.
+    let id = pm::import_project(&ctx, &ImportProjectDto::default()).unwrap();
+    wait_until_finished(&ctx, &id);
+    let err = pm::get_import_project_result(&ctx, &id).unwrap_err();
     match err.downcast_ref::<OperationError>() {
         Some(OperationError::Failed(reason)) => assert!(
-            reason.contains("ExportProjectDataUseCase unimplemented"),
+            reason.contains("ImportProjectUseCase unimplemented"),
             "unexpected reason: {reason}"
         ),
         other => panic!("expected OperationError::Failed, got {other:?} ({err:#})"),
     }
 
-    // A long operation without an output DTO reports its failure the same way.
-    let without_output = tm::reindex_tasks(&ctx).unwrap();
-    wait_until_finished(&ctx, &without_output);
-    let err = tm::get_reindex_tasks_result(&ctx, &without_output).unwrap_err();
-    assert!(matches!(
-        err.downcast_ref::<OperationError>(),
-        Some(OperationError::Failed(_))
-    ));
+    ctx.shutdown();
+}
+
+#[test]
+fn test_result_of_a_cancelled_operation_is_cancelled() {
+    let ctx = AppContext::new();
+    let events = ctx.event_hub.subscribe_receiver();
+    let cancelled = |ctx: &AppContext, id: &str| {
+        let err = pm::get_export_project_data_result(ctx, id).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<OperationError>(),
+            Some(&OperationError::Cancelled),
+            "{err:#}"
+        );
+    };
+
+    let id = pm::export_project_data(&ctx, &export("wait")).unwrap();
+    assert!(lo::cancel_operation(&ctx, &id));
+    // Cancelled from the call on, before the use case has noticed.
+    cancelled(&ctx, &id);
+
+    // This use case returns a result all the same once it notices. The
+    // operation stays cancelled, and that result is not kept.
+    wait_until_finished(&ctx, &id);
+    cancelled(&ctx, &id);
+    assert_eq!(
+        lo::get_operation_status(&ctx, &id),
+        Some(OperationStatus::Cancelled)
+    );
+    assert_eq!(lo::get_operation_result(&ctx, &id), None);
+    let kinds = long_operation_events(&events);
+    assert!(kinds.contains(&LongOperationEvent::Cancelled), "{kinds:?}");
+    assert!(!kinds.contains(&LongOperationEvent::Completed), "{kinds:?}");
+
+    ctx.shutdown();
+}
+
+#[test]
+fn test_cancelling_an_operation_that_has_ended_changes_nothing() {
+    let ctx = AppContext::new();
+    let events = ctx.event_hub.subscribe_receiver();
+
+    let id = pm::export_project_data(&ctx, &export("json")).unwrap();
+    wait_until_finished(&ctx, &id);
+    // `true`: the id is known. Nothing is cancelled.
+    assert!(lo::cancel_operation(&ctx, &id));
+    assert!(
+        pm::get_export_project_data_result(&ctx, &id)
+            .unwrap()
+            .is_some()
+    );
+    let kinds = long_operation_events(&events);
+    assert!(!kinds.contains(&LongOperationEvent::Cancelled), "{kinds:?}");
 
     ctx.shutdown();
 }
@@ -90,6 +229,11 @@ fn test_result_of_an_unknown_operation_is_an_error() {
         err.downcast_ref::<OperationError>(),
         Some(&OperationError::NotFound("op_does_not_exist".to_string()))
     );
+    let err = tm::get_reindex_tasks_result(&ctx, "op_does_not_exist").unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<OperationError>(),
+        Some(&OperationError::NotFound("op_does_not_exist".to_string()))
+    );
     assert_eq!(
         lo::get_operation_outcome(&ctx, "op_does_not_exist"),
         Err(OperationError::NotFound("op_does_not_exist".to_string()))
@@ -98,8 +242,12 @@ fn test_result_of_an_unknown_operation_is_an_error() {
     ctx.shutdown();
 }
 
+// The same four endings through the mobile bridge, whose result methods are
+// what a mobile app polls.
+
 /// Polls a bridge result method the way a mobile app does, until it stops
-/// answering "not yet". Before the fix this loop never ended.
+/// answering "not yet". For a failed or cancelled operation this loop used to
+/// never end.
 fn poll<T>(mut get: impl FnMut() -> Result<Option<T>, MobileError>) -> Result<T, MobileError> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -115,26 +263,15 @@ fn poll<T>(mut get: impl FnMut() -> Result<Option<T>, MobileError>) -> Result<T,
 }
 
 #[test]
-fn test_mobile_bridge_result_of_a_failed_operation_is_operation_failed() {
-    use mobile_bridge::project_management_commands::MobileProjectManagementExportProjectDataDto;
-
+fn test_mobile_bridge_result_of_a_completed_operation() {
     let backend = MobileBackend::new();
 
     let id = backend
-        .project_management_export_project_data(MobileProjectManagementExportProjectDataDto {
-            project_id: 1,
-            format: "json".to_string(),
-            include_comments: false,
-            project_uuid: None,
-        })
+        .project_management_export_project_data(mobile_export("json"))
         .unwrap();
-    match poll(|| backend.project_management_get_export_project_data_result(id.clone())) {
-        Err(MobileError::OperationFailed { reason }) => assert!(
-            reason.contains("ExportProjectDataUseCase unimplemented"),
-            "unexpected reason: {reason}"
-        ),
-        other => panic!("expected OperationFailed, got {other:?}"),
-    }
+    let dto = poll(|| backend.project_management_get_export_project_data_result(id.clone()))
+        .expect("the export completes");
+    assert_eq!(dto.data, "exported as json");
 
     // Without an output DTO the method returns whether the operation has
     // completed, `false` standing for "still running".
@@ -144,7 +281,92 @@ fn test_mobile_bridge_result_of_a_failed_operation_is_operation_failed() {
             .task_management_get_reindex_tasks_result(id.clone())
             .map(|done| done.then_some(()))
     });
-    assert!(matches!(outcome, Err(MobileError::OperationFailed { .. })));
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert!(
+        backend
+            .task_management_get_reindex_tasks_result(id)
+            .unwrap()
+    );
+
+    backend.shutdown();
+}
+
+#[test]
+fn test_mobile_bridge_result_of_a_failed_operation_is_operation_failed() {
+    let backend = MobileBackend::new();
+
+    let id = backend
+        .project_management_export_project_data(mobile_export("fail"))
+        .unwrap();
+    match poll(|| backend.project_management_get_export_project_data_result(id.clone())) {
+        // The use case's own message, with nothing around it.
+        Err(MobileError::OperationFailed { reason }) => assert_eq!(reason, "disk full"),
+        other => panic!("expected OperationFailed, got {other:?}"),
+    }
+
+    let id = backend
+        .project_management_import_project(MobileProjectManagementImportProjectDto {
+            data: String::new(),
+            target_workspace_id: 1,
+            tag_names: vec![],
+        })
+        .unwrap();
+    match poll(|| backend.project_management_get_import_project_result(id.clone())) {
+        Err(MobileError::OperationFailed { reason }) => assert!(
+            reason.contains("ImportProjectUseCase unimplemented"),
+            "unexpected reason: {reason}"
+        ),
+        other => panic!("expected OperationFailed, got {other:?}"),
+    }
+
+    backend.shutdown();
+}
+
+#[test]
+fn test_mobile_bridge_result_of_a_cancelled_operation_is_operation_cancelled() {
+    let backend = MobileBackend::new();
+
+    let id = backend
+        .project_management_export_project_data(mobile_export("wait"))
+        .unwrap();
+    assert!(matches!(
+        backend.project_management_get_export_project_data_result(id.clone()),
+        Ok(None)
+    ));
+
+    assert!(backend.cancel_operation(id.clone()));
+    // At once, and for every later call: the use case returns a result when
+    // it notices the cancellation, and the operation stays cancelled.
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        let result = backend.project_management_get_export_project_data_result(id.clone());
+        assert!(
+            matches!(result, Err(MobileError::OperationCancelled)),
+            "expected OperationCancelled, got {result:?}"
+        );
+        if Instant::now() > deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    backend.shutdown();
+}
+
+#[test]
+fn test_mobile_bridge_result_of_an_unknown_operation_is_operation_not_found() {
+    let backend = MobileBackend::new();
+
+    match backend.project_management_get_export_project_data_result("op_never".to_string()) {
+        Err(MobileError::OperationNotFound { operation_id }) => {
+            assert_eq!(operation_id, "op_never")
+        }
+        other => panic!("expected OperationNotFound, got {other:?}"),
+    }
+    assert!(matches!(
+        backend.task_management_get_reindex_tasks_result("op_never".to_string()),
+        Err(MobileError::OperationNotFound { .. })
+    ));
 
     backend.shutdown();
 }

@@ -119,6 +119,9 @@ jobs:
           cd tests/rust/tested_project
           "$GITHUB_WORKSPACE/target/debug/qleany" gen -m "$GITHUB_WORKSPACE/examples/rust/full/qleany.yaml"
           rm -f Cargo.toml
+          # Hand-written bodies for a few use cases, in place of their scaffold:
+          # see tests/rust/implemented/README.md.
+          cp -r "$GITHUB_WORKSPACE/tests/rust/implemented/crates" .
 
       - name: Build
         run: |

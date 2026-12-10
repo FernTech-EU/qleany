@@ -1933,52 +1933,28 @@ fn mobile_error_fields_do_not_redeclare_exception_members() {
     }
 }
 
-/// `Ok(None)` from a typed result getter must mean "still running" and nothing
-/// else, so the controller asks the manager for the outcome, which is an error
-/// for an operation that failed, was cancelled or is unknown.
+/// The result getters of a long operation render as valid Rust with and
+/// without an output DTO, in the controller and in the mobile bridge. What
+/// they answer for an operation that completed, failed, was cancelled or is
+/// unknown is tested where it runs: `tests/rust/functional/src/test_long_operation.rs`
+/// for the generated example, and the tests generated into `long_operation.rs`
+/// and the bridge's `backend.rs`.
 #[test]
-fn feature_controller_result_getters_report_how_the_operation_ended() {
-    let snap =
-        feature_with_nested_dto_enums_snapshot("mentions_controller.rs", "feature_controller");
-    let code = super::generate_code_with_snapshot(&snap).expect("render the controller");
-
-    for getter in ["get_scan_result", "get_reindex_result"] {
-        let bodies = fn_bodies(&code, getter);
-        assert_eq!(bodies.len(), 1, "{getter} is generated once");
-        assert!(
-            bodies[0].contains("get_operation_outcome(operation_id)?"),
-            "{getter} must propagate a failure:\n{}",
-            bodies[0]
-        );
-        assert!(!bodies[0].contains("get_operation_result("));
+fn long_operation_result_getters_render_with_and_without_an_output_dto() {
+    for (file_name, template) in [
+        ("mentions_controller.rs", "feature_controller"),
+        ("mentions_commands.rs", "mobile_bridge_feature_commands"),
+    ] {
+        let snap = feature_with_nested_dto_enums_snapshot(file_name, template);
+        let code = super::generate_code_with_snapshot(&snap).expect("render");
+        assert_is_valid_rust(&code, template);
+        for getter in ["get_scan_result", "get_reindex_result"] {
+            assert!(
+                code.contains(&format!("{getter}(")),
+                "{template} has no {getter}"
+            );
+        }
     }
-    assert_is_valid_rust(&code, "feature_controller");
-}
-
-/// The bridge's result methods are all a mobile app has to poll: they fail for
-/// an operation that failed or was cancelled. `Option<()>` is not a type UniFFI
-/// can lower, so an operation without an output DTO answers with a boolean.
-#[test]
-fn mobile_bridge_result_methods_report_how_the_operation_ended() {
-    let snap = feature_with_nested_dto_enums_snapshot(
-        "mentions_commands.rs",
-        "mobile_bridge_feature_commands",
-    );
-    let code = super::generate_code_with_snapshot(&snap).expect("render the bridge module");
-
-    for getter in ["mentions_get_scan_result", "mentions_get_reindex_result"] {
-        let bodies = fn_bodies(&code, getter);
-        assert_eq!(bodies.len(), 1, "{getter} is generated once");
-        assert!(
-            bodies[0].contains("if let Some(error) = self.long_operation_error(&operation_id)"),
-            "{getter} must report a failed or cancelled operation:\n{}",
-            bodies[0]
-        );
-    }
-    assert!(!code.contains("Option<()>"));
-    assert!(code.contains("-> Result<Option<MobileMentionsScanResultDto>, MobileError>"));
-    assert!(code.contains("-> Result<bool, MobileError>"));
-    assert_is_valid_rust(&code, "mobile_bridge_feature_commands");
 }
 
 /// `is_mutation` drives the mobile bridge's auto-save listener. It counted

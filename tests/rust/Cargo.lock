@@ -2326,6 +2326,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "chrono",
+ "flume",
  "full-rust-app-common",
  "full-rust-app-direct-access",
  "full-rust-app-frontend",

@@ -10,9 +10,11 @@ use crate::app_context::AppContext;
 use common::long_operation::{OperationError, OperationProgress, OperationStatus};
 
 /// Request cancellation of the long operation with `operation_id`.
-/// Returns `true` if the operation existed (was still tracked). The running use
-/// case polls its cancel flag and stops at the next checkpoint; the manager emits
-/// a `Cancelled` event either way.
+/// Returns `true` if the operation existed (was still tracked). If it was still
+/// running it is cancelled for good from this call on: the manager emits a
+/// `Cancelled` event, and the running use case polls its cancel flag and stops
+/// at the next checkpoint. If it had already ended, nothing changes and no
+/// event is emitted.
 pub fn cancel_operation(ctx: &AppContext, operation_id: &str) -> bool {
     common::long_operation::lock_or_recover(&ctx.long_operation_manager)
         .cancel_operation(operation_id)

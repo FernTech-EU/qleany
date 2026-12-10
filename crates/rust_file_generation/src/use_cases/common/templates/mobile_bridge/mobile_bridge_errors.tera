@@ -20,6 +20,12 @@ pub enum MobileError {
     /// returns `OperationFailed` with its reason instead.
     #[error("Operation cancelled")]
     OperationCancelled,
+
+    /// No long operation of this id is tracked: the id was never issued, or
+    /// the operation ended without a result and was cleaned up since.
+    /// Returned by the `<feature>_get_<use_case>_result` methods.
+    #[error("Unknown operation: {operation_id}")]
+    OperationNotFound { operation_id: String },
 }
 
 impl From<anyhow::Error> for MobileError {

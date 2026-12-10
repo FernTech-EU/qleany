@@ -319,6 +319,11 @@ if $RUN_RUST; then
     # (the outer tests/rust/Cargo.toml is the real workspace root)
     rm -f "$RUST_TEST_PROJECT/Cargo.toml"
 
+    # Give a few use cases the body a developer would write, in place of their
+    # `unimplemented!()` scaffold, so the functional tests can follow a long
+    # operation that completes or is cancelled. See tests/rust/implemented/README.md.
+    cp -r "$REPO_ROOT/tests/rust/implemented/crates" "$RUST_TEST_PROJECT/"
+
     if ! $GENERATE_ONLY; then
         echo ""
         echo "--- Rust: cargo check (backend + every UI scaffold) ---"

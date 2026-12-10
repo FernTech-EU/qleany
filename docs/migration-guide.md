@@ -121,10 +121,18 @@ The signatures of the typed getters are unchanged, and so is
 `get_operation_result()`.
 
 In the mobile bridge, `<feature>_get_<use_case>_result` fails with
-`MobileError::OperationFailed { reason }` or the new
-`MobileError::OperationCancelled`; Kotlin throws
-`MobileException.OperationFailed` / `MobileException.OperationCancelled` from the
-`...ResultAsync` wrappers, Swift throws the matching `MobileError` cases.
+`MobileError::OperationFailed { reason }`, the new
+`MobileError::OperationCancelled` or, for an id that is not tracked, the new
+`MobileError::OperationNotFound { operation_id }`; Kotlin throws
+`MobileException.OperationFailed` / `.OperationCancelled` / `.OperationNotFound`
+from the `...ResultAsync` wrappers, Swift throws the matching `MobileError`
+cases. `reason` is the operation's own message.
+
+The bridge calls the frontend getter once, then reads the operation's status
+from the long operation manager and lets it decide, so it does not depend on
+the getter reporting failures: a bridge regenerated alone over backend crates
+from Qleany 2.1.0 or older gives the same five answers. Regenerating those
+crates is then needed only for the Rust-side getters and `OperationError`.
 
 A long operation with no output DTO made the bridge fail to compile, since
 UniFFI cannot lower `Option<()>`. Its bridge result method now returns `bool`,
@@ -142,7 +150,8 @@ What to change in your own code:
   first to tell them apart, that still works and is no longer needed.
 - Code that relied on `Ok(None)` after a cancellation, or for an id it never
   started, must handle the error.
-- A `match` on `MobileError` gains the `OperationCancelled` arm.
+- A `match` on `MobileError` gains the `OperationCancelled` and
+  `OperationNotFound` arms.
 
 ### New entity option: `transient`, for rows the application does not save
 

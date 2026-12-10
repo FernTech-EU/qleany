@@ -303,6 +303,7 @@ suspend fun MobileBackend.{{ full_uc_name | camelCase }}Async(
 {%- endif %}
  * @throws MobileException.OperationFailed when the operation failed; `reason` says why.
  * @throws MobileException.OperationCancelled when the operation was cancelled.
+ * @throws MobileException.OperationNotFound when the id is not known.
  */
 suspend fun MobileBackend.{{ feature.snake_name | camelCase }}Get{{ uc.pascal_name }}ResultAsync(
     operationId: String
