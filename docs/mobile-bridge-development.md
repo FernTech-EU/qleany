@@ -260,6 +260,19 @@ The `Save` use case itself is a custom feature you define in your manifest. Qlea
 
 Flume channels are MPMC (competing consumers). The `MobileBackend` takes the only receiver from the `EventHub`. Do **not** instantiate `EventHubClient` or call `start_event_loop()` alongside `MobileBackend`.
 
+## Type Names
+
+Every type of the bridge is named after what it mirrors, with a `Mobile` prefix:
+
+| Declared in the manifest | Bridge type |
+|--------------------------|-------------|
+| entity `Car` | `MobileCarDto`, `MobileCreateCarDto`, `MobileCarRelationshipField`, `MobileCarRelationshipDto` |
+| entity enum `CarStatus` | `MobileCarStatus` |
+| DTO `ImportDto` of feature `fleet_admin` | `MobileFleetAdminImportDto` |
+| enum `Format` of feature `fleet_admin`'s DTOs | `MobileFleetAdminFormat` |
+
+UniFFI exports one symbol per type name for the whole crate, so two declarations that give the same name cannot both be generated: an entity enum `FleetAdminFormat` next to the last row above, for instance. `qleany check` refuses such a manifest when a mobile target is enabled (rule **C51**) and names the two declarations.
+
 ## Custom Types
 
 ### MobileDateTime

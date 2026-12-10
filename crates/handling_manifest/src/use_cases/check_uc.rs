@@ -298,6 +298,11 @@ pub const CRITICAL_RULES: &[Rule] = &[
         severity: "critical",
         description: "An enum_name used by several entity fields, or by several DTO fields of one feature, must declare the same enum_values each time",
     },
+    Rule {
+        id: "C51",
+        severity: "critical",
+        description: "With rust_ios or rust_android: two types of the mobile bridge must not get the same name (Mobile<EntityEnum>, Mobile<Entity>Dto, Mobile<Feature><Dto>, Mobile<Feature><DtoEnum>, ...)",
+    },
 ];
 
 /// Warning rules – non-blocking issues worth reviewing.
@@ -576,6 +581,135 @@ fn collection_name_collisions(entities: &[(&str, bool)]) -> Vec<(String, Vec<Str
         .collect();
     collisions.sort();
     collisions
+}
+
+/// The types the mobile bridge's own files define, whatever the manifest.
+const MOBILE_BRIDGE_OWN_TYPES: &[&str] = &[
+    "MobileBackend",
+    "MobileError",
+    "MobileEvent",
+    "MobileEventKind",
+    "MobileEventListener",
+    "MobileAutoSaveListener",
+    "MobileDateTime",
+    "MobileOperationProgress",
+];
+
+/// What the manifest declares that the mobile bridge mirrors as a type.
+#[derive(Default)]
+struct MobileBridgeTypes {
+    /// `(type name, what it is generated for)`.
+    types: Vec<(String, String)>,
+}
+
+impl MobileBridgeTypes {
+    fn new() -> Self {
+        Self {
+            types: MOBILE_BRIDGE_OWN_TYPES
+                .iter()
+                .map(|name| {
+                    (
+                        name.to_string(),
+                        "the bridge's own type of that name".to_string(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// `mobile_bridge_entity_commands.tera`: a non-heritage entity.
+    fn entity(&mut self, name: &str) {
+        if name.is_empty() {
+            return;
+        }
+        let pascal = name.to_upper_camel_case();
+        for (type_name, what) in [
+            (format!("Mobile{pascal}Dto"), "the DTO"),
+            (format!("MobileCreate{pascal}Dto"), "the creation DTO"),
+            (
+                format!("Mobile{pascal}RelationshipField"),
+                "the relationship fields",
+            ),
+            (
+                format!("Mobile{pascal}RelationshipDto"),
+                "the relationship DTO",
+            ),
+        ] {
+            self.types
+                .push((type_name, format!("{what} of entity '{name}'")));
+        }
+    }
+
+    /// `mobile_bridge_entity_commands.tera`: an enum of entity fields.
+    fn entity_enum(&mut self, enum_name: &str) {
+        if !enum_name.is_empty() {
+            self.types.push((
+                format!("Mobile{enum_name}"),
+                format!("the entity enum '{enum_name}'"),
+            ));
+        }
+    }
+
+    /// `mobile_bridge_feature_commands.tera`: a DTO of a feature.
+    fn feature_dto(&mut self, feature: &str, dto: &str) {
+        if !feature.is_empty() && !dto.is_empty() {
+            self.types.push((
+                format!(
+                    "Mobile{}{}",
+                    feature.to_upper_camel_case(),
+                    dto.to_upper_camel_case()
+                ),
+                format!("the DTO '{dto}' of feature '{feature}'"),
+            ));
+        }
+    }
+
+    /// `mobile_bridge_feature_commands.tera`: an enum of a feature's DTOs.
+    fn feature_enum(&mut self, feature: &str, enum_name: &str) {
+        if !feature.is_empty() && !enum_name.is_empty() {
+            self.types.push((
+                format!("Mobile{}{}", feature.to_upper_camel_case(), enum_name),
+                format!("the enum '{enum_name}' of the DTOs of feature '{feature}'"),
+            ));
+        }
+    }
+
+    /// C51 — the names two or more different declarations generate.
+    ///
+    /// The bridge prefixes what it mirrors: an entity enum `E` is `MobileE`,
+    /// and a DTO or DTO enum `X` of feature `f` is `MobileFX`. Concatenation
+    /// is not injective: the entity enum `InvoiceStatus` and the enum `Status`
+    /// of feature `invoice` are both `MobileInvoiceStatus`, and so are `Kind`
+    /// of `task_management` and `ManagementKind` of `task`. The types land in
+    /// different modules, so rustc alone would accept them, but UniFFI exports
+    /// one symbol per type name for the whole crate and the bridge fails to
+    /// build with "symbol `UNIFFI_META_..._MOBILEINVOICESTATUS` is already
+    /// defined", pointing into generated code.
+    ///
+    /// That symbol is the name in upper case, so names are compared without
+    /// their case. One declaration listed twice (an enum used by several
+    /// fields) is one type. Groups and their members are sorted, so the
+    /// message does not depend on iteration order.
+    fn collisions(&self) -> Vec<(String, Vec<String>)> {
+        let mut by_name: HashMap<String, (String, Vec<String>)> = HashMap::new();
+        for (name, what) in &self.types {
+            let (_, declared) = by_name
+                .entry(name.to_uppercase())
+                .or_insert_with(|| (name.clone(), Vec::new()));
+            if !declared.contains(what) {
+                declared.push(what.clone());
+            }
+        }
+        let mut collisions: Vec<(String, Vec<String>)> = by_name
+            .into_values()
+            .filter_map(|(name, mut declared)| {
+                declared.sort();
+                (declared.len() > 1).then_some((name, declared))
+            })
+            .collect();
+        collisions.sort();
+        collisions
+    }
 }
 
 /// Renders entity names as `'Base' and 'Basis'`, or `'A', 'B' and 'C'`.
@@ -974,6 +1108,14 @@ impl CheckUseCase {
         // that a later DTO of its feature declares, and an entity enum that
         // names a DTO enum is told so rather than "unknown type".
         let mut dto_enum_features: HashMap<String, Vec<String>> = HashMap::new();
+        // What the mobile bridge would name its types after (rule C51).
+        let mut mobile_bridge_types = MobileBridgeTypes::new();
+        for entity in entities.iter().filter(|e| !e.only_for_heritage) {
+            mobile_bridge_types.entity(&entity.name);
+        }
+        for enum_name in &entity_enum_names {
+            mobile_bridge_types.entity_enum(enum_name);
+        }
         for feature in uow
             .get_feature_multi(&workspace.features)?
             .into_iter()
@@ -988,10 +1130,12 @@ impl CheckUseCase {
                     let Some(dto) = uow.get_dto(&dto_id)? else {
                         continue;
                     };
+                    mobile_bridge_types.feature_dto(&feature.name, &dto.name);
                     for df in uow.get_dto_field_multi(&dto.fields)?.into_iter().flatten() {
                         if df.field_type == DtoFieldType::Enum
                             && let Some(name) = df.enum_name.filter(|n| !n.is_empty())
                         {
+                            mobile_bridge_types.feature_enum(&feature.name, &name);
                             let features = dto_enum_features.entry(name).or_default();
                             if !features.contains(&feature.name) {
                                 features.push(feature.name.clone());
@@ -999,6 +1143,26 @@ impl CheckUseCase {
                         }
                     }
                 }
+            }
+        }
+
+        // C51 — only where the bridge is generated: the names are its own.
+        if is_rust_language && ui.as_ref().is_some_and(|u| u.rust_ios || u.rust_android) {
+            for (name, declared) in mobile_bridge_types.collisions() {
+                let (last, head) = declared.split_last().expect("a collision has members");
+                critical_errors.push(format!(
+                    "Mobile bridge: {} and {} would {} be generated as '{}'; rename {}, or the \
+                     bridge does not build",
+                    head.join(", "),
+                    last,
+                    if declared.len() == 2 { "both" } else { "all" },
+                    name,
+                    if declared.len() == 2 {
+                        "one of them"
+                    } else {
+                        "all but one of them"
+                    }
+                ));
             }
         }
 
@@ -1778,7 +1942,7 @@ impl CheckUseCase {
 
 #[cfg(test)]
 mod tests {
-    use super::{collection_name_collisions, join_quoted_names};
+    use super::{MobileBridgeTypes, collection_name_collisions, join_quoted_names};
 
     /// The entities of Qleany's own manifest, in declaration order.
     const QLEANY_ENTITIES: &[(&str, bool)] = &[
@@ -1907,5 +2071,64 @@ mod tests {
         );
         assert_eq!(join_quoted_names(&["Base".to_string()]), "'Base'");
         assert_eq!(join_quoted_names(&[]), "");
+    }
+
+    /// One declaration is one type, however many fields use it.
+    #[test]
+    fn a_bridge_type_declared_twice_is_one_type() {
+        let mut types = MobileBridgeTypes::new();
+        types.entity_enum("Priority");
+        types.entity_enum("Priority");
+        types.feature_enum("billing", "Status");
+        types.feature_enum("billing", "Status");
+        types.feature_dto("billing", "InvoiceDto");
+        types.entity("Invoice");
+        assert_eq!(types.collisions(), vec![]);
+    }
+
+    /// UniFFI's symbol is the type name in upper case.
+    #[test]
+    fn bridge_type_names_are_compared_without_their_case() {
+        let mut types = MobileBridgeTypes::new();
+        types.entity_enum("IoStatus");
+        types.entity_enum("IOStatus");
+        let collisions = types.collisions();
+        assert_eq!(collisions.len(), 1, "{collisions:?}");
+        assert_eq!(
+            collisions[0].1,
+            vec![
+                "the entity enum 'IOStatus'".to_string(),
+                "the entity enum 'IoStatus'".to_string()
+            ]
+        );
+    }
+
+    /// Every form the bridge gives an entity, and a feature's snake_case name.
+    #[test]
+    fn bridge_type_names_follow_the_templates() {
+        let mut types = MobileBridgeTypes::new();
+        types.entity("Car");
+        types.entity("CreateCar");
+        types.feature_dto("fleet_admin", "CarReportDto");
+        types.feature_enum("fleet", "AdminCarReportDto");
+        assert_eq!(
+            types.collisions(),
+            vec![
+                (
+                    "MobileCreateCarDto".to_string(),
+                    vec![
+                        "the DTO of entity 'CreateCar'".to_string(),
+                        "the creation DTO of entity 'Car'".to_string(),
+                    ]
+                ),
+                (
+                    "MobileFleetAdminCarReportDto".to_string(),
+                    vec![
+                        "the DTO 'CarReportDto' of feature 'fleet_admin'".to_string(),
+                        "the enum 'AdminCarReportDto' of the DTOs of feature 'fleet'".to_string(),
+                    ]
+                ),
+            ]
+        );
     }
 }

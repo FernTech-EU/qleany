@@ -65,6 +65,34 @@ An entity enum variant naming a DTO enum was already refused; the message now
 says why (`common` does not depend on the feature crates) instead of "unknown
 type". A manifest that generated compiling code is not affected.
 
+### New check: C51, two mobile bridge types with one name
+
+The bridge names what it mirrors by gluing names together: an entity enum `E`
+is `MobileE`, an entity `E` is `MobileEDto`, `MobileCreateEDto`,
+`MobileERelationshipField` and `MobileERelationshipDto`, and a DTO or DTO enum
+`X` of feature `f` is `MobileFX`. Two different declarations can give one name:
+
+| Declarations | Both generated as |
+|--------------|-------------------|
+| entity enum `InvoiceStatus`; enum `Status` of feature `invoice`'s DTOs | `MobileInvoiceStatus` |
+| enum `Kind` of feature `task_management`; enum `ManagementKind` of feature `task` | `MobileTaskManagementKind` |
+| entity `Task`; entity enum `TaskDto` | `MobileTaskDto` |
+| entity enum `EventKind`; the bridge's own `MobileEventKind` | `MobileEventKind` |
+
+Such a manifest passed the check and the bridge then failed to build, on
+*"symbol `UNIFFI_META_MOBILE_BRIDGE_ENUM_MOBILEINVOICESTATUS` is already
+defined"* inside generated code: UniFFI exports one symbol per type name for the
+whole crate, whatever module the type is in. It is now a critical error, only
+when `rust_ios` or `rust_android` is enabled:
+
+> **C51**: With rust_ios or rust_android: two types of the mobile bridge must
+> not get the same name
+
+The message names the declarations and the name they share. Names are compared
+without their case, as that symbol is. Rename one of the declarations. The
+names the bridge generates are unchanged, so a manifest whose bridge builds
+today is not affected.
+
 ### Changed: `MobileError::OperationFailed` carries `reason`, not `message`
 
 UniFFI turns each variant of an error into a Kotlin class that extends
