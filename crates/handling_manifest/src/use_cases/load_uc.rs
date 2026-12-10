@@ -178,6 +178,7 @@ impl LoadUseCase {
                 fields: vec![],        // will be filled in later
                 relationships: vec![], // will be filled in later
                 undoable: model_entity.undoable,
+                transient: model_entity.transient.unwrap_or_default(),
             })?;
             entity_ids.push(entity.id);
             entities.push(entity);

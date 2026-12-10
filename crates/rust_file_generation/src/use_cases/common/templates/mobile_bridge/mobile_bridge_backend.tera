@@ -79,7 +79,8 @@ impl MobileBackend {
     /// Register a listener for auto-save notifications.
     ///
     /// The listener's `on_save_needed` method is called on a background thread
-    /// whenever an entity mutation event (created, updated, removed) is received.
+    /// whenever an entity mutation event (created, updated, removed) is
+    /// received, except for the entities the manifest declares `transient`.
     ///
     /// Replaces any previously registered auto-save listener.
     pub fn set_auto_save_listener(&self, listener: Box<dyn MobileAutoSaveListener>) {

@@ -106,6 +106,47 @@ What to change in your own code:
   started, must handle the error.
 - A `match` on `MobileError` gains the `OperationCancelled` arm.
 
+### New entity option: `transient`, for rows the application does not save
+
+The mobile bridge's auto-save listener is driven by
+`frontend::flat_event::is_mutation()`, which counted the created, updated and
+removed events of every entity. Nothing in the manifest could say that an
+entity is session state the application's save never writes, so a search
+filling its result rows, or a recent-files list being touched, asked for a save
+of a document that had not changed. `undoable: false` is not that statement: a
+progress history is not undoable and is still saved, and a project without
+undo/redo has no undoable entity at all.
+
+An entity may now declare it:
+
+```yaml
+  - name: SearchResult
+    inherits_from: EntityBase
+    undoable: false
+    transient: true
+```
+
+`is_mutation()` returns `false` for the events of a transient entity, and the
+auto-save listener no longer fires for them. Nothing else about the entity
+changes: same repository, controller, events and bridge methods. See
+[Transient entities](manifest-reference.md#transient-entities).
+
+- The option is optional and defaults to `false`: a manifest that does not use
+  it generates the same `is_mutation()` as before, and the schema stays at
+  **v6**. A manifest that does use it is refused by Qleany 2.1.0 and older,
+  whose schema does not know the key.
+- New warning **W07**: a transient entity should be neither `undoable` (an undo
+  history is made of edits to saved data) nor `only_for_heritage` (the flag is
+  not inherited).
+- The manifest editor has a **Transient** checkbox on the entity form, and
+  `qleany show entity` and `qleany list entities --format json` report the flag.
+- To adopt it, add `transient: true` to the entities concerned and regenerate
+  `frontend/src/flat_event.rs`. The mobile bridge calls that function, so its
+  own files do not change.
+- The listener still fires while a document is loaded or closed, since that
+  creates and removes saved entities. Register it after the load, or ignore the
+  calls made meanwhile.
+
 ---
 
 ## v2.0.2 to v2.1.0: Shared enum names, and Teksilo 0.29

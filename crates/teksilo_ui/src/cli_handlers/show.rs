@@ -147,6 +147,9 @@ fn show_entity(app_context: &Rc<AppContext>, name: &str, args: &ShowArgs) -> Res
                 println!("  (heritage only)");
             }
             println!("  undoable: {}", entity.undoable);
+            if entity.transient {
+                println!("  transient: true");
+            }
             println!("\nFields ({}):", fields.len());
             for field in &fields {
                 println!("  - {}: {:?}", field.name, field.field_type);
@@ -157,6 +160,7 @@ fn show_entity(app_context: &Rc<AppContext>, name: &str, args: &ShowArgs) -> Res
                 "name": entity.name,
                 "only_for_heritage": entity.only_for_heritage,
                 "undoable": entity.undoable,
+                "transient": entity.transient,
                 "fields": fields.iter().map(|f| serde_json::json!({
                     "name": f.name,
                     "field_type": format!("{:?}", f.field_type),

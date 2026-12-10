@@ -107,6 +107,8 @@ entities:
     strong: true
   - name: undoable
     type: boolean
+  - name: transient
+    type: boolean
   undoable: true
   single_model: true
 - name: Field

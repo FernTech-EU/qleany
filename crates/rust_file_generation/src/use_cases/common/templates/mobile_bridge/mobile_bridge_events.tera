@@ -120,7 +120,13 @@ pub trait MobileEventListener: Send + Sync + 'static {
 /// Callback interface for auto-save notifications.
 ///
 /// Called whenever an entity mutation event is received (created, updated,
-/// or removed). The mobile app can use this to trigger persistence.
+/// or removed), except for an entity the manifest declares `transient`: its
+/// rows are session state the application does not save. The mobile app can
+/// use this to trigger persistence.
+///
+/// Loading or closing a document creates and removes saved entities like any
+/// edit does, so the listener fires then too: register it once the document
+/// is loaded, or ignore the calls made while loading.
 ///
 /// `on_save_needed` is called on a background thread.
 #[uniffi::export(callback_interface)]

@@ -75,6 +75,10 @@ pub struct Entity {
     pub fields: Vec<Field>,
     #[serde(default = "serde_true")]
     pub undoable: bool,
+    /// Rows the application does not save: their events are not mutations.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transient: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]

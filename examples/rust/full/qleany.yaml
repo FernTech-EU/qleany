@@ -38,10 +38,12 @@ entities:
         optional: true
         strong: true
   # Non-undoable entity with weak references
-  # Covers: ordered_one_to_many strong:false, one_to_many strong:false
+  # Covers: ordered_one_to_many strong:false, one_to_many strong:false,
+  #         transient (session state: its events are not mutations)
   - name: System
     inherits_from: EntityBase
     undoable: false
+    transient: true
     fields:
       - name: name
         type: string

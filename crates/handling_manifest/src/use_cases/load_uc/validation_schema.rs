@@ -66,6 +66,9 @@ pub fn json_validation_schema() -> serde_json::Value {
                         "undoable": {
                             "type": "boolean"
                         },
+                        "transient": {
+                            "type": "boolean"
+                        },
                         "fields": {
                             "type": "array",
                             "items": {

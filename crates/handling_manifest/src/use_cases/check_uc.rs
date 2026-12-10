@@ -327,6 +327,11 @@ pub const WARNING_RULES: &[Rule] = &[
         severity: "warning",
         description: "Multiple strong owning fields on one parent type require explicit relationship selection; generated create uses one owning field",
     },
+    Rule {
+        id: "W07",
+        severity: "warning",
+        description: "A transient entity should not be undoable or heritage-only: its rows are not saved, so they have no place in an undo history, and the flag is not inherited",
+    },
 ];
 
 // Rust reserved keywords (2024 edition) + reserved for future use
@@ -929,6 +934,23 @@ impl CheckUseCase {
         for entity in &entities {
             if entity.fields.is_empty() && !entity.only_for_heritage {
                 warnings.push(format!("Entity '{}' has no fields", entity.name));
+            }
+
+            // W07 — `transient` says the rows are session state the application
+            // does not save. An undo history is made of edits to saved data, and
+            // a heritage-only entity has no rows and does not pass the flag on.
+            if entity.transient && entity.only_for_heritage {
+                warnings.push(format!(
+                    "Entity '{}' is transient and only_for_heritage: the flag is not inherited, \
+                     set it on each entity that inherits from it",
+                    entity.name
+                ));
+            } else if entity.transient && entity.undoable {
+                warnings.push(format!(
+                    "Entity '{}' is transient and undoable: its rows are not saved, \
+                     so their edits should not enter an undo history",
+                    entity.name
+                ));
             }
 
             // Collect all fields for this entity (own + inherited)

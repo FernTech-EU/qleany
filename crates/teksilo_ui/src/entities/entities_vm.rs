@@ -111,6 +111,10 @@ impl EntitiesViewModel {
         self.single.undoable()
     }
 
+    pub fn transient(&self) -> Signal<bool> {
+        self.single.transient()
+    }
+
     /// Whether the fields that only make sense on a concrete entity are shown.
     ///
     /// A heritage-only entity is never instantiated, so it has no row to undo, no
@@ -265,6 +269,7 @@ impl EntitiesViewModel {
                 // anything to act on.
                 self.single.set_undoable(false);
                 self.single.set_single_model(false);
+                self.single.set_transient(false);
             }
             // `save` rather than `commit`: the composite is already open and named,
             // and opening a second one inside it would nest.
@@ -283,6 +288,11 @@ impl EntitiesViewModel {
 
     pub fn set_undoable(&self, value: bool) {
         self.single.set_undoable(value);
+        self.commit();
+    }
+
+    pub fn set_transient(&self, value: bool) {
+        self.single.set_transient(value);
         self.commit();
     }
 

@@ -58,6 +58,7 @@ fn render_direct_access_lib_lists_entities() {
         fields: vec![],
         relationships: vec![],
         undoable: false,
+        transient: false,
     };
     let e2 = Entity {
         id: 11,
@@ -71,6 +72,7 @@ fn render_direct_access_lib_lists_entities() {
         fields: vec![],
         relationships: vec![],
         undoable: false,
+        transient: false,
     };
 
     let mut entities = IndexMap::new();

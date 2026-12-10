@@ -105,16 +105,40 @@ impl From<Event> for FlatEvent {
     }
 }
 
-/// Returns `true` if this event kind represents an entity mutation (created, updated, or removed).
+
+{#- Entities whose rows the application saves: every one the manifest does not
+    declare `transient`. -#}
+{%- set_global saved_entities = [] %}
+{%- for eid, ent in s.entities %}
+{%- if not ent.inner.transient %}
+{%- set_global saved_entities = saved_entities | concat(with=ent.pascal_name) %}
+{%- endif %}
+{%- endfor %}
+/// Returns `true` if this event kind is a mutation of saved data: an entity
+/// created, updated or removed.
+///
+/// The events of an entity the manifest declares `transient` are left out.
+/// Its rows are session state the application does not save (search results,
+/// a list of recent files), so a change to them is no reason to save. This is
+/// what the mobile bridge's auto-save listener is driven by.
+///
+/// Feature use case events are not mutations: what a use case writes through
+/// the repositories is reported by the entity events of the rows it touched.
 pub fn is_mutation(kind: &FlatEventKind) -> bool {
+    {%- if saved_entities | length > 0 %}
     use FlatEventKind::*;
     matches!( kind,
-        {% for eid, ent in s.entities %}
-        {% if not loop.first %}|{% endif %} {{ ent.pascal_name }}Created
-        | {{ ent.pascal_name }}Updated
-        | {{ ent.pascal_name }}Removed
+        {% for name in saved_entities %}
+        {% if not loop.first %}|{% endif %} {{ name }}Created
+        | {{ name }}Updated
+        | {{ name }}Removed
         {%- endfor %}
     )
+    {%- else %}
+    // Every entity of the manifest is transient.
+    let _ = kind;
+    false
+    {%- endif %}
 }
 
 #[cfg(test)]
@@ -145,14 +169,17 @@ mod tests {
 
     #[test]
     fn test_is_mutation() {
-        {% set first_ent = false %}
-        {% for eid, ent in s.entities %}
-        {% if not first_ent %}
+        {%- for eid, ent in s.entities %}
+        {%- if ent.inner.transient %}
+        // {{ ent.pascal_name }} is transient: its rows are not saved.
+        assert!(!is_mutation(&FlatEventKind::{{ ent.pascal_name }}Created));
+        assert!(!is_mutation(&FlatEventKind::{{ ent.pascal_name }}Updated));
+        assert!(!is_mutation(&FlatEventKind::{{ ent.pascal_name }}Removed));
+        {%- else %}
         assert!(is_mutation(&FlatEventKind::{{ ent.pascal_name }}Created));
         assert!(is_mutation(&FlatEventKind::{{ ent.pascal_name }}Updated));
         assert!(is_mutation(&FlatEventKind::{{ ent.pascal_name }}Removed));
-        {% set first_ent = true %}
-        {% endif %}
+        {%- endif %}
         {%- endfor %}
         assert!(!is_mutation(&FlatEventKind::Reset));
         assert!(!is_mutation(&FlatEventKind::UndoPerformed));

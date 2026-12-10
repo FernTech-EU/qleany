@@ -385,6 +385,7 @@ fn list_entities(
                         "name": e.name,
                         "only_for_heritage": e.only_for_heritage,
                         "undoable": e.undoable,
+                        "transient": e.transient,
                     })
                 })
                 .collect();

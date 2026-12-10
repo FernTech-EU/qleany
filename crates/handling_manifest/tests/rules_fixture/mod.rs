@@ -49,6 +49,8 @@ impl Drop for Fixture {
         let _ = std::fs::remove_file(&self.path);
     }
 }
+// Not every test root that shares this fixture edits fields.
+#[allow(dead_code)]
 pub fn fields<'a>(manifest: &'a mut Value, name: &str) -> &'a mut Vec<Value> {
     manifest["entities"]
         .as_sequence_mut()

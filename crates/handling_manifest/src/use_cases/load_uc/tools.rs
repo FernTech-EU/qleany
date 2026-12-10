@@ -186,6 +186,7 @@ mod tests {
             relationships: vec![],
             single_model: false,
             undoable: true,
+            transient: false,
         };
 
         // Create fields for the parent entity

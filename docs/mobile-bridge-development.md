@@ -190,7 +190,14 @@ backend.setEventListener(listener: MyListener())
 
 ### Auto-Save Listener
 
-Register a callback that fires on any entity mutation (create, update, remove). The typical pattern is to call a custom `Save` feature use case that serializes the in-memory state to disk (e.g. writing the manifest YAML, exporting to a file, or persisting to a platform store).
+Register a callback that fires on any mutation of saved data: an entity created, updated or removed, unless the manifest declares that entity [`transient`](manifest-reference.md#transient-entities). Search results, recent files and other session state belong there; without the flag, every row a search writes asks for a save of a document that has not changed.
+
+The listener is driven by `frontend::flat_event::is_mutation()`, which looks at entity events only. Two consequences:
+
+- Loading or closing a document creates and removes saved entities like any edit does, so the listener fires then too. Register it once the document is loaded, or ignore the calls made while a load or a close is running.
+- A feature use case that writes through the generated repositories is covered by the entity events of the rows it touched. Its own feature event is not a mutation.
+
+The typical pattern is to call a custom `Save` feature use case that serializes the in-memory state to disk (e.g. writing the manifest YAML, exporting to a file, or persisting to a platform store).
 
 Since `on_save_needed` fires on every single mutation, **debouncing is essential**: you don't want to write to disk on every keystroke. A common approach is to set a dirty flag and flush after a short delay (e.g. 500ms to 2s of inactivity), or on app backgrounding.
 

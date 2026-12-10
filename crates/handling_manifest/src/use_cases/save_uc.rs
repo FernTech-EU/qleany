@@ -241,6 +241,7 @@ impl SaveUseCase {
                     },
                     fields: entity_fields,
                     undoable: entity.undoable,
+                    transient: if entity.transient { Some(true) } else { None },
                 }
             })
             .collect::<Vec<model_structs::Entity>>();

@@ -387,6 +387,7 @@ fn for_file_happy_path_feature_with_use_case_and_dtos() {
         fields: vec![400],
         relationships: vec![],
         undoable: false,
+        transient: false,
     };
     let field = Field {
         id: 400,
@@ -519,6 +520,7 @@ fn for_file_various_combinations_generate_expected_items() {
         fields: vec![],
         relationships: vec![],
         undoable: false,
+        transient: false,
     };
     let ent_b = Entity {
         id: 2,
@@ -532,6 +534,7 @@ fn for_file_various_combinations_generate_expected_items() {
         fields: vec![],
         relationships: vec![],
         undoable: false,
+        transient: false,
     };
     uow.entities.insert(1, ent_a.clone());
     uow.entities.insert(2, ent_b.clone());
@@ -1014,6 +1017,7 @@ fn feature_use_case_uow_snapshot(read_only: bool, long_operation: bool) -> Gener
         fields: vec![],
         relationships: vec![],
         undoable: true,
+        transient: false,
     };
     uow.entities.insert(300, ent);
 
@@ -1169,6 +1173,7 @@ fn entity_units_of_work_snapshot() -> GenerationSnapshot {
         fields: vec![],
         relationships: vec![900],
         undoable: true,
+        transient: false,
     };
     let child = Entity {
         id: 2,
@@ -1181,6 +1186,7 @@ fn entity_units_of_work_snapshot() -> GenerationSnapshot {
         fields: vec![],
         relationships: vec![900, 901],
         undoable: true,
+        transient: false,
     };
     let tag = Entity {
         id: 3,
@@ -1193,6 +1199,7 @@ fn entity_units_of_work_snapshot() -> GenerationSnapshot {
         fields: vec![],
         relationships: vec![],
         undoable: true,
+        transient: false,
     };
     uow.entities.insert(1, owner);
     uow.entities.insert(2, child);
@@ -1369,6 +1376,7 @@ fn junction_model_snapshot(file: File) -> GenerationSnapshot {
             fields,
             relationships,
             undoable: true,
+            transient: false,
         };
     uow.entities.insert(
         1,
@@ -1964,4 +1972,57 @@ fn mobile_bridge_result_methods_report_how_the_operation_ended() {
     assert!(code.contains("-> Result<Option<MobileMentionsScanResultDto>, MobileError>"));
     assert!(code.contains("-> Result<bool, MobileError>"));
     assert_is_valid_rust(&code, "mobile_bridge_feature_commands");
+}
+
+/// `is_mutation` drives the mobile bridge's auto-save listener. It counted
+/// every entity, so rows the application never saves (search results, recent
+/// files) asked for a save. An entity declared `transient` is left out.
+#[test]
+fn is_mutation_leaves_out_transient_entities() {
+    let flat_event = || {
+        let mut file = junction_model_file("flat_event.rs", "frontend_flat_event", None);
+        file.relative_path = "frontend/src/".into();
+        junction_model_snapshot(file)
+    };
+    let is_mutation_body = |snap: &GenerationSnapshot| {
+        let code = super::generate_code_with_snapshot(snap).expect("render flat_event.rs");
+        assert_is_valid_rust(&code, "frontend_flat_event");
+        let bodies = fn_bodies(&code, "is_mutation");
+        assert_eq!(bodies.len(), 1, "is_mutation is defined once");
+        (bodies[0].to_string(), code)
+    };
+
+    // Nothing transient: every entity counts, as before the option existed.
+    let (body, _) = is_mutation_body(&flat_event());
+    for entity in ["Folder", "Thing", "Tag"] {
+        for event in ["Created", "Updated", "Removed"] {
+            assert!(body.contains(&format!("{entity}{event}")), "{body}");
+        }
+    }
+
+    let mut snap = flat_event();
+    for entity in snap.entities.values_mut() {
+        entity.inner.transient = entity.pascal_name == "Thing";
+    }
+    let (body, code) = is_mutation_body(&snap);
+    assert!(
+        !body.contains("Thing"),
+        "a transient entity is no mutation:\n{body}"
+    );
+    assert!(body.contains("FolderCreated") && body.contains("TagRemoved"));
+    // The event still exists, and the generated test pins what it is not.
+    assert!(code.contains("ThingCreated,"));
+    assert!(code.contains("assert!(!is_mutation(&FlatEventKind::ThingCreated));"));
+    assert!(code.contains("assert!(is_mutation(&FlatEventKind::FolderCreated));"));
+
+    // All transient: `matches!` with no pattern would not compile.
+    let mut snap = flat_event();
+    for entity in snap.entities.values_mut() {
+        entity.inner.transient = true;
+    }
+    let (body, _) = is_mutation_body(&snap);
+    assert!(
+        body.contains("false") && !body.contains("matches!"),
+        "{body}"
+    );
 }

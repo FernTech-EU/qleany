@@ -386,6 +386,7 @@ fn for_file_happy_path_feature_with_use_case_and_dtos() {
         fields: vec![400],
         relationships: vec![],
         undoable: false,
+        transient: false,
     };
     let field = Field {
         id: 400,
@@ -518,6 +519,7 @@ fn for_file_various_combinations_generate_expected_items() {
         fields: vec![],
         relationships: vec![],
         undoable: false,
+        transient: false,
     };
     let ent_b = Entity {
         id: 2,
@@ -531,6 +533,7 @@ fn for_file_various_combinations_generate_expected_items() {
         fields: vec![],
         relationships: vec![],
         undoable: false,
+        transient: false,
     };
     uow.entities.insert(1, ent_a.clone());
     uow.entities.insert(2, ent_b.clone());

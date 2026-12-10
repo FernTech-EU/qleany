@@ -142,6 +142,7 @@ Enums used by entity fields are also in that file.
 {%- if ent.inner.only_for_heritage %} *(heritage only)*{%- endif %}
 {%- if ent.inner.undoable %} [undoable]{%- endif %}
 {%- if ent.inner.single_model %} [single model]{%- endif %}
+{%- if ent.inner.transient %} [transient]{%- endif %}
 {%- if ent.owner_pascal_name %}
 - Owner: {{ ent.owner_pascal_name }}
 {%- endif %}

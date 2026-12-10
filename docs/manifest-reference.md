@@ -180,6 +180,41 @@ features:
 | `only_for_heritage`   | bool   | false    | Entity used only as base class                      |
 | `undoable`            | bool   | false    | Enable undo/redo for this entity's controller       |
 | `single_model`        | bool   | false    | Generate a `Single{Entity}` wrapper (C++/Qt and Teksilo) |
+| `transient`           | bool   | false    | Rows are session state the application does not save (Rust); see below |
+
+### Transient entities
+
+Some entities hold what a session computes or remembers, not what the user's
+document is made of: search results, a list of recent files, the state of an
+open window. Your `Save` use case does not write them. Declare them `transient`:
+
+```yaml
+  - name: SearchResult
+    inherits_from: EntityBase
+    undoable: false
+    transient: true
+    fields:
+      - name: excerpt
+        type: string
+```
+
+A transient entity is generated like any other: same repository, same
+controller, same `SearchResultCreated` / `Updated` / `Removed` events. One thing
+changes. The generated Rust `frontend::flat_event::is_mutation()` answers "did
+saved data change?", and returns `false` for the events of a transient entity.
+The mobile bridge's auto-save listener is driven by it, so filling a table of
+search results no longer asks for a save.
+
+- `undoable: false` does not imply it. A daily progress history is not
+  undoable and is still saved; search results are neither. The two flags are
+  independent, so say each one.
+- It is not inherited: set it on each concrete entity. On an
+  `only_for_heritage` entity it has no effect, and `qleany check` warns (**W07**).
+- A transient entity should not be `undoable`: an undo history is made of edits
+  to saved data. `qleany check` warns about that too (**W07**).
+- A transient entity may own saved ones and the reverse. Each entity's own flag
+  decides for its own events.
+- The C++/Qt generators accept the option and do not use it yet.
 
 ---
 ## Field options

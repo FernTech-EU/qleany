@@ -23,6 +23,9 @@ mod test_undo_redo;
 mod test_long_operation;
 
 #[cfg(test)]
+mod test_mobile_auto_save;
+
+#[cfg(test)]
 mod test_project_controller;
 
 #[cfg(test)]

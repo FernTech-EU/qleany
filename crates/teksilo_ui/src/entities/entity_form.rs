@@ -70,6 +70,14 @@ pub fn entity_form(vm: &EntitiesViewModel) -> impl Widget {
                     .label(tr!(entities_undoable()))
                     .labelled_externally()
                     .on_change(move |value, _c| vm.set_undoable(value))
+            })
+            .line(field_label(tr!(entities_transient())), {
+                let vm = vm.clone();
+                Checkbox::new(vm.transient())
+                    .label(tr!(entities_transient()))
+                    .caption(tr!(entities_transient_hint()))
+                    .labelled_externally()
+                    .on_change(move |value, _c| vm.set_transient(value))
             });
     }
 
