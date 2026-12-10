@@ -40,6 +40,24 @@ feature's DTOs means the feature's. Regenerate `<feature>/src/dtos.rs` and
 any hand correction of the `use common::entities::{...}` line. Features without
 such a variant regenerate unchanged.
 
+### Check: an enum variant naming an enum it cannot reach (C45)
+
+Rule **C45** accepted any enum name the manifest declared anywhere, and looked
+DTO enums up in the order the DTOs appear. Two consequences, both fixed:
+
+- A DTO enum variant naming an enum that only **another feature's** DTOs declare
+  passed the check, and the generated code did not compile: the feature's
+  `dtos.rs` imported the name from `common::entities`, and the mobile bridge
+  named a `Mobile<Enum>` that does not exist. It is now a critical error that
+  names both features. Declare the enum in a DTO of the referencing feature too,
+  or make it an entity enum.
+- A variant naming an enum that a **later** DTO of its own feature declares was
+  refused as an unknown type. It is accepted now.
+
+An entity enum variant naming a DTO enum was already refused; the message now
+says why (`common` does not depend on the feature crates) instead of "unknown
+type". A manifest that generated compiling code is not affected.
+
 ### Changed: `MobileError::OperationFailed` carries `reason`, not `message`
 
 UniFFI turns each variant of an error into a Kotlin class that extends

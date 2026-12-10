@@ -271,7 +271,7 @@ pub const CRITICAL_RULES: &[Rule] = &[
     Rule {
         id: "C45",
         severity: "critical",
-        description: "Enum variant inner types that reference entities or enums must reference existing ones",
+        description: "Enum variant inner types may reference an entity, an entity enum or, in a DTO, an enum of a DTO of the same feature; an enum of another feature's DTOs is out of reach",
     },
     Rule {
         id: "C46",
@@ -634,11 +634,60 @@ impl EnumDefinitions {
     }
 }
 
+/// The enums a variant's inner type may name (rule C45), seen from the field
+/// that declares the variant.
+///
+/// Entity enums are generated once, in `common::entities`, and every crate
+/// depends on it. A feature's DTO enums are generated in the feature's own
+/// module: another feature does not depend on it, and neither does `common`.
+/// So an entity enum reaches entity enums only, and a DTO enum reaches entity
+/// enums and the DTO enums of its own feature.
+struct EnumScope<'a> {
+    entity_enums: &'a HashSet<String>,
+    /// The feature whose DTO declares the variant; `None` for an entity field.
+    feature: Option<&'a str>,
+    /// DTO enum name -> the features declaring it, in manifest order.
+    dto_enum_features: &'a HashMap<String, Vec<String>>,
+}
+
+impl EnumScope<'_> {
+    fn reaches(&self, name: &str) -> bool {
+        self.entity_enums.contains(name)
+            || self.feature.is_some_and(|own| {
+                self.dto_enum_features
+                    .get(name)
+                    .is_some_and(|features| features.iter().any(|f| f == own))
+            })
+    }
+
+    /// Why `name`, which [`reaches`](Self::reaches) refused, cannot be named
+    /// here although the manifest declares it; `None` if nothing declares it.
+    fn out_of_reach(&self, name: &str) -> Option<String> {
+        let features = self.dto_enum_features.get(name)?;
+        let declared_by = features
+            .iter()
+            .map(|f| format!("'{f}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(match self.feature {
+            Some(own) => format!(
+                "an enum of the DTOs of feature {declared_by}: a DTO enum variant may reference \
+                 an entity, an entity enum or an enum declared by a DTO of its own feature \
+                 ('{own}'), so declare the enum in a DTO of '{own}' too or make it an entity enum"
+            ),
+            None => format!(
+                "an enum of the DTOs of feature {declared_by}: an entity enum variant may \
+                 reference an entity or an entity enum, not a DTO enum"
+            ),
+        })
+    }
+}
+
 fn validate_enum_values(
     vals: &[String],
     context: &str, // e.g. "Entity 'Foo', field 'bar'" or "DTO 'Baz', field 'qux'"
     entity_names: &HashSet<String>,
-    enum_names: &HashSet<String>,
+    enums: &EnumScope,
     has_cpp_target: bool,
     critical_errors: &mut Vec<String>,
 ) {
@@ -684,13 +733,20 @@ fn validate_enum_values(
                 // Validate references inside complex variants
                 let refs = enum_variant_parser::collect_references(&parsed);
                 for ref_name in &refs {
-                    if !entity_names.contains(ref_name) && !enum_names.contains(ref_name) {
-                        critical_errors.push(format!(
+                    if entity_names.contains(ref_name) || enums.reaches(ref_name) {
+                        continue;
+                    }
+                    critical_errors.push(match enums.out_of_reach(ref_name) {
+                        Some(reason) => format!(
+                            "{}: enum variant '{}' references '{}', {}",
+                            context, parsed.name, ref_name, reason
+                        ),
+                        None => format!(
                             "{}: enum variant '{}' references unknown type '{}' \
                              (not a known entity or enum name)",
                             context, parsed.name, ref_name
-                        ));
-                    }
+                        ),
+                    });
                 }
             }
             Err(e) => {
@@ -906,12 +962,45 @@ impl CheckUseCase {
         let fields: Vec<Field> = fields.into_iter().flatten().collect();
         let field_by_id: HashMap<EntityId, &Field> = fields.iter().map(|f| (f.id, f)).collect();
 
-        // Collect all known enum names from entity fields (for cross-reference validation)
-        let mut all_enum_names: HashSet<String> = fields
+        // Enum names declared by entity fields (for cross-reference validation, C45)
+        let entity_enum_names: HashSet<String> = fields
             .iter()
             .filter(|f| f.field_type == FieldType::Enum)
             .filter_map(|f| f.enum_name.clone())
             .collect();
+
+        // Enum names declared by DTO fields, with the features declaring them.
+        // Collected before any variant is validated: a variant may name an enum
+        // that a later DTO of its feature declares, and an entity enum that
+        // names a DTO enum is told so rather than "unknown type".
+        let mut dto_enum_features: HashMap<String, Vec<String>> = HashMap::new();
+        for feature in uow
+            .get_feature_multi(&workspace.features)?
+            .into_iter()
+            .flatten()
+        {
+            for use_case in uow
+                .get_use_case_multi(&feature.use_cases)?
+                .into_iter()
+                .flatten()
+            {
+                for dto_id in [use_case.dto_in, use_case.dto_out].into_iter().flatten() {
+                    let Some(dto) = uow.get_dto(&dto_id)? else {
+                        continue;
+                    };
+                    for df in uow.get_dto_field_multi(&dto.fields)?.into_iter().flatten() {
+                        if df.field_type == DtoFieldType::Enum
+                            && let Some(name) = df.enum_name.filter(|n| !n.is_empty())
+                        {
+                            let features = dto_enum_features.entry(name).or_default();
+                            if !features.contains(&feature.name) {
+                                features.push(feature.name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // Entity enums are generated once per name (one Rust module, one C++
         // namespace), so every field using a name must declare the same values.
@@ -1138,7 +1227,11 @@ impl CheckUseCase {
                                 vals,
                                 &format!("Entity '{}', field '{}'", entity.name, field.name),
                                 &entity_names,
-                                &all_enum_names,
+                                &EnumScope {
+                                    entity_enums: &entity_enum_names,
+                                    feature: None,
+                                    dto_enum_features: &dto_enum_features,
+                                },
                                 has_cpp_target,
                                 &mut critical_errors,
                             );
@@ -1575,13 +1668,8 @@ impl CheckUseCase {
                             let dto_fields: Vec<DtoField> =
                                 dto_fields.into_iter().flatten().collect();
 
-                            // Collect enum names from DTO fields
+                            // A feature's DTO enums must agree on their values
                             for df in &dto_fields {
-                                if df.field_type == DtoFieldType::Enum
-                                    && let Some(ref en) = df.enum_name
-                                {
-                                    all_enum_names.insert(en.clone());
-                                }
                                 if df.field_type == DtoFieldType::Enum {
                                     dto_enums_per_feature
                                         .entry(feature_name)
@@ -1655,7 +1743,11 @@ impl CheckUseCase {
                                             vals,
                                             &format!("DTO '{}', field '{}'", dto.name, df.name),
                                             &entity_names,
-                                            &all_enum_names,
+                                            &EnumScope {
+                                                entity_enums: &entity_enum_names,
+                                                feature: Some(feature_name),
+                                                dto_enum_features: &dto_enum_features,
+                                            },
                                             has_cpp_target,
                                             &mut critical_errors,
                                         );

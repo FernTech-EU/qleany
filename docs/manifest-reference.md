@@ -306,7 +306,11 @@ For inner types you can use:
 - Rust scalars: `bool`, `i8`–`i128`, `u8`–`u128`, `f32`, `f64`, `String`
 - Shorthands: `Uuid` → `uuid::Uuid`, `DateTime` → `chrono::DateTime<chrono::Utc>`, `EntityId`
 - Wrappers: `Option<T>`, `Vec<T>` (nestable, e.g. `Option<Vec<String>>`)
-- Any PascalCase name that matches an existing enum or entity. The check command validates that the name exists.
+- Any PascalCase name that matches an entity or an enum the declaring field can reach. The check command validates it (rule **C45**):
+  - an entity enum variant may name an entity or an entity enum;
+  - a DTO enum variant may name an entity, an entity enum, or an enum declared by a DTO of its own feature, wherever in the feature that DTO is.
+
+  A feature's DTO enums live in the feature's own module, so another feature cannot name them, and neither can an entity. To use the same enum in two features, declare it in a DTO of each (each feature generates its own) or make it an entity enum.
 
 Only available when the manifest language is `rust`. The check command will tell you if you try to use them with a C++ target.
 
