@@ -1028,13 +1028,15 @@ impl CheckUseCase {
             // W07 — `transient` says the rows are session state the application
             // does not save. An undo history is made of edits to saved data, and
             // a heritage-only entity has no rows and does not pass the flag on.
+            // The two are independent: an entity that is both gets both.
             if entity.transient && entity.only_for_heritage {
                 warnings.push(format!(
                     "Entity '{}' is transient and only_for_heritage: the flag is not inherited, \
                      set it on each entity that inherits from it",
                     entity.name
                 ));
-            } else if entity.transient && entity.undoable {
+            }
+            if entity.transient && entity.undoable {
                 warnings.push(format!(
                     "Entity '{}' is transient and undoable: its rows are not saved, \
                      so their edits should not enter an undo history",

@@ -108,3 +108,24 @@ fn transient_survives_a_save_and_is_omitted_when_false() {
     );
     assert!(entity(&mut manifest, "Root").get("transient").is_none());
 }
+
+#[test]
+fn a_transient_entity_that_is_heritage_only_and_undoable_gets_both_warnings() {
+    let f = Fixture::new(|m| {
+        let base = entity(m, "EntityBase");
+        base["transient"] = Value::Bool(true);
+        base["undoable"] = Value::Bool(true);
+    });
+    let warnings = transient_warnings(&f);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.starts_with("Entity 'EntityBase' is transient and only_for_heritage"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.starts_with("Entity 'EntityBase' is transient and undoable"))
+    );
+}
