@@ -196,6 +196,10 @@ and no `Progress` after it:
   `cancel_operation()`.
 - Progress an operation reports after it has been settled is still stored, and
   `get_operation_progress()` returns it; no event is sent for it.
+- `OperationCompletion`, which answers `wait_for()` and `is_finished()`, no
+  longer keeps one id per operation ever run: ids finished in sequence collapse
+  into a watermark, and only those that finished while an earlier one still ran
+  are held one by one.
 - The final event is sent after the status and the result are written, so a
   listener that asks for the result on receiving it gets it. It used to be sent
   just before, and could be answered "still running".
