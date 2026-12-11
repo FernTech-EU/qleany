@@ -5,6 +5,7 @@
 // The operation does what `format` asks, so a test decides how it ends:
 //
 // - "fail": it fails with "disk full";
+// - "fail-with-cause": it fails with "export" caused by "disk full";
 // - "wait": it runs until it is cancelled, then returns a result all the
 //   same, as an operation that notices too late does;
 // - anything else: it completes at once.
@@ -71,6 +72,7 @@ impl LongOperation for ExportProjectDataUseCase {
 
         match self.dto.format.as_str() {
             "fail" => return Err(anyhow!("disk full")),
+            "fail-with-cause" => return Err(anyhow!("disk full").context("export")),
             "wait" => {
                 // Bounded, so a test that forgets to cancel fails instead of
                 // hanging.

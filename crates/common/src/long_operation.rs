@@ -544,7 +544,9 @@ impl LongOperationManager {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     operation
                         .execute(progress_callback, cancel_flag_clone.clone())
-                        .map_err(|e| e.to_string())
+                        // The alternate form keeps the causes: a failure reads as
+                        // `context: cause`, not as its outermost context alone.
+                        .map_err(|e| format!("{e:#}"))
                         .and_then(|result| {
                             serde_json::to_string(&result).map_err(|e| {
                                 format!("the operation's result could not be serialized: {e}")

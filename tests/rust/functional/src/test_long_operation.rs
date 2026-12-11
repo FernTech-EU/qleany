@@ -151,6 +151,17 @@ fn test_result_of_a_failed_operation_is_its_error() {
         "{err:#}"
     );
 
+    // An error with a cause: the reason names both, so a caller that has
+    // only this text still reads what went wrong underneath.
+    let id = pm::export_project_data(&ctx, &export("fail-with-cause")).unwrap();
+    wait_until_finished(&ctx, &id);
+    let err = pm::get_export_project_data_result(&ctx, &id).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<OperationError>(),
+        Some(&OperationError::Failed("export: disk full".to_string())),
+        "{err:#}"
+    );
+
     // A panic in the use case.
     let id = pm::import_project(&ctx, &ImportProjectDto::default()).unwrap();
     wait_until_finished(&ctx, &id);
