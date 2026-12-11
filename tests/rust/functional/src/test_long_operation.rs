@@ -78,6 +78,26 @@ fn wait_until_finished(ctx: &AppContext, operation_id: &str) {
     );
 }
 
+/// The long operation events sent so far, with their payload.
+fn long_operation_payloads(
+    receiver: &flume::Receiver<Event>,
+) -> Vec<(LongOperationEvent, serde_json::Value)> {
+    receiver
+        .try_iter()
+        .filter_map(|event| match event.origin {
+            Origin::LongOperation(kind) => Some((
+                kind,
+                event
+                    .data
+                    .as_deref()
+                    .and_then(|data| serde_json::from_str(data).ok())
+                    .unwrap_or(serde_json::Value::Null),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The kinds of the long operation events sent so far.
 fn long_operation_events(receiver: &flume::Receiver<Event>) -> Vec<LongOperationEvent> {
     receiver
@@ -151,15 +171,29 @@ fn test_result_of_a_failed_operation_is_its_error() {
         "{err:#}"
     );
 
-    // An error with a cause: the reason names both, so a caller that has
-    // only this text still reads what went wrong underneath.
+    // An error with a cause: the reason is the error's own text, which is
+    // what a caller reads a tag from; the whole account, causes included,
+    // is the `detail` of the `Failed` event.
+    let events = ctx.event_hub.subscribe_receiver();
     let id = pm::export_project_data(&ctx, &export("fail-with-cause")).unwrap();
     wait_until_finished(&ctx, &id);
     let err = pm::get_export_project_data_result(&ctx, &id).unwrap_err();
     assert_eq!(
         err.downcast_ref::<OperationError>(),
-        Some(&OperationError::Failed("export: disk full".to_string())),
+        Some(&OperationError::Failed("export".to_string())),
         "{err:#}"
+    );
+    let failed: Vec<_> = long_operation_payloads(&events)
+        .into_iter()
+        // The hub may still deliver the end of the first operation here.
+        .filter(|(kind, data)| *kind == LongOperationEvent::Failed && data["id"] == id.as_str())
+        .collect();
+    assert_eq!(
+        failed,
+        vec![(
+            LongOperationEvent::Failed,
+            serde_json::json!({"id": id, "error": "export", "detail": "export: disk full"})
+        )]
     );
 
     // A panic in the use case.
@@ -190,13 +224,10 @@ fn test_result_of_a_cancelled_operation_is_cancelled() {
         );
     };
 
-    let id = pm::export_project_data(&ctx, &export("wait")).unwrap();
+    // This use case stops with an error once it notices the request: that
+    // is a cancellation.
+    let id = pm::export_project_data(&ctx, &export("stop")).unwrap();
     assert!(lo::cancel_operation(&ctx, &id));
-    // Cancelled from the call on, before the use case has noticed.
-    cancelled(&ctx, &id);
-
-    // This use case returns a result all the same once it notices. The
-    // operation stays cancelled, and that result is not kept.
     wait_until_finished(&ctx, &id);
     cancelled(&ctx, &id);
     assert_eq!(
@@ -204,16 +235,23 @@ fn test_result_of_a_cancelled_operation_is_cancelled() {
         Some(OperationStatus::Cancelled)
     );
     assert_eq!(lo::get_operation_result(&ctx, &id), None);
-    // One final event, and nothing after it. The cancellation used to be
-    // announced twice, by the call and by the worker, with the progress this
-    // use case reports on its way out in between.
+    // One final event, sent by the operation's end, and nothing after it.
+    // The cancellation used to be announced twice, by the call and by the
+    // worker.
     let kinds = long_operation_events(&events);
     assert_eq!(
-        kinds.iter().filter(|kind| **kind == LongOperationEvent::Cancelled).count(),
+        kinds
+            .iter()
+            .filter(|kind| **kind == LongOperationEvent::Cancelled)
+            .count(),
         1,
         "{kinds:?}"
     );
-    assert_eq!(kinds.last(), Some(&LongOperationEvent::Cancelled), "{kinds:?}");
+    assert_eq!(
+        kinds.last(),
+        Some(&LongOperationEvent::Cancelled),
+        "{kinds:?}"
+    );
     assert!(!kinds.contains(&LongOperationEvent::Completed), "{kinds:?}");
 
     ctx.shutdown();
@@ -242,7 +280,7 @@ fn test_a_partial_result_is_never_the_result_of_the_operation() {
     };
 
     // Cancelled with a partial result stored.
-    let cancelled = pm::export_project_data(&ctx, &export("wait")).unwrap();
+    let cancelled = pm::export_project_data(&ctx, &export("stop")).unwrap();
     store_partial(&cancelled);
     assert_eq!(outcome(&cancelled), Ok(None));
     assert!(lo::cancel_operation(&ctx, &cancelled));
@@ -272,6 +310,78 @@ fn test_a_partial_result_is_never_the_result_of_the_operation() {
         lo::cleanup_finished_operations(&ctx);
         assert!(lo::list_operations(&ctx).is_empty());
     }
+
+    ctx.shutdown();
+}
+
+/// A cancel is a request. This use case notices it and returns its result
+/// all the same, as an operation does once past the point where it can still
+/// stop: it has completed, with that result, and says so once. The request
+/// used to make it `Cancelled` and drop its result.
+#[test]
+fn test_an_operation_a_cancel_came_too_late_for_is_completed() {
+    let ctx = AppContext::new();
+    let events = ctx.event_hub.subscribe_receiver();
+
+    let id = pm::export_project_data(&ctx, &export("wait")).unwrap();
+    assert!(lo::cancel_operation(&ctx, &id));
+    wait_until_finished(&ctx, &id);
+    assert_eq!(
+        lo::get_operation_status(&ctx, &id),
+        Some(OperationStatus::Completed)
+    );
+    assert_eq!(
+        pm::get_export_project_data_result(&ctx, &id)
+            .unwrap()
+            .map(|dto| dto.data),
+        Some("exported as wait".to_string())
+    );
+    let kinds = long_operation_events(&events);
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|kind| **kind == LongOperationEvent::Completed)
+            .count(),
+        1,
+        "{kinds:?}"
+    );
+    assert!(!kinds.contains(&LongOperationEvent::Cancelled), "{kinds:?}");
+
+    ctx.shutdown();
+}
+
+/// An error the use case marks as past its point of no return is a failure,
+/// with its own text, even after a cancel was asked for.
+#[test]
+fn test_an_error_past_the_point_of_no_return_is_a_failure_after_a_cancel() {
+    let ctx = AppContext::new();
+    let events = ctx.event_hub.subscribe_receiver();
+
+    let id = pm::export_project_data(&ctx, &export("stop-past-no-return")).unwrap();
+    assert!(lo::cancel_operation(&ctx, &id));
+    wait_until_finished(&ctx, &id);
+    let err = pm::get_export_project_data_result(&ctx, &id).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<OperationError>(),
+        Some(&OperationError::Failed("export".to_string())),
+        "{err:#}"
+    );
+    let ends: Vec<_> = long_operation_payloads(&events)
+        .into_iter()
+        .filter(|(kind, _)| {
+            !matches!(
+                kind,
+                LongOperationEvent::Started | LongOperationEvent::Progress
+            )
+        })
+        .collect();
+    assert_eq!(
+        ends,
+        vec![(
+            LongOperationEvent::Failed,
+            serde_json::json!({"id": id, "error": "export", "detail": "export: disk full"})
+        )]
+    );
 
     ctx.shutdown();
 }
@@ -380,6 +490,16 @@ fn test_mobile_bridge_result_of_a_failed_operation_is_operation_failed() {
         other => panic!("expected OperationFailed, got {other:?}"),
     }
 
+    // An error with a cause: the reason is its own text, the outermost
+    // context. The causes travel in the `Failed` event's `detail`.
+    let id = backend
+        .project_management_export_project_data(mobile_export("fail-with-cause"))
+        .unwrap();
+    match poll(|| backend.project_management_get_export_project_data_result(id.clone())) {
+        Err(MobileError::OperationFailed { reason }) => assert_eq!(reason, "export"),
+        other => panic!("expected OperationFailed, got {other:?}"),
+    }
+
     let id = backend
         .project_management_import_project(MobileProjectManagementImportProjectDto {
             data: String::new(),
@@ -403,7 +523,7 @@ fn test_mobile_bridge_result_of_a_cancelled_operation_is_operation_cancelled() {
     let backend = MobileBackend::new();
 
     let id = backend
-        .project_management_export_project_data(mobile_export("wait"))
+        .project_management_export_project_data(mobile_export("stop"))
         .unwrap();
     assert!(matches!(
         backend.project_management_get_export_project_data_result(id.clone()),
@@ -411,20 +531,30 @@ fn test_mobile_bridge_result_of_a_cancelled_operation_is_operation_cancelled() {
     ));
 
     assert!(backend.cancel_operation(id.clone()));
-    // At once, and for every later call: the use case returns a result when
-    // it notices the cancellation, and the operation stays cancelled.
-    let deadline = Instant::now() + Duration::from_millis(200);
-    loop {
+    // "Not yet" until the use case has stopped, then cancelled for every
+    // later call.
+    let result = poll(|| backend.project_management_get_export_project_data_result(id.clone()));
+    assert!(
+        matches!(result, Err(MobileError::OperationCancelled)),
+        "expected OperationCancelled, got {result:?}"
+    );
+    for _ in 0..3 {
         let result = backend.project_management_get_export_project_data_result(id.clone());
         assert!(
             matches!(result, Err(MobileError::OperationCancelled)),
             "expected OperationCancelled, got {result:?}"
         );
-        if Instant::now() > deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(1));
     }
+
+    // A use case that returns its result after the request (it came too
+    // late) has completed, with that result.
+    let id = backend
+        .project_management_export_project_data(mobile_export("wait"))
+        .unwrap();
+    assert!(backend.cancel_operation(id.clone()));
+    let dto = poll(|| backend.project_management_get_export_project_data_result(id.clone()))
+        .expect("the export completes");
+    assert_eq!(dto.data, "exported as wait");
 
     backend.shutdown();
 }

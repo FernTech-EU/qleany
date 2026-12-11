@@ -170,16 +170,22 @@ partial result as completed. `OperationError::NotFound` is therefore an id
 that was never issued. The record of an operation is its id and its status, and
 it is not pruned, like its result string.
 
-A cancellation and the end of the worker are settled under one lock, so
-exactly one of them decides:
+A cancel is a request, and only the operation's end settles it:
 
-- If `cancel_operation()` comes first, the operation is `Cancelled` for good,
-  whatever it goes on to return, and its result is not stored. The worker used
-  to be able to overwrite `Cancelled` with `Completed` or `Failed`, and store a
-  result, after a caller had been told the operation was cancelled.
-- If the operation ends first, `cancel_operation()` changes nothing and emits
-  no `LongOperationEvent::Cancelled`; it used to emit one for an operation that
-  had completed. It still returns `true`, which says the id is known.
+- `cancel_operation()` sets the operation's cancel flag and does nothing else.
+  It sends no event, the status stays `Running`, the typed getters and
+  `get_operation_outcome()` go on answering "still running", and
+  `is_operation_finished()` stays `false`, so `cleanup_finished_operations()`
+  keeps the operation. It still returns `true`, which says the id is known.
+- What the operation returns decides how it ended. A result is `Completed`,
+  with that result stored: the request came too late to stop it, and what it
+  did is done. An error is `Cancelled` when a cancel was asked for, unless the
+  operation marked it with the new `common::long_operation::past_no_return()`
+  as an error of work done past the point from which a cancel no longer stops
+  it: that one is `Failed`, with the error's own text. Marking changes nothing
+  of the error's text or causes (`is_past_no_return()` tells it). A panic is
+  `Failed`, cancel or not.
+- If the operation had already ended, `cancel_operation()` changes nothing.
 - An operation whose result cannot be serialized has failed: its status is
   `Failed` with the serializer's message and it sends `Failed`. It used to be
   `Completed`, send `Completed`, and have no result to give.
@@ -187,13 +193,28 @@ exactly one of them decides:
   serialized, say) is a failure too. It used to kill the worker thread and
   leave the operation `Running`, and its waiters asleep, for good.
 
+This replaces the rule of earlier builds of this version, where
+`cancel_operation()` made a running operation `Cancelled` at once and its
+result was dropped: a caller polling then read "cancelled, no result" of an
+operation that went on and completed. An operation that checks its cancel flag
+and returns an error is unaffected. One that returns a value after noticing the
+flag (a partial answer, an empty list) is now `Completed` with that value:
+return an error there if the caller must see `Cancelled`.
+
+A failure's reason, the `String` of `OperationStatus::Failed`,
+`OperationError::Failed` and the bridge's `OperationFailed { reason }`, is the
+error's own text (`{e}`): the outermost context, which is where callers read a
+tag from. The whole account, causes included (`{e:#}`), is logged once with
+`log::error!` and travels in the `LongOperationEvent::Failed` payload as
+`detail`, next to `error`: `{"id", "error", "detail"}`.
+
 Each operation sends one final event (`Completed`, `Failed` or `Cancelled`),
 and no `Progress` after it:
 
 - A cancelled operation used to send `Cancelled` twice, once from
   `cancel_operation()` and once from the worker when it noticed, with the
-  progress it reported in between. It is sent once now, by
-  `cancel_operation()`.
+  progress it reported in between. It is sent once now, by the worker when
+  the operation has stopped; progress it reports on its way out comes before.
 - Progress an operation reports after it has been settled is still stored, and
   `get_operation_progress()` returns it; no event is sent for it.
 - `OperationCompletion`, which answers `wait_for()` and `is_finished()`, no
@@ -250,6 +271,13 @@ What to change in your own code:
   first to tell them apart, that still works and is no longer needed.
 - Code that relied on `Ok(None)` after a cancellation, or for an id it never
   started, must handle the error.
+- Code that took `cancel_operation()`, or the `Cancelled` status read right
+  after it, for the end of the work waits for the final event, the completion
+  signal, or a result getter that no longer says "still running". An
+  operation with a point of no return marks its errors past it with
+  `past_no_return()`.
+- Code that read the causes of a failure in its reason (earlier builds of this
+  version put them there) reads the `detail` of the `Failed` event.
 - A `match` on `MobileError` gains the `OperationCancelled` and
   `OperationNotFound` arms.
 

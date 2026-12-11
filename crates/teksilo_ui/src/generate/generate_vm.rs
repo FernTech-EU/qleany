@@ -740,15 +740,21 @@ mod tests {
 
     #[test]
     fn cancelled_operation_does_not_report_success() {
+        /// Waits until released, then stops on its cancel flag, as a
+        /// generation does at its next file. A cancel is a request: an
+        /// operation that went on to the end would be `Completed`.
         struct UntilReleased(std::sync::mpsc::Receiver<()>);
         impl frontend::common::long_operation::LongOperation for UntilReleased {
             type Output = ();
             fn execute(
                 &self,
                 _: Box<dyn Fn(frontend::common::long_operation::OperationProgress) + Send>,
-                _: std::sync::Arc<std::sync::atomic::AtomicBool>,
+                cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
             ) -> anyhow::Result<()> {
                 self.0.recv()?;
+                if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    anyhow::bail!("stopped");
+                }
                 Ok(())
             }
         }

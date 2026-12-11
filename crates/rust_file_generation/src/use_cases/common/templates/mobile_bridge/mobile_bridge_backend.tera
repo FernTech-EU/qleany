@@ -54,13 +54,17 @@ impl MobileBackend {
         self.ctx.shutdown();
     }
 
-    /// Cancel any running long operation by its ID.
+    /// Ask any running long operation to stop, by its ID.
     ///
     /// This is operation-agnostic: it works for any long operation
     /// started through any feature controller.
     /// Returns true if the operation is known. That does not say it was
-    /// cancelled: one that had already completed or failed keeps its outcome.
-    /// The operation's result method says how it ended.
+    /// cancelled: this is a request, which the operation answers when it
+    /// ends. Until then its result method says it is still running. It then
+    /// says how the operation ended: `OperationCancelled` when it stopped,
+    /// its result when the request came too late to stop it, and
+    /// `OperationFailed` for an error past its point of no return. One that
+    /// had already ended keeps how it ended.
     pub fn cancel_operation(&self, operation_id: String) -> bool {
         let lom = self.ctx.long_operation_manager.lock().unwrap();
         lom.cancel_operation(&operation_id)
@@ -160,7 +164,7 @@ impl MobileBackend {
 ///
 /// | State | Returned |
 /// |-------|----------|
-/// | failed | `Err(OperationFailed { reason })`, the operation's own message |
+/// | failed | `Err(OperationFailed { reason })`, the error's own message (its causes are the `detail` of the `LongOperationFailed` event's data) |
 /// | cancelled | `Err(OperationCancelled)` |
 /// | running | `Ok(None)` |
 /// | completed, and the getter has the result | `Ok(Some(result))` |
@@ -412,23 +416,77 @@ mod tests {
         }
     }
 
+    /// Waits until it is let go, and only then looks at its cancel flag:
+    /// stops when a cancel was asked for (`stops`), or ends with its result
+    /// whatever was asked (a cancel that came too late).
+    struct Gated {
+        stops: bool,
+        release: flume::Receiver<()>,
+    }
+
+    impl LongOperation for Gated {
+        type Output = u32;
+
+        fn execute(
+            &self,
+            _progress_callback: Box<dyn Fn(OperationProgress) + Send>,
+            cancel_flag: Arc<AtomicBool>,
+        ) -> anyhow::Result<Self::Output> {
+            let _ = self.release.recv_timeout(Duration::from_secs(5));
+            if self.stops && cancel_flag.load(Ordering::Relaxed) {
+                anyhow::bail!("stopped at a checkpoint");
+            }
+            Ok(7)
+        }
+    }
+
+    fn start_gated(backend: &MobileBackend, stops: bool) -> (String, flume::Sender<()>) {
+        let (release_tx, release) = flume::bounded(1);
+        let id = common::long_operation::lock_or_recover(&backend.ctx.long_operation_manager)
+            .start_operation(Gated { stops, release });
+        (id, release_tx)
+    }
+
+    /// A cancel is a request: until the operation ends, its result method
+    /// says it is still running, however often it is asked. It then says
+    /// how the operation ended: cancelled when it stopped.
     #[test]
     fn a_cancelled_operation_reports_cancellation() {
         for getter in GETTERS {
             let backend = MobileBackend::new();
-            let (id, _release) = start(&backend, false);
+            let (id, release) = start_gated(&backend, true);
 
             assert!(backend.cancel_operation(id.clone()));
-            // At once, before the worker has noticed, and afterwards.
-            assert!(
-                matches!(poll(&backend, getter, &id), Err(MobileError::OperationCancelled)),
-                "{getter:?}"
-            );
+            for _ in 0..3 {
+                assert!(
+                    matches!(poll(&backend, getter, &id), Ok(None)),
+                    "{getter:?}: a cancel asked for is not the end"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            release.send(()).unwrap();
             wait(&backend, &id);
             assert!(
                 matches!(poll(&backend, getter, &id), Err(MobileError::OperationCancelled)),
                 "{getter:?}"
             );
+            backend.shutdown();
+        }
+    }
+
+    /// An operation that ends with its result after a cancel was asked for
+    /// (the cancel came too late to stop it) has completed, with that result.
+    #[test]
+    fn an_operation_a_cancel_came_too_late_for_reports_its_result() {
+        for getter in GETTERS {
+            let backend = MobileBackend::new();
+            let (id, release) = start_gated(&backend, false);
+
+            assert!(backend.cancel_operation(id.clone()));
+            assert!(matches!(poll(&backend, getter, &id), Ok(None)), "{getter:?}");
+            release.send(()).unwrap();
+            wait(&backend, &id);
+            assert!(matches!(poll(&backend, getter, &id), Ok(Some(7))), "{getter:?}");
             backend.shutdown();
         }
     }

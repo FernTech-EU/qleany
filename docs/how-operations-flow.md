@@ -230,7 +230,7 @@ get_[use_case_name]_result(id)   → returns the output DTO
 
 In Rust the result getter returns `Ok(None)` while the operation runs and an error once it has failed or been cancelled, so polling it is enough to learn how the operation ended.
 
-To cancel, call `cancel_operation(id)` on the long operation manager. The cancellation and the end of the operation are settled under one lock: if the cancellation comes first the operation is cancelled for good, whatever it returns afterwards, and stores no result; if the operation has already ended, cancelling it changes nothing and emits no event. Either way, an answer other than "still running" is final.
+To cancel, call `cancel_operation(id)` on the long operation manager. It is a request: it sets the operation's cancel flag and nothing else, so the status stays `Running` and no event is sent until the operation ends. What the operation returns then decides: a result makes it `Completed`, with that result (the request came too late to stop it); an error makes it `Cancelled`, unless the operation marked it with `past_no_return()` as an error of work it does past the point from which a cancel no longer stops it, which makes it `Failed`. If the operation has already ended, cancelling it changes nothing. An answer other than "still running" is final.
 
 ### C++/Qt
 
@@ -628,21 +628,22 @@ match &operation_result {
         results.insert(id.clone(), serde_json::to_string(result)?);
         OperationStatus::Completed
     }
+    Err(e) if cancel_requested && !is_past_no_return(e) => OperationStatus::Cancelled,
     Err(e) => OperationStatus::Failed(e.to_string()),
 };
 // ...
 event_hub.send_event(Event {
     origin: Origin::LongOperation(LongOperationEvent::Failed),
-    data: Some(json!({"id": id, "error": error_string}).to_string()),
+    data: Some(json!({"id": id, "error": reason, "detail": detail}).to_string()),
     ..
 });
 ```
 
-On failure, no result is stored, and the controller's `get_*_result()` returns the failure: an `Err` that downcasts to `common::long_operation::OperationError::Failed(reason)`. A cancelled operation returns `OperationError::Cancelled`, and an id that was never issued `OperationError::NotFound`. `Ok(None)` is left with one meaning, "still running", and `Ok(Some(..))` with one, "completed", so a caller may poll `get_*_result()` alone, and the answer of an operation that has ended does not change, `cleanup_finished_operations()` included. An operation whose result cannot be serialized has failed. A result handed to `store_operation_result()` while the operation runs is a partial result: the typed getters never return it. The error message is also available through `get_operation_status()` and through the event's JSON payload.
+On failure, no result is stored, and the controller's `get_*_result()` returns the failure: an `Err` that downcasts to `common::long_operation::OperationError::Failed(reason)`. A cancelled operation returns `OperationError::Cancelled`, and an id that was never issued `OperationError::NotFound`. `Ok(None)` is left with one meaning, "still running", and `Ok(Some(..))` with one, "completed", so a caller may poll `get_*_result()` alone, and the answer of an operation that has ended does not change, `cleanup_finished_operations()` included. An operation whose result cannot be serialized has failed. A result handed to `store_operation_result()` while the operation runs is a partial result: the typed getters never return it. The reason is the error's own text (`{e}`), also available through `get_operation_status()` and as the event payload's `error`; its whole account with the causes (`{e:#}`) is logged once and sent as the payload's `detail`.
 
 `LongOperationManager::get_operation_result()`, the untyped getter, returns the string last stored for the id: the result of a completed operation, or a partial result, which is kept when the operation fails or is cancelled. It says nothing about how the operation ended; `get_operation_outcome()` is its pollable counterpart, and what the typed getters call.
 
-Each operation sends one final event (`Completed`, `Failed` or `Cancelled`), after its status and result are written, and no `Progress` event after it. A cancellation is announced by `cancel_operation()`; the worker that notices it later sends nothing.
+Each operation sends one final event (`Completed`, `Failed` or `Cancelled`), after its status and result are written, and no `Progress` event after it. A cancellation is announced by the worker, once the operation has stopped; `cancel_operation()` itself sends nothing.
 
 ### Summary
 

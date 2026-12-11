@@ -15,9 +15,11 @@ pub enum MobileError {
     #[error("Entity not found: {entity} with id {id}")]
     NotFound { entity: String, id: u64 },
 
-    /// A long operation was cancelled, so it has no result. Returned by the
-    /// `<feature>_get_<use_case>_result` methods; an operation that failed
-    /// returns `OperationFailed` with its reason instead.
+    /// A long operation was asked to stop and did, so it has no result.
+    /// Returned by the `<feature>_get_<use_case>_result` methods once the
+    /// operation has ended, never at the request itself; an operation that
+    /// failed returns `OperationFailed` with its reason instead, and one the
+    /// request came too late for returns its result.
     #[error("Operation cancelled")]
     OperationCancelled,
 

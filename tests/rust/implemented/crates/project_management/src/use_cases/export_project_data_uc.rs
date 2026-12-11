@@ -8,13 +8,18 @@
 // - "fail-with-cause": it fails with "export" caused by "disk full";
 // - "wait": it runs until it is cancelled, then returns a result all the
 //   same, as an operation that notices too late does;
+// - "stop": it runs until it is cancelled, then stops with an error, as an
+//   operation that notices in time does;
+// - "stop-past-no-return": it runs until it is cancelled, then fails with
+//   "export" caused by "disk full", marked as an error past its point of no
+//   return;
 // - anything else: it completes at once.
 use crate::ExportProjectDataDto;
 use crate::ExportResultDto;
 use anyhow::{Result, anyhow};
 use common::database::QueryUnitOfWork;
 use common::entities::{Comment, Project, Task};
-use common::long_operation::LongOperation;
+use common::long_operation::{LongOperation, past_no_return};
 use common::types::EntityId;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -73,7 +78,7 @@ impl LongOperation for ExportProjectDataUseCase {
         match self.dto.format.as_str() {
             "fail" => return Err(anyhow!("disk full")),
             "fail-with-cause" => return Err(anyhow!("disk full").context("export")),
-            "wait" => {
+            format @ ("wait" | "stop" | "stop-past-no-return") => {
                 // Bounded, so a test that forgets to cancel fails instead of
                 // hanging.
                 let deadline = Instant::now() + Duration::from_secs(30);
@@ -82,6 +87,13 @@ impl LongOperation for ExportProjectDataUseCase {
                         return Err(anyhow!("never cancelled"));
                     }
                     std::thread::sleep(Duration::from_millis(2));
+                }
+                match format {
+                    "stop" => return Err(anyhow!("stopped at a checkpoint")),
+                    "stop-past-no-return" => {
+                        return Err(past_no_return(anyhow!("disk full").context("export")));
+                    }
+                    _ => {}
                 }
             }
             _ => {}

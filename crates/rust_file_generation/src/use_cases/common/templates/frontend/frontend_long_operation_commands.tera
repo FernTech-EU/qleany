@@ -9,12 +9,16 @@
 use crate::app_context::AppContext;
 use common::long_operation::{OperationError, OperationProgress, OperationStatus};
 
-/// Request cancellation of the long operation with `operation_id`.
-/// Returns `true` if the operation existed (was still tracked). If it was still
-/// running it is cancelled for good from this call on: the manager emits a
-/// `Cancelled` event, and the running use case polls its cancel flag and stops
-/// at the next checkpoint. If it had already ended, nothing changes and no
-/// event is emitted.
+/// Ask the long operation with `operation_id` to stop.
+/// Returns `true` if the operation existed (was still tracked).
+///
+/// Only a request: it sets the operation's cancel flag, which the running use
+/// case looks at, and nothing else. No event is emitted and the status stays
+/// `Running` until the operation ends, which it announces once: `Cancelled`
+/// when it stopped, `Completed` with its result when the request came too
+/// late, `Failed` for an error past its point of no return
+/// (`common::long_operation::past_no_return`). If it had already ended,
+/// nothing changes.
 pub fn cancel_operation(ctx: &AppContext, operation_id: &str) -> bool {
     common::long_operation::lock_or_recover(&ctx.long_operation_manager)
         .cancel_operation(operation_id)
@@ -33,6 +37,7 @@ pub fn get_operation_progress(ctx: &AppContext, operation_id: &str) -> Option<Op
 }
 
 /// Whether a long operation has finished (completed, cancelled, or failed).
+/// A cancel request does not make it finished: its end does.
 pub fn is_operation_finished(ctx: &AppContext, operation_id: &str) -> Option<bool> {
     common::long_operation::lock_or_recover(&ctx.long_operation_manager)
         .is_operation_finished(operation_id)
