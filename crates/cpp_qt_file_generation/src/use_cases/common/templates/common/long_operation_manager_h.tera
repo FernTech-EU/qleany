@@ -85,10 +85,22 @@ class LongOperationManager : public QObject
 
     /**
      * @brief Start a long operation on a background thread.
-     * @param operation The operation to execute. Ownership is shared.
-     * @return A unique operation identifier string.
+     * @param operation The operation to execute. Ownership is shared, and the
+     *        manager releases its share when the operation is started: the
+     *        operation is destroyed on the worker thread once it has run.
+     * @param kind What the operation is, for a caller that must tell its
+     *        operations from others (the controllers pass
+     *        "<feature>.<use_case>"); see operationKind().
+     * @return A unique operation identifier string, the decimal number of the
+     *         operation: "1", "2", and so on.
      */
-    QString startOperation(std::shared_ptr<ILongOperation> operation);
+    QString startOperation(std::shared_ptr<ILongOperation> operation, const QString &kind = QString());
+
+    /**
+     * @brief The kind given to startOperation(), for as long as the operation
+     * is recorded; an empty string for an operation that is not.
+     */
+    [[nodiscard]] QString operationKind(const QString &operationId) const;
 
     /**
      * @brief Ask a running operation to stop.
@@ -121,9 +133,11 @@ class LongOperationManager : public QObject
     /**
      * @brief Get the latest progress for an operation (poll-style, QML-compatible via Q_GADGET).
      *
-     * The progress last reported is kept after the operation ends, for as
-     * long as its record.
-     * @return Progress if the operation is known, std::nullopt otherwise.
+     * The progress last reported while the operation ran is kept after it
+     * ends, for as long as its record. A report delivered after the end is
+     * ignored.
+     * @return The progress last reported, std::nullopt before the first
+     *         report or for an operation that is not recorded.
      */
     [[nodiscard]] std::optional<OperationProgress> getProgress(const QString &operationId) const;
 
@@ -167,7 +181,8 @@ class LongOperationManager : public QObject
     struct Record
     {
         OperationOutcome outcome;
-        OperationProgress progress;
+        QString kind;
+        std::optional<OperationProgress> progress;
         QJsonObject result;
         std::shared_ptr<std::atomic<bool>> cancelFlag;
         QFutureWatcher<OperationEnding> *watcher = nullptr;

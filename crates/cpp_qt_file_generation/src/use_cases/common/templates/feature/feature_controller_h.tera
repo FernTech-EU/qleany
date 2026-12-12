@@ -71,8 +71,10 @@ class {{ feat.pascal_name }}Controller : public QObject
   {%- if uc.inner.long_operation %}
     std::optional<Common::LongOperation::OperationProgress> get{{ uc.pascal_name }}Progress(const QString &operationId) const;
     /// How the operation stands or ended; for a failure, its error and detail.
+    /// NotFound for an operation of another use case.
     Common::LongOperation::OperationOutcome get{{ uc.pascal_name }}Outcome(const QString &operationId) const;
     /// Ask the operation to stop: a request, see LongOperationManager::cancelOperation().
+    /// False, and nothing asked, for an operation of another use case.
     bool cancel{{ uc.pascal_name }}(const QString &operationId);
     {%- if uc.dto_out %}
     /// The result of a completed operation; std::nullopt otherwise, which
@@ -85,6 +87,10 @@ class {{ feat.pascal_name }}Controller : public QObject
 
   private:
     void resolveDependencies();
+{%- if has_long_op %}
+    /// Whether the manager records `operationId` as started by the use case `kind`.
+    bool isOperationOf(const QString &operationId, const QString &kind) const;
+{%- endif %}
     QPointer<SCDatabase::DbContext> m_dbContext;
     QPointer<Common::DirectAccess::EventRegistry> m_eventRegistry;
     QPointer<Common::Features::FeatureEventRegistry> m_featureEventRegistry;

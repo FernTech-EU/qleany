@@ -324,10 +324,13 @@ It now follows the Rust rules, in Qt's terms:
 - How the operation ended is decided when `execute()` ends, and recorded on the
   manager's thread before the one final signal is emitted. A value returned is
   `Completed` with that result, cancel or not. An exception thrown after a
-  cancel request is `Cancelled`, unless it is marked with the new
-  `rethrowPastNoReturn()` / `throwPastNoReturn()` (`PastNoReturn`,
-  `isPastNoReturn()` in `long_operation/i_long_operation.h`), which makes it
-  `Failed`: the C++ counterpart of Rust's `past_no_return()`. Any other
+  cancel request is `Cancelled`, unless it is marked, which makes it `Failed`:
+  the C++ counterpart of Rust's `past_no_return()`. In
+  `long_operation/i_long_operation.h`, `rethrowPastNoReturn()` marks the
+  exception being handled, keeping its type, text and causes;
+  `throwPastNoReturn("message")` throws a new marked failure, with the
+  exception being handled, if any, nested as its cause; `PastNoReturn` is the
+  mark and `isPastNoReturn()` finds it, also under other exceptions. Any other
   exception, a `std::exception` or not, is `Failed`.
 - A failure keeps the exception's `what()` as its `error` and, as its
   `detail`, that text followed by the text of each exception nested in it with
@@ -343,7 +346,12 @@ It now follows the Rust rules, in Qt's terms:
   and `failed` flags for QML. `isRunning()` is `status == Running`, so it stays
   `true` while a cancel request is pending. `getResult()` returns a value for a
   completed operation only.
-- Progress is kept after the end; none is emitted after the final signal.
+- `getProgress()` returns `std::nullopt` until the first report, as before,
+  and then the last report made while the operation ran. It is kept after the
+  end (it used to be dropped there); a report delivered after the end is
+  neither stored nor emitted, and none is emitted after the final signal.
+- Ids are compared in the exact form issued (`"1"`): `" 1"` or `"01"` is an
+  unknown id.
 - The manager remembers how an operation ended, its result and its last
   progress until `cleanupOperation()`, and for the 64 most recently finished
   operations at most (`setFinishedRetention()`, `finishedRetention()`). An
@@ -352,18 +360,27 @@ It now follows the Rust rules, in Qt's terms:
 - Destroying the manager still asks every running operation to stop and waits
   for it; no signal is emitted for those.
 
-Each feature controller gains, per long operation use case,
-`get<UseCase>Outcome(operationId)` and `cancel<UseCase>(operationId)`, and so
-do the QML wrappers (`Q_INVOKABLE`) and the QML mocks, which return an
-operation id for a long operation now instead of a QCoro task. The scaffold of
-a long operation use case says to throw to stop and how to mark work past the
-point of no return.
+`startOperation()` takes an optional kind, which `operationKind()` returns;
+the controllers pass `"<feature>.<use_case>"`. Each feature controller gains,
+per long operation use case, `get<UseCase>Outcome(operationId)` and
+`cancel<UseCase>(operationId)`, and so do the QML wrappers (`Q_INVOKABLE`)
+and the QML mocks. These and `get<UseCase>Progress()` / `get<UseCase>Result()`
+act only on operations of their own use case: another use case's operation is
+`NotFound`, `std::nullopt` or not cancelled there (the progress getter used to
+answer for any id). A controller without a long operation manager returns an
+empty id from the start method instead of dereferencing a null pointer. The
+QML mocks return an operation id for a long operation now instead of a QCoro
+task. The scaffold of
+a long operation use case says to throw to stop, and marks everything after
+its commit (the feature signal, the result) with `rethrowPastNoReturn()`: an
+error there, with a cancel pending, used to read `Cancelled` though the data
+was committed.
 
 Regenerate `common/long_operation/{i_long_operation.h,long_operation_manager.h,long_operation_manager.cpp}`,
 each `<feature>_controller.{h,cpp}` with a long operation, and the
 `foreign_<feature>_controller.h` and mock `<Feature>Controller.qml` files. The
-use case scaffolds are yours; only their comment changed. What to change in
-your own code:
+use case scaffolds are yours and are not rewritten: an existing use case gets
+the post-commit mark only if you add it. What to change in your own code:
 
 - An operation that returns early when it sees the cancel flag is now
   `Completed` with what it returned. Throw instead if the caller must see

@@ -155,14 +155,31 @@ back. A value it returns is a completed operation, with that result: the request
 m_longOperationManager->cancelOperation(operationId); // or controller->cancelDoHeavyWork(operationId)
 ```
 
-Work past the point from which a cancel no longer stops the operation (a commit, a file written) marks
-its exceptions with `rethrowPastNoReturn()`, so that they are reported as `Failed` even after a cancel
-request. The mark changes nothing of the exception's text or causes.
+Work past the point from which a cancel no longer stops the operation (after the commit, a file written)
+marks its exceptions with `rethrowPastNoReturn()` in a catch handler, so that they are reported as `Failed`
+even after a cancel request. The mark changes nothing of the exception's type, text or causes. An error the
+operation finds itself there is thrown with `throwPastNoReturn("message")`, which builds a new
+`std::runtime_error`, marked; called in a handler, it nests the exception being handled as its cause. It
+takes a message rather than an exception, so an exception caught by base reference cannot be sliced: rethrow
+that one with `rethrowPastNoReturn()`.
 
 ```cpp
-try { m_uow->commit(); writeTheFile(); }
+if (!m_uow->commit())
+    throw std::runtime_error("Failed to commit transaction"); // nothing is saved: still cancellable
+try { writeTheFile(); }                                       // the commit stands from here
 catch (...) { Common::LongOperation::rethrowPastNoReturn(); }
 ```
+
+The generated scaffold does this: everything after its commit (the feature signal, the result) is inside
+such a `try`.
+
+Operation ids are the decimal numbers `"1"`, `"2"`, … in that exact form; anything else (`" 1"`, `"01"`)
+is `NotFound`. `getProgress()` returns `std::nullopt` until the operation's first report, then the last report
+made while it ran: one delivered after the end is ignored. The controllers start each operation with the
+kind `"<feature>.<use_case>"` (`LongOperationManager::operationKind()`), and `get<UseCase>Progress()`,
+`get<UseCase>Outcome()`, `get<UseCase>Result()` and `cancel<UseCase>()` act only on operations of their use
+case: an operation of another one is `NotFound` there, and is not cancelled. A record that was dropped takes
+its kind with it, so `Forgotten` is answered for any id issued.
 
 The manager remembers how an operation ended, its result and its last progress until
 `cleanupOperation(id)` drops them, and for the `finishedRetention()` most recently finished operations at

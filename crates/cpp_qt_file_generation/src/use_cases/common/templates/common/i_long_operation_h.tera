@@ -168,10 +168,13 @@ class PastNoReturn : public std::exception
  * @brief Rethrow the exception being handled, marked PastNoReturn.
  *
  * Call it from a catch handler around the work an operation does past its
- * point of no return. Marking an exception twice changes nothing.
+ * point of no return. The exception keeps its dynamic type, its text and its
+ * causes. Marking an exception twice changes nothing.
  *
  * @code
- *   try { m_uow->commit(); writeTheFile(); }
+ *   if (!m_uow->commit())
+ *       throw std::runtime_error("Failed to commit transaction"); // still cancellable
+ *   try { writeTheFile(); }                                      // past the point of no return
  *   catch (...) { rethrowPastNoReturn(); }
  * @endcode
  */
@@ -187,11 +190,33 @@ class PastNoReturn : public std::exception
 }
 
 /**
- * @brief Throw `error`, marked PastNoReturn.
+ * @brief Throw a new failure with `message`, marked PastNoReturn.
+ *
+ * For an error the operation finds itself past its point of no return. It
+ * takes the text, not an exception, so nothing can be sliced: to mark an
+ * exception that was thrown, rethrow it with rethrowPastNoReturn(). Called
+ * from a catch handler, the exception being handled becomes the cause of the
+ * new one (as with `std::throw_with_nested`), so the detail keeps it.
+ *
+ * @code
+ *   if (written != expected)
+ *       throwPastNoReturn("the file was written short");
+ * @endcode
  */
-template <typename E> [[noreturn]] void throwPastNoReturn(E &&error)
+[[noreturn]] inline void throwPastNoReturn(const std::string &message)
 {
-    throw PastNoReturn(std::make_exception_ptr(std::forward<E>(error)));
+    if (std::current_exception())
+    {
+        try
+        {
+            std::throw_with_nested(std::runtime_error(message));
+        }
+        catch (...)
+        {
+            throw PastNoReturn(std::current_exception());
+        }
+    }
+    throw PastNoReturn(std::make_exception_ptr(std::runtime_error(message)));
 }
 
 /**
@@ -221,9 +246,11 @@ template <typename E> [[noreturn]] void throwPastNoReturn(E &&error)
  *         processItem(i);
  *         progressCallback(OperationProgress{i + 1, m_total, QString()});
  *     }
+ *     if (!m_uow->commit())
+ *         throw std::runtime_error("Failed to commit transaction"); // nothing is saved yet
  *     try
  *     {
- *         saveEverything(); // a cancel no longer stops it from here
+ *         writeTheExportFile(); // a cancel no longer undoes the commit
  *     }
  *     catch (...)
  *     {

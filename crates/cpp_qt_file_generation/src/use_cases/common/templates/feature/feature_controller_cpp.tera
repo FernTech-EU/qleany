@@ -27,6 +27,13 @@ namespace {{ s.global.application_pascal_name }}::{{ feat.pascal_name }}
 
 // Default timeout for async command/query execution (ms)
 static constexpr int kDefaultCommandTimeoutMs = 500;
+{%- if has_long_op %}
+
+bool {{ feat.pascal_name }}Controller::isOperationOf(const QString &operationId, const QString &kind) const
+{
+    return m_longOperationManager && m_longOperationManager->operationKind(operationId) == kind;
+}
+{%- endif %}
 
 
 {{ feat.pascal_name }}Controller::{{ feat.pascal_name }}Controller(QObject *parent, int undoRedoStackId) : QObject(parent),
@@ -80,8 +87,10 @@ QString {{ feat.pascal_name }}Controller::{{ uc.camel_name }}({{ dto_in_arg_str 
 {
     // Long operation: run on background thread with progress/cancellation support
     auto uow = std::make_unique<{{ uc.pascal_name }}UnitOfWork>(*m_dbContext, m_eventRegistry, m_featureEventRegistry);
+    if (!m_longOperationManager)
+        return {};
     auto operation = std::make_shared<{{ uc.pascal_name }}UseCase>(std::move(uow){% if uc.dto_in %}, {{ uc.dto_in.camel_name }}{% endif %});
-    return m_longOperationManager->startOperation(std::move(operation));
+    return m_longOperationManager->startOperation(std::move(operation), QStringLiteral("{{ feat.snake_name }}.{{ uc.snake_name }}"));
 }
 
   {%- else %}
@@ -160,7 +169,7 @@ QCoro::Task<{{ dto_out_str }}> {{ feat.pascal_name }}Controller::{{ uc.camel_nam
 std::optional<Common::LongOperation::OperationProgress>
 {{ feat.pascal_name }}Controller::get{{ uc.pascal_name }}Progress(const QString &operationId) const
 {
-    if (!m_longOperationManager)
+    if (!isOperationOf(operationId, QStringLiteral("{{ feat.snake_name }}.{{ uc.snake_name }}")))
         return std::nullopt;
     return m_longOperationManager->getProgress(operationId);
 }
@@ -170,12 +179,18 @@ Common::LongOperation::OperationOutcome
 {
     if (!m_longOperationManager)
         return {};
+    // An operation of another use case is not one of this use case's.
+    // Once a record is dropped its kind goes with it, so Forgotten is said of
+    // any id issued.
+    const QString kind = m_longOperationManager->operationKind(operationId);
+    if (!kind.isEmpty() && kind != QStringLiteral("{{ feat.snake_name }}.{{ uc.snake_name }}"))
+        return {};
     return m_longOperationManager->outcome(operationId);
 }
 
 bool {{ feat.pascal_name }}Controller::cancel{{ uc.pascal_name }}(const QString &operationId)
 {
-    if (!m_longOperationManager)
+    if (!isOperationOf(operationId, QStringLiteral("{{ feat.snake_name }}.{{ uc.snake_name }}")))
         return false;
     return m_longOperationManager->cancelOperation(operationId);
 }
@@ -185,7 +200,7 @@ bool {{ feat.pascal_name }}Controller::cancel{{ uc.pascal_name }}(const QString 
 std::optional<{{ uc.dto_out.pascal_name }}>
 {{ feat.pascal_name }}Controller::get{{ uc.pascal_name }}Result(const QString &operationId) const
 {
-    if (!m_longOperationManager)
+    if (!isOperationOf(operationId, QStringLiteral("{{ feat.snake_name }}.{{ uc.snake_name }}")))
         return std::nullopt;
     auto result = m_longOperationManager->getResult(operationId);
     if (!result.has_value())

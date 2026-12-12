@@ -112,12 +112,13 @@ LongOperationManager::~LongOperationManager()
     }
 }
 
-QString LongOperationManager::startOperation(std::shared_ptr<ILongOperation> operation)
+QString LongOperationManager::startOperation(std::shared_ptr<ILongOperation> operation, const QString &kind)
 {
     const QString operationId = QString::number(m_nextId++);
 
     Record record;
     record.outcome.status = OperationOutcome::Status::Running;
+    record.kind = kind;
     record.cancelFlag = std::make_shared<std::atomic<bool>>(false);
     record.watcher = new QFutureWatcher<OperationEnding>(this);
 
@@ -147,12 +148,12 @@ QString LongOperationManager::startOperation(std::shared_ptr<ILongOperation> ope
 void LongOperationManager::onProgress(const QString &operationId, const OperationProgress &progress)
 {
     auto it = m_records.find(operationId);
-    if (it == m_records.end())
+    // Nothing follows an operation's final signal, and nothing changes after
+    // its end: a report delivered then is dropped.
+    if (it == m_records.end() || it->outcome.status != OperationOutcome::Status::Running)
         return;
     it->progress = progress;
-    // Nothing follows an operation's final signal.
-    if (it->outcome.status == OperationOutcome::Status::Running)
-        Q_EMIT progressChanged(operationId, progress);
+    Q_EMIT progressChanged(operationId, progress);
 }
 
 void LongOperationManager::settle(const QString &operationId)
@@ -217,11 +218,18 @@ OperationOutcome LongOperationManager::outcome(const QString &operationId) const
     bool isNumber = false;
     const qint64 number = operationId.toLongLong(&isNumber);
     // Ids are issued in sequence: one below the next is one that ended and
-    // was dropped since.
-    unknown.status = isNumber && number >= 1 && number < m_nextId
-                         ? OperationOutcome::Status::Forgotten
-                         : OperationOutcome::Status::NotFound;
+    // was dropped since. Only the form issued counts: " 1", "+1" or "01"
+    // were never issued.
+    const bool issued = isNumber && number >= 1 && number < m_nextId
+                        && QString::number(number) == operationId;
+    unknown.status = issued ? OperationOutcome::Status::Forgotten : OperationOutcome::Status::NotFound;
     return unknown;
+}
+
+QString LongOperationManager::operationKind(const QString &operationId) const
+{
+    auto it = m_records.constFind(operationId);
+    return it != m_records.constEnd() ? it->kind : QString();
 }
 
 bool LongOperationManager::isRunning(const QString &operationId) const

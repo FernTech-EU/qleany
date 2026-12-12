@@ -231,6 +231,15 @@ void TestFeatureUseCases::testImportProjectStarts()
 
     auto operationId = m_pmCtrl->importProject(dto);
     QVERIFY(!operationId.isEmpty());
+    QVERIFY(QTest::qWaitFor(
+        [&] { return !m_pmCtrl->getImportProjectOutcome(operationId).running(); }, 5000));
+    QVERIFY(m_pmCtrl->getImportProjectOutcome(operationId).failed());
+
+    // An operation of one use case is none of another's.
+    QCOMPARE(m_pmCtrl->getExportProjectDataOutcome(operationId).status,
+             FullCppQtApp::Common::LongOperation::OperationOutcome::Status::NotFound);
+    QVERIFY(!m_pmCtrl->cancelExportProjectData(operationId));
+    QVERIFY(!m_pmCtrl->getExportProjectDataProgress(operationId).has_value());
 }
 
 // ===========================================================================

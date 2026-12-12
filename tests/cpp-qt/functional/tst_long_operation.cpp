@@ -5,9 +5,12 @@
 // Every operation here is held open by a semaphore, never by a sleep, so
 // "the cancel came while it ran" is a fact of the test and not a race.
 #include <QCoreApplication>
+#include <QScopeGuard>
 #include <QSemaphore>
 #include <QSignalSpy>
 #include <QTest>
+#include <QDeadlineTimer>
+#include <QThread>
 #include <QThreadPool>
 
 #include <stdexcept>
@@ -32,6 +35,12 @@ enum class Then
     ThrowPastNoReturn,  ///< throws "write" over "disk full", marked past the point of no return
     ThrowNonStd,        ///< throws an int
     ReportThenThrowIfCancelled, ///< reports progress, then as ThrowIfCancelled
+    ThrowNonStdIfCancelled,     ///< throws an int when a cancel was requested
+    ThrowNestedOverMark,        ///< throws "outer" over a marked "disk full"
+    ThrowNewPastNoReturn,       ///< throwPastNoReturn("short write") outside a handler
+    ThrowNewPastNoReturnInHandler, ///< throwPastNoReturn("short write") while handling "disk full"
+    RethrowMarkOutsideHandler,  ///< calls rethrowPastNoReturn() with nothing to rethrow
+    KeepCallbackAndReturn,      ///< keeps its progress callback, returns
 };
 
 class GatedOperation : public LO::ILongOperation
@@ -45,6 +54,7 @@ class GatedOperation : public LO::ILongOperation
                         const std::atomic<bool> &cancelFlag) override
     {
         cancelledOnEntry = cancelFlag.load();
+        keptCallback = progressCallback;
         entered.release();
         if (!release.tryAcquire(1, kTimeoutMs))
             throw std::runtime_error("the test never released the operation");
@@ -87,6 +97,41 @@ class GatedOperation : public LO::ILongOperation
             }
         case Then::ThrowNonStd:
             throw 42;
+        case Then::ThrowNonStdIfCancelled:
+            if (cancelFlag.load())
+                throw 42;
+            break;
+        case Then::ThrowNestedOverMark:
+            try
+            {
+                try
+                {
+                    throw std::runtime_error("disk full");
+                }
+                catch (...)
+                {
+                    LO::rethrowPastNoReturn();
+                }
+            }
+            catch (...)
+            {
+                std::throw_with_nested(std::runtime_error("outer"));
+            }
+        case Then::ThrowNewPastNoReturn:
+            LO::throwPastNoReturn("short write");
+        case Then::ThrowNewPastNoReturnInHandler:
+            try
+            {
+                throw std::runtime_error("disk full");
+            }
+            catch (const std::exception &)
+            {
+                LO::throwPastNoReturn("short write");
+            }
+        case Then::RethrowMarkOutsideHandler:
+            LO::rethrowPastNoReturn();
+        case Then::KeepCallbackAndReturn:
+            break;
         }
         return QJsonObject{{u"value"_s, 7}};
     }
@@ -94,9 +139,32 @@ class GatedOperation : public LO::ILongOperation
     QSemaphore entered;
     QSemaphore release;
     std::atomic<bool> cancelledOnEntry{false};
+    /// The progress callback it was given, to report after it has ended.
+    std::function<void(LO::OperationProgress)> keptCallback;
 
   private:
     Then m_then;
+};
+
+/// Runs until its cancel flag is set, then stops by throwing.
+class UntilCancelled : public LO::ILongOperation
+{
+  public:
+    QJsonObject execute(std::function<void(LO::OperationProgress)>,
+                        const std::atomic<bool> &cancelFlag) override
+    {
+        cancelledOnEntry = cancelFlag.load();
+        entered.release();
+        QDeadlineTimer deadline(kTimeoutMs);
+        while (!cancelFlag.load() && !deadline.hasExpired())
+            QThread::msleep(1);
+        ended = true;
+        throw std::runtime_error("stopped");
+    }
+
+    QSemaphore entered;
+    std::atomic<bool> cancelledOnEntry{false};
+    std::atomic<bool> ended{false};
 };
 
 /// The three final signals of one manager, counted.
@@ -149,6 +217,16 @@ class TestLongOperation : public QObject
     void finishedOperationsAreBounded();
     void cleanupDropsOnlyFinishedOperations();
     void markingTwiceChangesNothing();
+    void aMarkUnderAnotherExceptionStillCounts();
+    void aNewFailurePastTheNoReturnPoint();
+    void aNewFailurePastTheNoReturnPointKeepsTheHandledCause();
+    void rethrowingAMarkOutsideAHandlerIsAFailure();
+    void anExceptionNotAStdExceptionAfterACancelIsACancellation();
+    void aProgressReportAfterTheEndIsDropped();
+    void noProgressBeforeTheFirstReport();
+    void cleanupFreesItsPlaceInTheRetention();
+    void onlyTheIdsIssuedAreForgotten();
+    void destroyingTheManagerStopsItsOperationsSilently();
 };
 
 void TestLongOperation::cancelBeforeStart()
@@ -158,6 +236,7 @@ void TestLongOperation::cancelBeforeStart()
     QThreadPool *pool = QThreadPool::globalInstance();
     const int threads = pool->maxThreadCount();
     pool->setMaxThreadCount(1);
+    const auto restorePool = qScopeGuard([pool, threads] { pool->setMaxThreadCount(threads); });
 
     LO::LongOperationManager manager;
     FinalSignals signals_(&manager);
@@ -175,7 +254,6 @@ void TestLongOperation::cancelBeforeStart()
     operation->release.release();
     QVERIFY(QTest::qWaitFor([&] { return signals_.total() == 2; }, kTimeoutMs));
     QTest::qWait(50);
-    pool->setMaxThreadCount(threads);
 
     QVERIFY(operation->cancelledOnEntry.load());
     QCOMPARE(signals_.total(), 2);
@@ -421,6 +499,193 @@ void TestLongOperation::markingTwiceChangesNothing()
     QVERIFY(marked);
     QVERIFY(LO::isPastNoReturn(marked));
     QVERIFY(!LO::isPastNoReturn(std::make_exception_ptr(std::runtime_error("x"))));
+}
+
+void TestLongOperation::aMarkUnderAnotherExceptionStillCounts()
+{
+    LO::LongOperationManager manager;
+    FinalSignals signals_(&manager);
+    auto operation = std::make_shared<GatedOperation>(Then::ThrowNestedOverMark);
+    const QString id = manager.startOperation(operation);
+    QVERIFY(operation->entered.tryAcquire(1, kTimeoutMs));
+    QVERIFY(manager.cancelOperation(id));
+    operation->release.release();
+    QVERIFY(signals_.waitForEnd());
+
+    QCOMPARE(signals_.total(), 1);
+    QCOMPARE(signals_.failed.count(), 1);
+    QCOMPARE(manager.outcome(id).error, u"outer"_s);
+    QCOMPARE(manager.outcome(id).detail, u"outer: disk full"_s);
+}
+
+void TestLongOperation::aNewFailurePastTheNoReturnPoint()
+{
+    LO::LongOperationManager manager;
+    FinalSignals signals_(&manager);
+    auto operation = std::make_shared<GatedOperation>(Then::ThrowNewPastNoReturn);
+    const QString id = manager.startOperation(operation);
+    QVERIFY(operation->entered.tryAcquire(1, kTimeoutMs));
+    QVERIFY(manager.cancelOperation(id));
+    operation->release.release();
+    QVERIFY(signals_.waitForEnd());
+
+    QCOMPARE(signals_.failed.count(), 1);
+    QCOMPARE(manager.outcome(id).status, Status::Failed);
+    QCOMPARE(manager.outcome(id).error, u"short write"_s);
+    QCOMPARE(manager.outcome(id).detail, u"short write"_s);
+}
+
+void TestLongOperation::aNewFailurePastTheNoReturnPointKeepsTheHandledCause()
+{
+    LO::LongOperationManager manager;
+    FinalSignals signals_(&manager);
+    auto operation = std::make_shared<GatedOperation>(Then::ThrowNewPastNoReturnInHandler);
+    const QString id = manager.startOperation(operation);
+    QVERIFY(operation->entered.tryAcquire(1, kTimeoutMs));
+    QVERIFY(manager.cancelOperation(id));
+    operation->release.release();
+    QVERIFY(signals_.waitForEnd());
+
+    QCOMPARE(signals_.failed.count(), 1);
+    QCOMPARE(manager.outcome(id).error, u"short write"_s);
+    QCOMPARE(manager.outcome(id).detail, u"short write: disk full"_s);
+}
+
+void TestLongOperation::rethrowingAMarkOutsideAHandlerIsAFailure()
+{
+    LO::LongOperationManager manager;
+    FinalSignals signals_(&manager);
+    auto operation = std::make_shared<GatedOperation>(Then::RethrowMarkOutsideHandler);
+    const QString id = manager.startOperation(operation);
+    operation->release.release();
+    QVERIFY(signals_.waitForEnd());
+
+    QCOMPARE(manager.outcome(id).status, Status::Failed);
+    QCOMPARE(manager.outcome(id).error, u"rethrowPastNoReturn() was called outside a catch handler"_s);
+}
+
+void TestLongOperation::anExceptionNotAStdExceptionAfterACancelIsACancellation()
+{
+    LO::LongOperationManager manager;
+    FinalSignals signals_(&manager);
+    auto operation = std::make_shared<GatedOperation>(Then::ThrowNonStdIfCancelled);
+    const QString id = manager.startOperation(operation);
+    QVERIFY(operation->entered.tryAcquire(1, kTimeoutMs));
+    QVERIFY(manager.cancelOperation(id));
+    operation->release.release();
+    QVERIFY(signals_.waitForEnd());
+
+    QCOMPARE(signals_.total(), 1);
+    QCOMPARE(signals_.cancelled.count(), 1);
+    QCOMPARE(manager.outcome(id).status, Status::Cancelled);
+}
+
+void TestLongOperation::aProgressReportAfterTheEndIsDropped()
+{
+    LO::LongOperationManager manager;
+    FinalSignals signals_(&manager);
+    auto operation = std::make_shared<GatedOperation>(Then::KeepCallbackAndReturn);
+    const QString id = manager.startOperation(operation);
+    QVERIFY(operation->entered.tryAcquire(1, kTimeoutMs));
+    operation->keptCallback(LO::OperationProgress{1, 10, u"first"_s});
+    operation->release.release();
+    QVERIFY(signals_.waitForEnd());
+    QCOMPARE(signals_.progress.count(), 1);
+
+    // Reported after the end, as an operation that handed its callback to a
+    // thread of its own may: neither emitted nor stored.
+    operation->keptCallback(LO::OperationProgress{5, 10, u"late"_s});
+    QTest::qWait(50);
+    QCOMPARE(signals_.progress.count(), 1);
+    QCOMPARE(manager.getProgress(id)->current, 1);
+    QCOMPARE(signals_.total(), 1);
+}
+
+void TestLongOperation::noProgressBeforeTheFirstReport()
+{
+    LO::LongOperationManager manager;
+    FinalSignals signals_(&manager);
+    auto operation = std::make_shared<GatedOperation>(Then::KeepCallbackAndReturn);
+    const QString id = manager.startOperation(operation);
+    QVERIFY(operation->entered.tryAcquire(1, kTimeoutMs));
+    QVERIFY(!manager.getProgress(id).has_value());
+    operation->keptCallback(LO::OperationProgress{2, 4, QString()});
+    QVERIFY(QTest::qWaitFor([&] { return manager.getProgress(id).has_value(); }, kTimeoutMs));
+    QCOMPARE(manager.getProgress(id)->current, 2);
+    operation->release.release();
+    QVERIFY(signals_.waitForEnd());
+    QCOMPARE(manager.getProgress(id)->current, 2);
+}
+
+void TestLongOperation::cleanupFreesItsPlaceInTheRetention()
+{
+    LO::LongOperationManager manager;
+    manager.setFinishedRetention(2);
+    FinalSignals signals_(&manager);
+    auto finish = [&]() {
+        auto operation = std::make_shared<GatedOperation>(Then::Return);
+        const QString id = manager.startOperation(operation);
+        const qsizetype before = signals_.total();
+        operation->release.release();
+        return QTest::qWaitFor([&] { return signals_.total() == before + 1; }, kTimeoutMs) ? id : QString();
+    };
+
+    const QString first = finish();
+    const QString second = finish();
+    QVERIFY(!first.isEmpty() && !second.isEmpty());
+    manager.cleanupOperation(second);
+    // One place is free: a third operation forgets nothing.
+    const QString third = finish();
+    QVERIFY(!third.isEmpty());
+    QCOMPARE(manager.outcome(first).status, Status::Completed);
+    QCOMPARE(manager.outcome(second).status, Status::Forgotten);
+    QCOMPARE(manager.outcome(third).status, Status::Completed);
+}
+
+void TestLongOperation::onlyTheIdsIssuedAreForgotten()
+{
+    LO::LongOperationManager manager;
+    manager.setFinishedRetention(1);
+    FinalSignals signals_(&manager);
+    for (int i = 0; i < 3; ++i)
+    {
+        auto operation = std::make_shared<GatedOperation>(Then::Return);
+        manager.startOperation(operation);
+        operation->release.release();
+        QVERIFY(QTest::qWaitFor([&] { return signals_.total() == i + 1; }, kTimeoutMs));
+    }
+    QCOMPARE(manager.outcome(u"1"_s).status, Status::Forgotten);
+    QCOMPARE(manager.outcome(u"2"_s).status, Status::Forgotten);
+    QCOMPARE(manager.outcome(u"3"_s).status, Status::Completed);
+    for (const QString &id : {u" 1"_s, u"1 "_s, u"+1"_s, u"01"_s, u"0"_s, u"-1"_s, u"4"_s, u"1.0"_s, u""_s, u"0x1"_s})
+        QCOMPARE(manager.outcome(id).status, Status::NotFound);
+}
+
+void TestLongOperation::destroyingTheManagerStopsItsOperationsSilently()
+{
+    QThreadPool *pool = QThreadPool::globalInstance();
+    const int threads = pool->maxThreadCount();
+    pool->setMaxThreadCount(1);
+    const auto restorePool = qScopeGuard([pool, threads] { pool->setMaxThreadCount(threads); });
+
+    auto *manager = new LO::LongOperationManager;
+    auto running = std::make_shared<UntilCancelled>();
+    auto queued = std::make_shared<UntilCancelled>();
+    qsizetype emitted = 0;
+    auto count = [&emitted] { ++emitted; };
+    connect(manager, &LO::LongOperationManager::operationCompleted, this, count);
+    connect(manager, &LO::LongOperationManager::operationFailed, this, count);
+    connect(manager, &LO::LongOperationManager::operationCancelled, this, count);
+    manager->startOperation(running);
+    QVERIFY(running->entered.tryAcquire(1, kTimeoutMs));
+    manager->startOperation(queued);
+
+    delete manager; // asks both to stop, and waits for them
+    QVERIFY(running->ended.load());
+    QVERIFY(queued->ended.load());
+    QVERIFY(queued->cancelledOnEntry.load());
+    QTest::qWait(50);
+    QCOMPARE(emitted, 0);
 }
 
 QTEST_MAIN(TestLongOperation)
