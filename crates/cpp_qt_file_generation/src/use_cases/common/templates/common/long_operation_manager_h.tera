@@ -4,6 +4,9 @@
 #include "long_operation/i_long_operation.h"
 
 #include <QFutureWatcher>
+#include <QHash>
+#include <QJsonObject>
+#include <QList>
 #include <QObject>
 #include <QString>
 
@@ -15,13 +18,46 @@ namespace {{ s.global.application_pascal_name }}::Common::LongOperation
 {
 
 /**
+ * @brief How an operation's worker ended, as it hands it to the manager.
+ *
+ * Internal to LongOperationManager: the worker computes it on its thread and
+ * the manager records it on its own.
+ */
+struct OperationEnding
+{
+    OperationOutcome::Status status = OperationOutcome::Status::Failed;
+    QJsonObject result;
+    QString error = QStringLiteral("the operation's worker ended without reporting an outcome");
+    QString detail = error;
+};
+
+/**
  * @brief Manages execution of long-running operations on background threads.
  *
  * Provides:
  * - Background execution via QtConcurrent::run
- * - Progress reporting marshalled to the main thread
- * - Cancellation support via atomic flag
- * - Completion/failure/cancellation signals
+ * - Progress reporting queued to the manager's thread
+ * - Cancellation requests via an atomic flag
+ * - One final signal per operation: operationCompleted, operationFailed or
+ *   operationCancelled
+ *
+ * Threads: call every method from the thread the manager lives in (the main
+ * thread, as created by the application bootstrap). An operation's worker
+ * shares nothing with the manager but its cancel flag: its progress is queued
+ * to the manager's thread, and so is its end, where the manager records the
+ * status and result and emits the final signal. Signals are emitted from the
+ * manager's thread; a receiver living in another thread gets them queued.
+ *
+ * Cancelling: cancelOperation() is a request. It sets the operation's cancel
+ * flag and nothing else: no signal, and the status stays Running. What the
+ * operation does then decides how it ended (see ILongOperation): a result is
+ * Completed with that result; an exception is Cancelled, unless it is marked
+ * PastNoReturn, which makes it Failed.
+ *
+ * Retention: how an operation ended, its result and its last progress are kept
+ * until cleanupOperation() drops them, and in any case for the
+ * finishedRetention() most recently finished operations only. An operation
+ * whose record was dropped is Forgotten.
  *
  * Usage from a controller:
  * @code
@@ -34,7 +70,17 @@ class LongOperationManager : public QObject
 {
     Q_OBJECT
   public:
+    /// How many finished operations are remembered by default.
+    static constexpr int kDefaultFinishedRetention = 64;
+
     explicit LongOperationManager(QObject *parent = nullptr);
+
+    /**
+     * @brief Asks every running operation to stop and waits for its worker.
+     *
+     * No signal is emitted for them. An operation that never looks at its
+     * cancel flag is waited for until it ends.
+     */
     ~LongOperationManager() override;
 
     /**
@@ -45,51 +91,97 @@ class LongOperationManager : public QObject
     QString startOperation(std::shared_ptr<ILongOperation> operation);
 
     /**
-     * @brief Request cancellation of a running operation.
-     * @param operationId The identifier returned by startOperation().
+     * @brief Ask a running operation to stop.
+     *
+     * Only a request: the operation stops at its next look at its cancel
+     * flag, and some stretches of work look at none or are past its point of
+     * no return. Nothing is emitted and the status stays Running until the
+     * operation ends; it then emits its one final signal like any operation:
+     * operationCancelled when it stopped, operationCompleted with its result
+     * when the request came too late, operationFailed for an exception past
+     * its point of no return.
+     *
+     * @return Whether the operation was running. An operation that has ended
+     *         keeps how it ended.
      */
-    void cancelOperation(const QString &operationId);
+    bool cancelOperation(const QString &operationId);
 
     /**
-     * @brief Check if an operation is currently running.
+     * @brief How the operation stands or ended (poll-style, QML-compatible via Q_GADGET).
+     */
+    [[nodiscard]] OperationOutcome outcome(const QString &operationId) const;
+
+    /**
+     * @brief Whether the operation is running: started, and not ended yet.
+     *
+     * A cancel request does not end it.
      */
     [[nodiscard]] bool isRunning(const QString &operationId) const;
 
     /**
      * @brief Get the latest progress for an operation (poll-style, QML-compatible via Q_GADGET).
-     * @return Progress if the operation exists, std::nullopt otherwise.
+     *
+     * The progress last reported is kept after the operation ends, for as
+     * long as its record.
+     * @return Progress if the operation is known, std::nullopt otherwise.
      */
     [[nodiscard]] std::optional<OperationProgress> getProgress(const QString &operationId) const;
 
     /**
      * @brief Get the result of a completed operation (poll-style).
-     * @return QJsonObject result if completed, std::nullopt otherwise.
+     * @return The result if the operation completed, std::nullopt otherwise:
+     *         read outcome() to tell "still running" from "failed",
+     *         "cancelled" or "forgotten".
      */
     [[nodiscard]] std::optional<QJsonObject> getResult(const QString &operationId) const;
 
     /**
-     * @brief Remove cached progress/result for a finished operation.
+     * @brief Drop the record of a finished operation: its outcome, result and
+     * progress. It is Forgotten from then on.
+     *
+     * Does nothing for a running operation.
      */
     void cleanupOperation(const QString &operationId);
 
+    /**
+     * @brief How many finished operations are remembered, at least 1.
+     *
+     * When one more finishes, the record of the one that finished first is
+     * dropped.
+     */
+    void setFinishedRetention(int count);
+    [[nodiscard]] int finishedRetention() const;
+
   Q_SIGNALS:
+    /// Emitted for each progress report, while the operation runs only.
     void progressChanged(const QString &operationId, const OperationProgress &progress);
+    /// Final: the operation returned this result.
     void operationCompleted(const QString &operationId, const QJsonObject &result);
-    void operationFailed(const QString &operationId, const QString &error);
+    /// Final: the operation threw. `error` is the exception's text, `detail`
+    /// the whole account with its nested causes (see OperationOutcome).
+    void operationFailed(const QString &operationId, const QString &error, const QString &detail);
+    /// Final: the operation was asked to stop, and stopped by throwing.
     void operationCancelled(const QString &operationId);
 
   private:
-    struct RunningOperation
+    struct Record
     {
-        std::shared_ptr<ILongOperation> operation;
+        OperationOutcome outcome;
+        OperationProgress progress;
+        QJsonObject result;
         std::shared_ptr<std::atomic<bool>> cancelFlag;
-        QFutureWatcher<QJsonObject> *watcher = nullptr;
+        QFutureWatcher<OperationEnding> *watcher = nullptr;
     };
 
-    QHash<QString, RunningOperation> m_running;
-    QHash<QString, OperationProgress> m_progressCache;
-    QHash<QString, QJsonObject> m_completedResults;
-    int m_nextId = 1;
+    void onProgress(const QString &operationId, const OperationProgress &progress);
+    void settle(const QString &operationId);
+    void forgetOldestFinished();
+
+    QHash<QString, Record> m_records;
+    /// Ids of the finished operations still recorded, oldest first.
+    QList<QString> m_finished;
+    int m_finishedRetention = kDefaultFinishedRetention;
+    qint64 m_nextId = 1;
 };
 
 } // namespace {{ s.global.application_pascal_name }}::Common::LongOperation

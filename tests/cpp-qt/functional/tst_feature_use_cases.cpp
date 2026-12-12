@@ -204,6 +204,19 @@ void TestFeatureUseCases::testExportProjectDataStarts()
 
     auto operationId = m_pmCtrl->exportProjectData(dto);
     QVERIFY(!operationId.isEmpty());
+
+    // The generated use case is a scaffold that throws: the operation fails,
+    // and a caller polling through the controller reads the exception's text.
+    QVERIFY(QTest::qWaitFor(
+        [&] { return !m_pmCtrl->getExportProjectDataOutcome(operationId).running(); }, 5000));
+    const auto outcome = m_pmCtrl->getExportProjectDataOutcome(operationId);
+    QVERIFY(outcome.failed());
+    QCOMPARE(outcome.error, u"Unimplemented code: ProjectManagement::ExportProjectDataUseCase::execute"_s);
+    QCOMPARE(outcome.detail, outcome.error);
+    QVERIFY(!m_pmCtrl->getExportProjectDataResult(operationId).has_value());
+    // It has ended: a cancel request changes nothing.
+    QVERIFY(!m_pmCtrl->cancelExportProjectData(operationId));
+    QVERIFY(m_pmCtrl->getExportProjectDataOutcome(operationId).failed());
 }
 
 void TestFeatureUseCases::testImportProjectStarts()

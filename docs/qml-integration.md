@@ -282,7 +282,7 @@ real_imports/
 
 **Feature controllers** (`ForeignFeatureNameController : QObject`) wrap feature controllers and expose:
 - Per use case: `useCaseName(inputDto)` returning `QCoro::QmlTask`
-- Long operations: `useCaseName(inputDto)` returns operation ID string, with `getUseCaseNameProgress(opId)`, `hasUseCaseNameResult(opId)`, `getUseCaseNameResult(opId)` for polling
+- Long operations: `useCaseName(inputDto)` returns operation ID string, with `getUseCaseNameProgress(opId)`, `getUseCaseNameOutcome(opId)` (`running`, `completed`, `cancelled`, `failed`, and `error` / `detail` for a failure), `hasUseCaseNameResult(opId)`, `getUseCaseNameResult(opId)` for polling, and `cancelUseCaseName(opId)`, a request after which the outcome stays `running` until the operation ends
 - `getInputDtoName()` -- static, returns template input DTO
 
 **Singletons** (EventRegistry, FeatureEventRegistry, UndoRedoController, ServiceLocator) use `QML_FOREIGN` + `QML_SINGLETON` with a static `create()` method that retrieves the instance from ServiceLocator.

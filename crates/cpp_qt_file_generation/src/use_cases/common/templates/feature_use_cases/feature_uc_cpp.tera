@@ -40,7 +40,12 @@ QJsonObject {{ uc.pascal_name }}UseCase::execute(
 
         // TODO: Implement long operation logic.
         // Check cancelFlag.load() periodically and call progressCallback() to report progress.
-        // On cancellation, call m_uow->rollback() and return early.
+        // To stop on cancellation, throw: the catch below rolls the transaction back, and an
+        // exception thrown after a cancel request is reported as Cancelled. A value returned
+        // is reported as Completed, cancel requested or not.
+        // Past the point where a cancel can no longer stop the work, wrap that work in
+        // try { ... } catch (...) { Common::LongOperation::rethrowPastNoReturn(); }
+        // so that its errors are reported as Failed even after a cancel request.
         Q_UNIMPLEMENTED();
         throw std::runtime_error("Unimplemented code: {{ feat.pascal_name }}::{{ uc.pascal_name }}UseCase::execute");
 

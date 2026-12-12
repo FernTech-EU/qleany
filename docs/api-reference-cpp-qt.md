@@ -344,10 +344,20 @@ QString generateCode(const GenerateCodeDto &generateCodeDto);
 std::optional<Common::LongOperation::OperationProgress> getGenerateCodeProgress(
     const QString &operationId) const;
 
-// Get result (if use case has an output DTO)
+// How it stands or ended: status, and for a failure its error and detail
+Common::LongOperation::OperationOutcome getGenerateCodeOutcome(
+    const QString &operationId) const;
+
+// Ask it to stop: a request, the outcome stays Running until it ends
+bool cancelGenerateCode(const QString &operationId);
+
+// Get result (if use case has an output DTO): only once it has completed
 std::optional<GenerateCodeResultDto> getGenerateCodeResult(
     const QString &operationId) const;
 ```
+
+See [Long Operation Manager](generated-code-cpp-qt.md#long-operation-manager) for the statuses, the final
+signals and how a cancel request is settled.
 
 ### Usage Examples
 
@@ -372,8 +382,12 @@ auto progress = controller->getGenerateCodeProgress(opId);
 if (progress)
     qDebug() << progress->message << progress->percentage() << "%";
 
-// Get result when done
-auto result = controller->getGenerateCodeResult(opId);
+// Poll until it has ended
+const auto outcome = controller->getGenerateCodeOutcome(opId);
+if (outcome.completed())
+    auto result = controller->getGenerateCodeResult(opId);
+else if (outcome.failed())
+    qWarning() << outcome.error << "|" << outcome.detail;
 ```
 
 ---

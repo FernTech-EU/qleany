@@ -6,7 +6,11 @@
 #include <QString>
 
 #include <atomic>
+#include <exception>
 #include <functional>
+#include <stdexcept>
+#include <string>
+#include <utility>
 
 namespace {{ s.global.application_pascal_name }}::Common::LongOperation
 {
@@ -34,13 +38,199 @@ struct OperationProgress
 };
 
 /**
+ * @brief How a long operation stands, or how it ended, for a caller that polls.
+ *
+ * Returned by LongOperationManager::outcome() and the controllers'
+ * `get<UseCase>Outcome()`. A status other than Running is final: every later
+ * call gives the same answer, until the record of the operation is dropped
+ * (LongOperationManager::cleanupOperation(), or the retention limit), after
+ * which it is Forgotten.
+ */
+struct OperationOutcome
+{
+    Q_GADGET
+    Q_PROPERTY(Status status MEMBER status)
+    Q_PROPERTY(QString error MEMBER error)
+    Q_PROPERTY(QString detail MEMBER detail)
+    Q_PROPERTY(bool running READ running)
+    Q_PROPERTY(bool completed READ completed)
+    Q_PROPERTY(bool cancelled READ cancelled)
+    Q_PROPERTY(bool failed READ failed)
+
+  public:
+    enum class Status
+    {
+        NotFound,  ///< No operation of this id was ever started.
+        Running,   ///< Still running, a cancel request or not.
+        Completed, ///< Returned a result: LongOperationManager::getResult() has it.
+        Cancelled, ///< Was asked to stop, and stopped by throwing.
+        Failed,    ///< Threw an exception; see error and detail.
+        Forgotten, ///< Ended, and its record has been dropped since.
+    };
+    Q_ENUM(Status)
+
+    Status status = Status::NotFound;
+    /// Failed only: the text of the exception thrown (its `what()`), without
+    /// its causes. This is the text a caller reads a tag from.
+    QString error;
+    /// Failed only: the whole account, the exception's text and then the text
+    /// of each exception nested in it (`std::throw_with_nested`), joined by
+    /// ": ". Equal to error for an exception with no nested cause.
+    QString detail;
+
+    [[nodiscard]] bool running() const { return status == Status::Running; }
+    [[nodiscard]] bool completed() const { return status == Status::Completed; }
+    [[nodiscard]] bool cancelled() const { return status == Status::Cancelled; }
+    [[nodiscard]] bool failed() const { return status == Status::Failed; }
+};
+
+/**
+ * @brief Marks an exception as thrown by work done past the operation's point
+ * of no return.
+ *
+ * From that point a cancel request no longer stops the operation, so the
+ * exception is what happened: the operation is reported as Failed with it, and
+ * not as Cancelled, even if a cancel was requested meanwhile. Throw it with
+ * rethrowPastNoReturn() or throwPastNoReturn(). Its `what()` is the carried
+ * exception's, and the causes reported are the carried exception's causes: a
+ * caller reading the failure sees nothing of the mark.
+ */
+class PastNoReturn : public std::exception
+{
+  public:
+    explicit PastNoReturn(std::exception_ptr error)
+        : m_error(std::move(error)), m_what(whatOf(m_error))
+    {
+    }
+
+    [[nodiscard]] const char *what() const noexcept override
+    {
+        return m_what.c_str();
+    }
+
+    /// The exception this one marks.
+    [[nodiscard]] std::exception_ptr error() const noexcept
+    {
+        return m_error;
+    }
+
+  private:
+    static std::string whatOf(const std::exception_ptr &error)
+    {
+        if (!error)
+            return "unknown error";
+        try
+        {
+            std::rethrow_exception(error);
+        }
+        catch (const std::exception &e)
+        {
+            return e.what();
+        }
+        catch (...)
+        {
+            return "an exception that is not a std::exception";
+        }
+    }
+
+    std::exception_ptr m_error;
+    std::string m_what;
+};
+
+/**
+ * @brief Whether `error`, or an exception nested in it, is marked PastNoReturn.
+ */
+[[nodiscard]] inline bool isPastNoReturn(std::exception_ptr error)
+{
+    while (error)
+    {
+        try
+        {
+            std::rethrow_exception(error);
+        }
+        catch (const PastNoReturn &)
+        {
+            return true;
+        }
+        catch (const std::nested_exception &nested)
+        {
+            error = nested.nested_ptr();
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief Rethrow the exception being handled, marked PastNoReturn.
+ *
+ * Call it from a catch handler around the work an operation does past its
+ * point of no return. Marking an exception twice changes nothing.
+ *
+ * @code
+ *   try { m_uow->commit(); writeTheFile(); }
+ *   catch (...) { rethrowPastNoReturn(); }
+ * @endcode
+ */
+[[noreturn]] inline void rethrowPastNoReturn()
+{
+    const std::exception_ptr current = std::current_exception();
+    if (!current)
+        throw PastNoReturn(std::make_exception_ptr(
+            std::logic_error("rethrowPastNoReturn() was called outside a catch handler")));
+    if (isPastNoReturn(current))
+        std::rethrow_exception(current);
+    throw PastNoReturn(current);
+}
+
+/**
+ * @brief Throw `error`, marked PastNoReturn.
+ */
+template <typename E> [[noreturn]] void throwPastNoReturn(E &&error)
+{
+    throw PastNoReturn(std::make_exception_ptr(std::forward<E>(error)));
+}
+
+/**
  * @brief Abstract interface for long-running operations.
  *
  * Implement this interface for operations that should run on a background thread
  * with progress reporting and cancellation support.
  *
+ * How the operation ends is decided by what execute() does, once:
+ * - it returns: Completed, with that result, whether a cancel was requested or
+ *   not (a request that comes too late to stop the work does not undo it);
+ * - it throws after a cancel was requested: Cancelled, unless the exception is
+ *   marked PastNoReturn;
+ * - it throws otherwise, or throws a PastNoReturn: Failed, with the
+ *   exception's text as the error and its nested causes as the detail. Any
+ *   exception counts, a `std::exception` or not.
+ *
  * Example:
  * @code
+ * QJsonObject MyOperation::execute(std::function<void(OperationProgress)> progressCallback,
+ *                                  const std::atomic<bool> &cancelFlag)
+ * {
+ *     for (int i = 0; i < m_total; ++i)
+ *     {
+ *         if (cancelFlag.load())
+ *             throw std::runtime_error("cancelled"); // reported as Cancelled
+ *         processItem(i);
+ *         progressCallback(OperationProgress{i + 1, m_total, QString()});
+ *     }
+ *     try
+ *     {
+ *         saveEverything(); // a cancel no longer stops it from here
+ *     }
+ *     catch (...)
+ *     {
+ *         rethrowPastNoReturn(); // reported as Failed, cancel or not
+ *     }
+ *     return QJsonObject{};
+ * }
  * @endcode
  */
 class ILongOperation
@@ -49,12 +239,14 @@ class ILongOperation
     virtual ~ILongOperation() = default;
 
     /**
-     * @brief Execute the long-running operation.
+     * @brief Execute the long-running operation, on a thread of the global
+     * thread pool.
      *
-     * @param progressCallback Function to call with progress updates.
-     *        Thread-safe: the LongOperationManager marshals these to the main thread.
+     * @param progressCallback Function to call with progress updates. It may
+     *        be called from this thread: the LongOperationManager queues each
+     *        update to its own thread.
      * @param cancelFlag Atomic flag that becomes true when cancellation is requested.
-     *        Implementations should check this periodically and abort gracefully.
+     *        Implementations should check it periodically and, to stop, throw.
      * @return QJsonObject containing the operation result.
      */
     virtual QJsonObject execute(

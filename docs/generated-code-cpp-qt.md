@@ -109,44 +109,71 @@ QString MyFeatureController::doHeavyWork(const HeavyWorkDto &dto)
 }
 ```
 
-Progress and results can be polled by the caller:
+Progress, outcome and result can be polled by the caller, and the operation can be asked to stop:
 
 ```cpp
-std::optional<OperationProgress> MyFeatureController::getDoHeavyWorkProgress(const QString &operationId) const
-{
-    return m_longOperationManager->getProgress(operationId);
-}
-
-std::optional<HeavyWorkResultDto> MyFeatureController::getDoHeavyWorkResult(const QString &operationId) const
-{
-    auto result = m_longOperationManager->getResult(operationId);
-    if (!result.has_value())
-        return std::nullopt;
-    return gadgetFromJson<HeavyWorkResultDto>(result.value());
-}
+std::optional<OperationProgress> MyFeatureController::getDoHeavyWorkProgress(const QString &operationId) const;
+OperationOutcome MyFeatureController::getDoHeavyWorkOutcome(const QString &operationId) const;
+bool MyFeatureController::cancelDoHeavyWork(const QString &operationId);
+std::optional<HeavyWorkResultDto> MyFeatureController::getDoHeavyWorkResult(const QString &operationId) const;
 ```
 
-The `LongOperationManager` also emits signals for reactive consumption:
+`OperationOutcome` is a Q_GADGET (usable from QML) that says how the operation stands or ended:
 
-| Signal                                             | When                          |
-|----------------------------------------------------|-------------------------------|
-| `progressChanged(operationId, progress)`           | Progress callback fires       |
-| `operationCompleted(operationId, resultJson)`      | Operation finished normally   |
-| `operationFailed(operationId, errorString)`        | Operation threw an error      |
-| `operationCancelled(operationId)`                  | Cancellation was acknowledged |
+| `status`    | Meaning                                                                                   |
+|-------------|-------------------------------------------------------------------------------------------|
+| `NotFound`  | No operation of this id was ever started                                                  |
+| `Running`   | Still running, a cancel request or not                                                    |
+| `Completed` | `execute()` returned; `get<UseCase>Result()` has the result                              |
+| `Cancelled` | A cancel was requested and `execute()` stopped by throwing                                |
+| `Failed`    | `execute()` threw; `error` is the exception's `what()`, `detail` adds its nested causes  |
+| `Forgotten` | It ended, and its record was dropped since (`cleanupOperation()` or the retention limit) |
 
-Cancellation is cooperative: the manager sets an `std::atomic<bool>` flag that the operation should check periodically.
+`running`, `completed`, `cancelled` and `failed` are boolean properties for QML. `detail` is the text of the
+exception thrown, then of each exception nested in it with `std::throw_with_nested`, joined by `": "`
+(`"export: disk full"`); `error` is the first of them alone (`"export"`). Any exception counts as a failure,
+a `std::exception` or not. A status other than `Running` does not change until the record is dropped.
+`get<UseCase>Result()` returns a value for a completed operation only.
+
+The `LongOperationManager` also emits signals for reactive consumption, from its own thread (the main
+thread); a receiver in another thread gets them queued. Each operation emits exactly one of the three
+final signals, after its status and result are recorded, and no progress after it:
+
+| Signal                                             | When                                                       |
+|----------------------------------------------------|------------------------------------------------------------|
+| `progressChanged(operationId, progress)`           | Progress callback fires, while the operation runs          |
+| `operationCompleted(operationId, resultJson)`      | `execute()` returned, a cancel requested or not            |
+| `operationFailed(operationId, error, detail)`      | `execute()` threw, without a cancel request or past its point of no return |
+| `operationCancelled(operationId)`                  | `execute()` threw after a cancel request                    |
+
+Cancellation is a request: `cancelOperation()` sets the `std::atomic<bool>` flag the operation checks, and
+nothing else. No signal is emitted and the status stays `Running` until `execute()` ends; what it does
+then decides. To stop, the operation throws (any exception); the scaffold's `catch` rolls the transaction
+back. A value it returns is a completed operation, with that result: the request came too late to stop it.
 
 ```cpp
-m_longOperationManager->cancelOperation(operationId);
+m_longOperationManager->cancelOperation(operationId); // or controller->cancelDoHeavyWork(operationId)
 ```
+
+Work past the point from which a cancel no longer stops the operation (a commit, a file written) marks
+its exceptions with `rethrowPastNoReturn()`, so that they are reported as `Failed` even after a cancel
+request. The mark changes nothing of the exception's text or causes.
+
+```cpp
+try { m_uow->commit(); writeTheFile(); }
+catch (...) { Common::LongOperation::rethrowPastNoReturn(); }
+```
+
+The manager remembers how an operation ended, its result and its last progress until
+`cleanupOperation(id)` drops them, and for the `finishedRetention()` most recently finished operations at
+most (64 by default, `setFinishedRetention()` changes it); an older one is `Forgotten`.
 
 Features:
 - Background execution via `QtConcurrent::run`
-- Progress callbacks marshalled to the main thread
-- Cancellation support via atomic flag
-- Result or error on completion
-- QML-compatible progress via Q_GADGET
+- Progress callbacks queued to the manager's thread
+- Cancellation requests via atomic flag
+- Exactly one final signal per operation, and a pollable outcome with the error and its causes
+- QML-compatible progress and outcome via Q_GADGET
 
 ### Async Undo/Redo with QCoro
 

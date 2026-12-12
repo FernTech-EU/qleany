@@ -8,6 +8,7 @@ QtObject {
     id: controller
 
      property int undoRedoStackId: 0
+     property int mockOperationCount: 0
 
 {%- for uc_id, uc in feat.use_cases %}
 {%- if uc.dto_in %}
@@ -20,6 +21,41 @@ QtObject {
         };
     }
 {%- endif %}
+
+{%- if uc.inner.long_operation %}
+
+    // Long operation: like the real controller, returns an operation id. The
+    // mock operation has completed by the time the id is returned.
+    function {{ uc.camel_name }}({% if uc.dto_in %}{{ uc.dto_in.camel_name }}{% endif %}) {
+        controller.mockOperationCount += 1;
+        return "" + controller.mockOperationCount;
+    }
+
+    function get{{ uc.pascal_name }}Progress(operationId) {
+        return { "current": 1, "total": 1, "message": "", "percentage": 100.0 };
+    }
+
+    // Same shape as OperationOutcome; status 2 is Completed.
+    function get{{ uc.pascal_name }}Outcome(operationId) {
+        return { "status": 2, "error": "", "detail": "", "running": false,
+                 "completed": true, "cancelled": false, "failed": false };
+    }
+
+    // A request that comes too late: the mock operation has completed.
+    function cancel{{ uc.pascal_name }}(operationId) {
+        return false;
+    }
+{%- if uc.dto_out %}
+
+    function has{{ uc.pascal_name }}Result(operationId) {
+        return true;
+    }
+
+    function get{{ uc.pascal_name }}Result(operationId) {
+        return {};
+    }
+{%- endif %}
+{%- else %}
 
     function {{ uc.camel_name }}({% if uc.dto_in %}{{ uc.dto_in.camel_name }}{% endif %}) {
 {%- if uc.dto_out %}
@@ -39,5 +75,6 @@ QtObject {
 
         return task;
     }
+{%- endif %}
 {%- endfor %}
 }

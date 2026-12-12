@@ -281,6 +281,88 @@ What to change in your own code:
 - A `match` on `MobileError` gains the `OperationCancelled` and
   `OperationNotFound` arms.
 
+### Changed (C++/Qt): a long operation's end says how it ended, once
+
+The C++/Qt `LongOperationManager` had the faults the Rust one had, and more:
+
+- A cancel made an operation that returned a value `Cancelled`: it emitted
+  `operationCancelled` and dropped the result, while the work was done.
+- An operation that stopped as asked, by throwing, emitted `operationFailed`,
+  not `operationCancelled`.
+- Every failure's text was `"std::exception"`. The worker let the exception
+  escape into `QtConcurrent::run`, which carries anything that is not a
+  `QException` as a `QUnhandledException`, whose `what()` says nothing of the
+  exception it holds.
+- A failed or cancelled operation left no trace: `getResult()` returned
+  `std::nullopt` and `isRunning()` `false`, as for an id never issued, so a
+  caller polling could not tell "failed" from "still starting" or "unknown".
+  The progress was dropped at the end, and a progress report delivered after
+  the end was stored again and emitted after the final signal.
+- The result of every completed operation was kept for the life of the
+  manager unless the caller called `cleanupOperation()`, which nothing
+  generated did.
+
+It now follows the Rust rules, in Qt's terms:
+
+- `cancelOperation()` is a request. It sets the cancel flag and nothing else:
+  no signal, and the status stays `Running`. It returns `bool`, whether the
+  operation was running (it returned `void`).
+- How the operation ended is decided when `execute()` ends, and recorded on the
+  manager's thread before the one final signal is emitted. A value returned is
+  `Completed` with that result, cancel or not. An exception thrown after a
+  cancel request is `Cancelled`, unless it is marked with the new
+  `rethrowPastNoReturn()` / `throwPastNoReturn()` (`PastNoReturn`,
+  `isPastNoReturn()` in `long_operation/i_long_operation.h`), which makes it
+  `Failed`: the C++ counterpart of Rust's `past_no_return()`. Any other
+  exception, a `std::exception` or not, is `Failed`.
+- A failure keeps the exception's `what()` as its `error` and, as its
+  `detail`, that text followed by the text of each exception nested in it with
+  `std::throw_with_nested`, joined by `": "`. An exception that is not a
+  `std::exception` reads "an exception that is not a std::exception".
+- `operationFailed` gains a third argument: `operationFailed(operationId, error,
+  detail)`. A slot or lambda taking the first two still connects; a
+  string-based `SIGNAL(operationFailed(QString,QString))` connection must
+  name the third.
+- The new `outcome(operationId)` returns an `OperationOutcome` Q_GADGET:
+  `status` (`NotFound`, `Running`, `Completed`, `Cancelled`, `Failed`,
+  `Forgotten`), `error`, `detail`, and the `running`, `completed`, `cancelled`
+  and `failed` flags for QML. `isRunning()` is `status == Running`, so it stays
+  `true` while a cancel request is pending. `getResult()` returns a value for a
+  completed operation only.
+- Progress is kept after the end; none is emitted after the final signal.
+- The manager remembers how an operation ended, its result and its last
+  progress until `cleanupOperation()`, and for the 64 most recently finished
+  operations at most (`setFinishedRetention()`, `finishedRetention()`). An
+  operation whose record was dropped is `Forgotten`, not `NotFound`.
+  `cleanupOperation()` leaves a running operation alone.
+- Destroying the manager still asks every running operation to stop and waits
+  for it; no signal is emitted for those.
+
+Each feature controller gains, per long operation use case,
+`get<UseCase>Outcome(operationId)` and `cancel<UseCase>(operationId)`, and so
+do the QML wrappers (`Q_INVOKABLE`) and the QML mocks, which return an
+operation id for a long operation now instead of a QCoro task. The scaffold of
+a long operation use case says to throw to stop and how to mark work past the
+point of no return.
+
+Regenerate `common/long_operation/{i_long_operation.h,long_operation_manager.h,long_operation_manager.cpp}`,
+each `<feature>_controller.{h,cpp}` with a long operation, and the
+`foreign_<feature>_controller.h` and mock `<Feature>Controller.qml` files. The
+use case scaffolds are yours; only their comment changed. What to change in
+your own code:
+
+- An operation that returns early when it sees the cancel flag is now
+  `Completed` with what it returned. Throw instead if the caller must see
+  `Cancelled`; the scaffold's `catch (...)` rolls the transaction back.
+- An operation that threw to stop was reported `Failed`; it is `Cancelled`
+  now. Mark with `rethrowPastNoReturn()` the exceptions of work a cancel can no
+  longer stop (after a commit, a file written), or they will be `Cancelled`
+  too.
+- Code that took `isRunning() == false` or `std::nullopt` from `getResult()`
+  for "failed" reads `outcome()` instead.
+- Code that read the result of an operation long after it ended calls it
+  within the retention limit, or raises it with `setFinishedRetention()`.
+
 ### New entity option: `transient`, for rows the application does not save
 
 The mobile bridge's auto-save listener is driven by

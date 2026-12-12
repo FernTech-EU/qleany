@@ -165,6 +165,21 @@ std::optional<Common::LongOperation::OperationProgress>
     return m_longOperationManager->getProgress(operationId);
 }
 
+Common::LongOperation::OperationOutcome
+{{ feat.pascal_name }}Controller::get{{ uc.pascal_name }}Outcome(const QString &operationId) const
+{
+    if (!m_longOperationManager)
+        return {};
+    return m_longOperationManager->outcome(operationId);
+}
+
+bool {{ feat.pascal_name }}Controller::cancel{{ uc.pascal_name }}(const QString &operationId)
+{
+    if (!m_longOperationManager)
+        return false;
+    return m_longOperationManager->cancelOperation(operationId);
+}
+
     {%- if uc.dto_out %}
 
 std::optional<{{ uc.dto_out.pascal_name }}>

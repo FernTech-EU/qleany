@@ -70,7 +70,13 @@ class {{ feat.pascal_name }}Controller : public QObject
 
   {%- if uc.inner.long_operation %}
     std::optional<Common::LongOperation::OperationProgress> get{{ uc.pascal_name }}Progress(const QString &operationId) const;
+    /// How the operation stands or ended; for a failure, its error and detail.
+    Common::LongOperation::OperationOutcome get{{ uc.pascal_name }}Outcome(const QString &operationId) const;
+    /// Ask the operation to stop: a request, see LongOperationManager::cancelOperation().
+    bool cancel{{ uc.pascal_name }}(const QString &operationId);
     {%- if uc.dto_out %}
+    /// The result of a completed operation; std::nullopt otherwise, which
+    /// get{{ uc.pascal_name }}Outcome() tells apart.
     std::optional<{{ uc.dto_out.pascal_name }}> get{{ uc.pascal_name }}Result(const QString &operationId) const;
     {%- endif %}
   {%- endif %}

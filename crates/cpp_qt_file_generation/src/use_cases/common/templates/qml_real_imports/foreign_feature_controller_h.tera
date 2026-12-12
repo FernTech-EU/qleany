@@ -74,6 +74,20 @@ struct Foreign{{ feat.pascal_name }}Controller : public QObject
         return progress.value_or({{ s.global.application_pascal_name }}::Common::LongOperation::OperationProgress{});
     }
 
+    /// How the operation stands or ended: `status`, the `running`, `completed`,
+    /// `cancelled` and `failed` flags, and for a failure its `error` and `detail`.
+    Q_INVOKABLE {{ s.global.application_pascal_name }}::Common::LongOperation::OperationOutcome get{{ uc.pascal_name }}Outcome(const QString &operationId) const
+    {
+        return m_controller->get{{ uc.pascal_name }}Outcome(operationId);
+    }
+
+    /// Ask the operation to stop. A request: the outcome stays `running` until
+    /// the operation ends, and it may still complete.
+    Q_INVOKABLE bool cancel{{ uc.pascal_name }}(const QString &operationId)
+    {
+        return m_controller->cancel{{ uc.pascal_name }}(operationId);
+    }
+
     {%- if uc.dto_out %}
 
     Q_INVOKABLE bool has{{ uc.pascal_name }}Result(const QString &operationId) const

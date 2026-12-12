@@ -246,9 +246,11 @@ QString CalendarManagementController::getEventsInRange(const GetEventsInRangeDto
 }
 ```
 
-The controller returns the operation ID **synchronously** (no `co_await`). The UI then polls `getGetEventsInRangeProgress(operationId)` to update a progress bar, and calls `getGetEventsInRangeResult(operationId)` when done to retrieve the result DTO (deserialized from JSON internally).
+The controller returns the operation ID **synchronously** (no `co_await`). The UI then polls `getGetEventsInRangeProgress(operationId)` to update a progress bar and `getGetEventsInRangeOutcome(operationId)` to learn whether the operation has ended and how, and calls `getGetEventsInRangeResult(operationId)` once it has completed to retrieve the result DTO (deserialized from JSON internally).
 
-The `LongOperationManager` emits Qt signals (`progressChanged`, `operationCompleted`, `operationFailed`, `operationCancelled`) so the UI can also use signal/slot connections instead of polling.
+The `LongOperationManager` emits Qt signals (`progressChanged`, `operationCompleted`, `operationFailed`, `operationCancelled`) so the UI can also use signal/slot connections instead of polling. Each operation emits exactly one of the three final signals, from the manager's thread, after its outcome and result are recorded.
+
+Cancelling follows the same rule as in Rust. `cancelGetEventsInRange(operationId)` (or `cancelOperation()` on the manager) sets the cancel flag and nothing else: no signal, and the outcome stays `Running`. When `execute()` ends: a value returned is `Completed`, with that result; an exception after the request is `Cancelled`, unless the operation marked it with `rethrowPastNoReturn()`, which makes it `Failed` with the exception's text.
 
 ### Rust
 
@@ -510,20 +512,20 @@ The return value stays simple (default-constructed) so the controller API remain
 
 #### Long operations: failure via signals
 
-Long operations run on a `QtConcurrent::run` thread. If `ILongOperation::execute()` throws, the `QFutureWatcher::finished` handler catches it:
+Long operations run on a `QtConcurrent::run` thread. The worker catches whatever `ILongOperation::execute()` throws, a `std::exception` or not, and hands the manager how the operation ended; the manager records it on its own thread, then emits the final signal:
 
 ```cpp
-try {
-    const QJsonObject result = watcher->result();  // re-throws if execute() threw
-    m_completedResults.insert(operationId, result);
-    Q_EMIT operationCompleted(operationId, result);
-}
-catch (const std::exception &e) {
-    Q_EMIT operationFailed(operationId, QString::fromUtf8(e.what()));
+catch (...) {
+    const std::exception_ptr error = std::current_exception();
+    if (cancelFlag.load() && !isPastNoReturn(error))
+        ending.status = OperationOutcome::Status::Cancelled;
+    else
+        // error: what() of the exception; detail: what() of it and of each nested cause
+        ending = failed(error);
 }
 ```
 
-On failure, `operationFailed(operationId, errorMessage)` is emitted. No result is stored. The controller's `get_*_result()` returns `std::nullopt` in that case. On QML, it will be seen, as an invalid QVariant. The UI must listen to the `operationFailed` signal or poll `getResult()` and handle `nullopt`.
+On failure, `operationFailed(operationId, error, detail)` is emitted and no result is stored. `error` is the exception's own text, `detail` adds the causes nested in it with `std::throw_with_nested` (`"export: disk full"`). The controller's `get<UseCase>Result()` returns `std::nullopt` (on QML, an invalid QVariant), and `get<UseCase>Outcome()` returns `failed` with the same `error` and `detail`, so a UI may listen to `operationFailed` or poll the outcome.
 
 ### Rust
 
@@ -656,7 +658,7 @@ Each operation sends one final event (`Completed`, `Failed` or `Cancelled`), aft
 | Undo fails | Command moved back from redo to undo stack (retryable) | Command re-pushed to undo stack (retryable) |
 | Redo fails | Command dropped from undo stack | Command re-pushed to redo stack (retryable) |
 | Composite undo partially fails | N/A (composites are Rust-only) | Short-circuits; already-undone sub-commands stay committed; composite dropped |
-| Long operation fails | `operationFailed` signal emitted; no result stored | `Failed` status set; `Failed` event emitted; `get_*_result()` returns `Err(OperationError::Failed)` |
+| Long operation fails | `Failed` outcome recorded; `operationFailed(id, error, detail)` emitted once; no result stored | `Failed` status set; `Failed` event emitted; `get_*_result()` returns `Err(OperationError::Failed)` |
 
 ## Where the Code Lives
 
