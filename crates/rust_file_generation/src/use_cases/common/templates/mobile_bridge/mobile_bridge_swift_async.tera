@@ -332,7 +332,8 @@ extension MobileBackend {
 {%- else %}
     /// Returns false only while the operation is still running, true once it has completed.
 {%- endif %}
-    /// Throws `MobileError.OperationFailed(reason:)` when the operation failed,
+    /// Throws `MobileError.OperationFailed(reason:detail:)` when the operation
+    /// failed (`reason` is the error's own message, `detail` adds its causes),
     /// `MobileError.OperationCancelled` when it was cancelled and
     /// `MobileError.OperationNotFound(operationId:)` when the id is not known.
     func {{ feature.snake_name | camelCase }}Get{{ uc.pascal_name }}ResultAsync(

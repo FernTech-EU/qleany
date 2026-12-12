@@ -9,8 +9,19 @@
 // which has `localizedDescription`. Hence `reason`, not `message`.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum MobileError {
+    /// A call failed. From a `<feature>_get_<use_case>_result` method, the
+    /// long operation failed.
     #[error("Operation failed: {reason}")]
-    OperationFailed { reason: String },
+    OperationFailed {
+        /// For a long operation, the error's own text without its causes:
+        /// the text to read a tag from. For any other failure, the whole
+        /// account with the causes, as `detail`.
+        reason: String,
+        /// The whole account, the error and each of its causes (`{:#}`):
+        /// what to log or show to say why. For a long operation, the
+        /// `detail` its `LongOperationFailed` event carries.
+        detail: String,
+    },
 
     #[error("Entity not found: {entity} with id {id}")]
     NotFound { entity: String, id: u64 },
@@ -33,8 +44,10 @@ pub enum MobileError {
 
 impl From<anyhow::Error> for MobileError {
     fn from(err: anyhow::Error) -> Self {
+        let detail = format!("{:#}", err);
         MobileError::OperationFailed {
-            reason: format!("{:#}", err),
+            reason: detail.clone(),
+            detail,
         }
     }
 }

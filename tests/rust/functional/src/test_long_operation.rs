@@ -167,20 +167,26 @@ fn test_result_of_a_failed_operation_is_its_error() {
     let err = pm::get_export_project_data_result(&ctx, &id).unwrap_err();
     assert_eq!(
         err.downcast_ref::<OperationError>(),
-        Some(&OperationError::Failed("disk full".to_string())),
+        Some(&OperationError::Failed {
+            reason: "disk full".to_string(),
+            detail: "disk full".to_string(),
+        }),
         "{err:#}"
     );
 
     // An error with a cause: the reason is the error's own text, which is
     // what a caller reads a tag from; the whole account, causes included,
-    // is the `detail` of the `Failed` event.
+    // is the `detail`, for a caller that polls as in the `Failed` event.
     let events = ctx.event_hub.subscribe_receiver();
     let id = pm::export_project_data(&ctx, &export("fail-with-cause")).unwrap();
     wait_until_finished(&ctx, &id);
     let err = pm::get_export_project_data_result(&ctx, &id).unwrap_err();
     assert_eq!(
         err.downcast_ref::<OperationError>(),
-        Some(&OperationError::Failed("export".to_string())),
+        Some(&OperationError::Failed {
+            reason: "export".to_string(),
+            detail: "export: disk full".to_string(),
+        }),
         "{err:#}"
     );
     let failed: Vec<_> = long_operation_payloads(&events)
@@ -201,7 +207,7 @@ fn test_result_of_a_failed_operation_is_its_error() {
     wait_until_finished(&ctx, &id);
     let err = pm::get_import_project_result(&ctx, &id).unwrap_err();
     match err.downcast_ref::<OperationError>() {
-        Some(OperationError::Failed(reason)) => assert!(
+        Some(OperationError::Failed { reason, .. }) => assert!(
             reason.contains("ImportProjectUseCase unimplemented"),
             "unexpected reason: {reason}"
         ),
@@ -299,7 +305,10 @@ fn test_a_partial_result_is_never_the_result_of_the_operation() {
         assert_eq!(outcome(&cancelled), Err(Some(OperationError::Cancelled)));
         assert_eq!(
             outcome(&failed),
-            Err(Some(OperationError::Failed("disk full".to_string())))
+            Err(Some(OperationError::Failed {
+                reason: "disk full".to_string(),
+                detail: "disk full".to_string(),
+            }))
         );
         assert_eq!(
             lo::get_operation_status(&ctx, &failed),
@@ -363,7 +372,10 @@ fn test_an_error_past_the_point_of_no_return_is_a_failure_after_a_cancel() {
     let err = pm::get_export_project_data_result(&ctx, &id).unwrap_err();
     assert_eq!(
         err.downcast_ref::<OperationError>(),
-        Some(&OperationError::Failed("export".to_string())),
+        Some(&OperationError::Failed {
+            reason: "export".to_string(),
+            detail: "export: disk full".to_string(),
+        }),
         "{err:#}"
     );
     let ends: Vec<_> = long_operation_payloads(&events)
@@ -486,17 +498,23 @@ fn test_mobile_bridge_result_of_a_failed_operation_is_operation_failed() {
         .unwrap();
     match poll(|| backend.project_management_get_export_project_data_result(id.clone())) {
         // The use case's own message, with nothing around it.
-        Err(MobileError::OperationFailed { reason }) => assert_eq!(reason, "disk full"),
+        Err(MobileError::OperationFailed { reason, detail }) => {
+            assert_eq!(reason, "disk full");
+            assert_eq!(detail, "disk full");
+        }
         other => panic!("expected OperationFailed, got {other:?}"),
     }
 
     // An error with a cause: the reason is its own text, the outermost
-    // context. The causes travel in the `Failed` event's `detail`.
+    // context. The detail has the causes too, as the `Failed` event's.
     let id = backend
         .project_management_export_project_data(mobile_export("fail-with-cause"))
         .unwrap();
     match poll(|| backend.project_management_get_export_project_data_result(id.clone())) {
-        Err(MobileError::OperationFailed { reason }) => assert_eq!(reason, "export"),
+        Err(MobileError::OperationFailed { reason, detail }) => {
+            assert_eq!(reason, "export");
+            assert_eq!(detail, "export: disk full");
+        }
         other => panic!("expected OperationFailed, got {other:?}"),
     }
 
@@ -508,7 +526,7 @@ fn test_mobile_bridge_result_of_a_failed_operation_is_operation_failed() {
         })
         .unwrap();
     match poll(|| backend.project_management_get_import_project_result(id.clone())) {
-        Err(MobileError::OperationFailed { reason }) => assert!(
+        Err(MobileError::OperationFailed { reason, .. }) => assert!(
             reason.contains("ImportProjectUseCase unimplemented"),
             "unexpected reason: {reason}"
         ),

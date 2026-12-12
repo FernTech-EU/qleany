@@ -301,7 +301,8 @@ suspend fun MobileBackend.{{ full_uc_name | camelCase }}Async(
 {%- else %}
  * Returns false only while the operation is still running, true once it has completed.
 {%- endif %}
- * @throws MobileException.OperationFailed when the operation failed; `reason` says why.
+ * @throws MobileException.OperationFailed when the operation failed; `reason` is the error's
+ *   own message, `detail` the error with its causes.
  * @throws MobileException.OperationCancelled when the operation was cancelled.
  * @throws MobileException.OperationNotFound when the id is not known.
  */

@@ -1907,24 +1907,34 @@ fn mobile_error_fields_do_not_redeclare_exception_members() {
 
     let start = code.find("pub enum MobileError {").expect("MobileError");
     let body = &code[start..start + code[start..].find("\n}").expect("end of MobileError")];
+    // A variant's fields sit on its own line (`V { a: T, b: U },`) or one
+    // per line inside it (`a: T,`). The `#[error("…{field}…")]` lines name
+    // fields without a type, and doc comments are prose: both are skipped.
     let mut fields = Vec::new();
-    for line in body
-        .lines()
-        .filter(|line| line.contains('{') && line.contains('}'))
-    {
-        let inside = &line[line.find('{').unwrap() + 1..line.rfind('}').unwrap()];
-        // The `#[error("…{field}…")]` lines name fields without a type.
+    for line in body.lines().map(str::trim) {
+        if line.starts_with("//") || line.starts_with('#') {
+            continue;
+        }
+        let inside = match (line.find('{'), line.rfind('}')) {
+            (Some(open), Some(close)) if open < close => &line[open + 1..close],
+            _ => line,
+        };
         fields.extend(
             inside
                 .split(',')
                 .filter_map(|field| field.split_once(':'))
-                .map(|(name, _)| name.trim().to_string()),
+                .map(|(name, _)| name.trim().to_string())
+                .filter(|name| {
+                    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                }),
         );
     }
-    assert!(
-        fields.contains(&"reason".to_string()),
-        "fields found: {fields:?}"
-    );
+    for expected in ["reason", "detail", "entity", "id", "operation_id"] {
+        assert!(
+            fields.contains(&expected.to_string()),
+            "`{expected}` missing, fields found: {fields:?}"
+        );
+    }
     for field in &fields {
         assert!(
             !EXCEPTION_MEMBERS.contains(&field.as_str()),

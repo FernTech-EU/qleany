@@ -118,16 +118,17 @@ UniFFI turns each variant of an error into a Kotlin class that extends
 `kotlin.Exception`, with one `val` per field and an `override val message` it
 writes itself. A field named `message` was therefore declared twice in
 `MobileException.OperationFailed`, and the Kotlin bindings of every generated
-bridge failed to compile. The field is now `reason`.
+bridge failed to compile. The field is now `reason`, next to `detail`, the
+whole account of the failure with its causes (see the next section).
 
 Regenerate `mobile_bridge/src/errors.rs` and the bindings. Code that reads the
 field changes:
 
 | | Before | After |
 |---|---|---|
-| Rust | `MobileError::OperationFailed { message }` | `MobileError::OperationFailed { reason }` |
-| Swift | `catch MobileError.OperationFailed(let message)` | `catch MobileError.OperationFailed(let reason)` |
-| Kotlin | did not compile | `e.reason` on `MobileException.OperationFailed` |
+| Rust | `MobileError::OperationFailed { message }` | `MobileError::OperationFailed { reason, detail }` |
+| Swift | `catch MobileError.OperationFailed(let message)` | `catch MobileError.OperationFailed(let reason, let detail)` |
+| Kotlin | did not compile | `e.reason`, `e.detail` on `MobileException.OperationFailed` |
 
 ### Changed: the result of a long operation says how it ended
 
@@ -144,7 +145,7 @@ expose at all.
 |-----------|-------------------------------|-----|
 | running | `Ok(None)` | `Ok(None)` |
 | completed | `Ok(Some(dto))` | `Ok(Some(dto))` |
-| failed | `Ok(None)` | `Err`, downcasts to `OperationError::Failed(reason)` |
+| failed | `Ok(None)` | `Err`, downcasts to `OperationError::Failed { reason, detail }` |
 | cancelled | `Ok(None)` | `Err`, downcasts to `OperationError::Cancelled` |
 | unknown id | `Ok(None)` | `Err`, downcasts to `OperationError::NotFound(id)` |
 
@@ -201,12 +202,16 @@ and returns an error is unaffected. One that returns a value after noticing the
 flag (a partial answer, an empty list) is now `Completed` with that value:
 return an error there if the caller must see `Cancelled`.
 
-A failure's reason, the `String` of `OperationStatus::Failed`,
-`OperationError::Failed` and the bridge's `OperationFailed { reason }`, is the
+A failure's reason, the `String` of `OperationStatus::Failed` and the `reason`
+of `OperationError::Failed` and of the bridge's `OperationFailed`, is the
 error's own text (`{e}`): the outermost context, which is where callers read a
-tag from. The whole account, causes included (`{e:#}`), is logged once with
+tag from. The whole account, causes included (`{e:#}`), is the failure's
+detail: the `detail` of `OperationError::Failed` and of the bridge's
+`OperationFailed`, so a caller that polls has it too. It is kept with the
+status, and so for as long as the status is; it is logged once with
 `log::error!` and travels in the `LongOperationEvent::Failed` payload as
 `detail`, next to `error`: `{"id", "error", "detail"}`.
+`OperationStatus::Failed` keeps its one `String`, the reason.
 
 Each operation sends one final event (`Completed`, `Failed` or `Cancelled`),
 and no `Progress` after it:
@@ -232,18 +237,21 @@ The signatures of the typed getters are unchanged, and so is
 `get_operation_result()`.
 
 In the mobile bridge, `<feature>_get_<use_case>_result` fails with
-`MobileError::OperationFailed { reason }`, the new
+`MobileError::OperationFailed { reason, detail }`, the new
 `MobileError::OperationCancelled` or, for an id that is not tracked, the new
 `MobileError::OperationNotFound { operation_id }`; Kotlin throws
 `MobileException.OperationFailed` / `.OperationCancelled` / `.OperationNotFound`
 from the `...ResultAsync` wrappers, Swift throws the matching `MobileError`
-cases. `reason` is the operation's own message.
+cases. `reason` is the operation's own message, `detail` adds its causes.
+For any other method, `OperationFailed` wraps an `anyhow::Error` as before:
+`reason` is its whole account, and `detail` the same.
 
 The bridge asks the frontend getter, then reads the operation's status from the
 long operation manager and lets the status decide; the getter's answer is used
 only for an operation that completed. So it does not depend on what the getter
-reports: a bridge regenerated alone over backend crates from Qleany 2.1.0 or
-older gives the same five answers, and does not return the partial result those
+reports: a bridge regenerated with `common/src/long_operation.rs` (whose
+`get_operation_outcome()` it reads a failure's detail from) over feature and
+frontend crates from Qleany 2.1.0 or older gives the same five answers, and does not return the partial result those
 getters hand over for an operation that still runs, failed or was cancelled.
 When the getter said "not yet" and the status then says "completed", the getter
 is asked once more, so one call never answers "still running" for an operation
@@ -277,7 +285,13 @@ What to change in your own code:
   operation with a point of no return marks its errors past it with
   `past_no_return()`.
 - Code that read the causes of a failure in its reason (earlier builds of this
-  version put them there) reads the `detail` of the `Failed` event.
+  version put them there) reads the `detail` of `OperationError::Failed`, of
+  the bridge's `OperationFailed`, or of the `Failed` event.
+- Earlier builds of this version had `OperationError::Failed(reason)` and
+  `MobileError::OperationFailed { reason }`: a `match` names the new `detail`
+  field or ends with `..`, Swift binds `OperationFailed(let reason, let
+  detail)` (or `_` for the second), and Rust code building an
+  `OperationFailed` gives it a `detail`.
 - A `match` on `MobileError` gains the `OperationCancelled` and
   `OperationNotFound` arms.
 

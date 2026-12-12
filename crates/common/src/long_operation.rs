@@ -150,11 +150,16 @@ pub enum OperationStatus {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum OperationError {
     /// The operation returned an error or panicked, or its result could not
-    /// be serialized; this is the message: the error's own text, without its
-    /// causes. The whole account, causes included, is the `detail` of the
-    /// `Failed` event.
-    #[error("operation failed: {0}")]
-    Failed(String),
+    /// be serialized.
+    #[error("operation failed: {reason}")]
+    Failed {
+        /// The error's own text (`{e}`), without its causes: the text a caller
+        /// reads a tag from, and the one in `OperationStatus::Failed`.
+        reason: String,
+        /// The whole account, causes included (`{e:#}`): the `detail` of the
+        /// `Failed` event. Equal to `reason` for an error without causes.
+        detail: String,
+    },
     /// The operation was asked to stop and did: it ended with an error after
     /// a cancel was requested.
     #[error("operation cancelled")]
@@ -469,9 +474,13 @@ impl OperationHandleTrait for OperationHandle {
 /// while the operation runs, so none follows the final event.
 ///
 /// A status is never removed: how an operation ended stays known for the life
-/// of the manager, after `cleanup_finished_operations` as before it.
+/// of the manager, after `cleanup_finished_operations` as before it. The
+/// detail of a failure is kept with its status, written and read under the
+/// same lock, and lives exactly as long.
 struct OperationStatuses {
     by_id: Mutex<HashMap<String, OperationStatus>>,
+    /// The detail of each failed operation: see [`OperationError::Failed`].
+    failure_details: Mutex<HashMap<String, String>>,
     results: Arc<Mutex<HashMap<String, String>>>,
     event_hub: Mutex<Option<Arc<EventHub>>>,
 }
@@ -501,6 +510,9 @@ impl OperationStatuses {
         }
         if let Some(result) = result {
             lock_or_recover(&self.results).insert(id.to_string(), result);
+        }
+        if let Some(detail) = &detail {
+            lock_or_recover(&self.failure_details).insert(id.to_string(), detail.clone());
         }
         // A failure's whole account, its causes included, said once: the
         // status keeps the error's own text, which is what callers read a
@@ -634,6 +646,7 @@ impl LongOperationManager {
             next_id: Arc::new(Mutex::new(0)),
             statuses: Arc::new(OperationStatuses {
                 by_id: Mutex::new(HashMap::new()),
+                failure_details: Mutex::new(HashMap::new()),
                 results: Arc::clone(&results),
                 event_hub: Mutex::new(None),
             }),
@@ -881,10 +894,10 @@ impl LongOperationManager {
     /// - `Ok(Some(json))`: completed; its serialized result. Nothing else
     ///   returns `Ok(Some(..))`: a partial result stored while the operation
     ///   runs is not returned here.
-    /// - `Err(OperationError::Failed(reason))`: it returned an error, it
-    ///   panicked, or its result could not be serialized. `reason` is the
-    ///   error's own text; the causes are in the `detail` of the `Failed`
-    ///   event.
+    /// - `Err(OperationError::Failed { reason, detail })`: it returned an
+    ///   error, it panicked, or its result could not be serialized. `reason`
+    ///   is the error's own text, `detail` its whole account with the causes,
+    ///   as the `Failed` event carries them.
     /// - `Err(OperationError::Cancelled)`: it was asked to stop, and did.
     ///   Until it has, a cancel request leaves it running here.
     /// - `Err(OperationError::NotFound(id))`: no operation of this id was
@@ -899,14 +912,24 @@ impl LongOperationManager {
         let by_id = lock_or_recover(&self.statuses.by_id);
         match by_id.get(id) {
             Some(OperationStatus::Running) => Ok(None),
-            Some(OperationStatus::Failed(reason)) => Err(OperationError::Failed(reason.clone())),
+            Some(OperationStatus::Failed(reason)) => Err(OperationError::Failed {
+                reason: reason.clone(),
+                detail: lock_or_recover(&self.statuses.failure_details)
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| reason.clone()),
+            }),
             Some(OperationStatus::Cancelled) => Err(OperationError::Cancelled),
             Some(OperationStatus::Completed) => {
                 match lock_or_recover(&self.results).get(id).cloned() {
                     Some(result) => Ok(Some(result)),
-                    None => Err(OperationError::Failed(
-                        "the operation completed but its result is missing".to_string(),
-                    )),
+                    None => {
+                        let reason = "the operation completed but its result is missing";
+                        Err(OperationError::Failed {
+                            reason: reason.to_string(),
+                            detail: reason.to_string(),
+                        })
+                    }
                 }
             }
             None => Err(OperationError::NotFound(id.to_string())),
@@ -954,6 +977,14 @@ mod tests {
     use super::*;
     use anyhow::anyhow;
     use std::time::Duration;
+
+    /// The failure of an operation, as `get_operation_outcome` reports it.
+    fn failure(reason: &str, detail: &str) -> OperationError {
+        OperationError::Failed {
+            reason: reason.to_string(),
+            detail: detail.to_string(),
+        }
+    }
 
     // Example implementation of a long operation
     pub struct FileProcessingOperation {
@@ -1116,7 +1147,7 @@ mod tests {
         assert_eq!(manager.get_operation_result(&op_id), None);
         assert_eq!(
             manager.get_operation_outcome(&op_id),
-            Err(OperationError::Failed("disk full".to_string()))
+            Err(failure("disk full", "disk full"))
         );
     }
 
@@ -1332,7 +1363,10 @@ mod tests {
         );
         assert_eq!(
             manager.get_operation_outcome(&op_id),
-            Err(OperationError::Failed("[tag] \"/a/path\"".to_string()))
+            Err(failure(
+                "[tag] \"/a/path\"",
+                "[tag] \"/a/path\": the disk is full"
+            ))
         );
     }
 
@@ -1371,8 +1405,8 @@ mod tests {
     }
 
     /// A failure's reason is the error's own text, which is what a caller
-    /// reads a tag from; its whole account, causes included, is the
-    /// `detail` of the `Failed` event.
+    /// reads a tag from; its whole account, causes included, is its detail,
+    /// in the outcome a caller polls and in the `Failed` event.
     #[test]
     fn a_failure_reports_its_own_text_and_sends_its_causes_as_detail() {
         let (manager, events) = manager_with_events();
@@ -1385,7 +1419,7 @@ mod tests {
         );
         assert_eq!(
             manager.get_operation_outcome(&op_id),
-            Err(OperationError::Failed("export".to_string()))
+            Err(failure("export", "export: disk full"))
         );
         assert_eq!(
             long_operation_payloads(&events)
@@ -1400,6 +1434,12 @@ mod tests {
                     "detail": "export: disk full"
                 })
             )]
+        );
+        // A caller that polls has the detail too, for as long as the status.
+        manager.cleanup_finished_operations();
+        assert_eq!(
+            manager.get_operation_outcome(&op_id),
+            Err(failure("export", "export: disk full"))
         );
     }
 
@@ -1520,7 +1560,7 @@ mod tests {
         );
         assert_eq!(
             manager.get_operation_outcome(&failed),
-            Err(OperationError::Failed("disk full".to_string()))
+            Err(failure("disk full", "disk full"))
         );
         let events = long_operation_events(&events);
         assert!(
@@ -1630,7 +1670,7 @@ mod tests {
         assert!(manager.wait_for_operation(&op_id, Some(Duration::from_secs(5))));
         assert_eq!(manager.get_operation_result(&op_id), Some("3".to_string()));
 
-        let failed = Err(OperationError::Failed("disk full".to_string()));
+        let failed = Err(failure("disk full", "disk full"));
         assert_eq!(manager.get_operation_outcome(&op_id), failed);
         manager.cleanup_finished_operations();
         assert_eq!(
@@ -1670,7 +1710,7 @@ mod tests {
         assert!(manager.wait_for_operation(&op_id, Some(Duration::from_secs(5))));
 
         match manager.get_operation_outcome(&op_id) {
-            Err(OperationError::Failed(reason)) => assert!(
+            Err(OperationError::Failed { reason, .. }) => assert!(
                 reason.contains("could not be serialized")
                     && reason.contains("key must be a string"),
                 "unexpected reason: {reason}"
@@ -1722,7 +1762,7 @@ mod tests {
             "the waiter was never woken"
         );
         match manager.get_operation_outcome(&op_id) {
-            Err(OperationError::Failed(reason)) => {
+            Err(OperationError::Failed { reason, .. }) => {
                 assert!(reason.contains("serializer exploded"), "{reason}")
             }
             other => panic!("expected a failure, got {other:?}"),
@@ -1833,7 +1873,7 @@ mod tests {
         );
         assert_eq!(
             manager.get_operation_outcome(&failed),
-            Err(OperationError::Failed("disk full".to_string()))
+            Err(failure("disk full", "disk full"))
         );
         assert_eq!(
             manager.get_operation_status(&failed),
