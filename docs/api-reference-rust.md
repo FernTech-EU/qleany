@@ -451,6 +451,7 @@ match controller::get_generate_code_result(&long_op_manager, &op_id) {
         Some(OperationError::Failed { reason, detail }) => eprintln!("failed: {reason} ({detail})"),
         Some(OperationError::Cancelled) => eprintln!("cancelled"),
         Some(OperationError::NotFound(id)) => eprintln!("no operation {id}"),
+        Some(OperationError::Forgotten(id)) => eprintln!("{id} ended too long ago"),
         None => eprintln!("the result could not be read: {err:#}"),
     },
 }

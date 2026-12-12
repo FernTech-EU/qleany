@@ -161,15 +161,31 @@ polling the typed getter reads `get_operation_result()` instead and
 deserializes the string itself. `store_operation_result()` returns an error for
 an operation that has completed, whose result it would replace.
 
-An answer other than "still running" is final, for as long as the application
-runs. The manager now keeps how every operation ended:
+An answer other than "still running" is final, until the operation is
+forgotten. The manager now keeps how an operation ended apart from its handle:
 `cleanup_finished_operations()` drops the handles (the operation is no longer
 listed and its progress is gone) and `get_operation_status()`,
 `get_operation_outcome()` and the typed getters go on answering. They used to
 forget a failed or cancelled operation there, and report one that had stored a
-partial result as completed. `OperationError::NotFound` is therefore an id
-that was never issued. The record of an operation is its id and its status, and
-it is not pruned, like its result string.
+partial result as completed.
+
+That record is bounded, as the C++/Qt one is: the manager remembers the 64
+most recently finished operations (`DEFAULT_FINISHED_RETENTION`). When one
+more finishes, the status, result and failure detail of the oldest are
+forgotten together, and `get_operation_outcome()` and the typed getters answer
+the new `OperationError::Forgotten(id)` for it (`get_operation_status()`
+answers `None`, as for an unknown id). A running operation is never forgotten
+and does not count, and the operation that has just finished is always kept,
+so the handler of its final event reads it. `OperationError::NotFound` is an id
+that was never issued, in the exact form issued (`op_<n>`). Choose the bound
+with `LongOperationManager::with_finished_retention(n)` or
+`set_finished_retention(n)` (for instance
+`lock_or_recover(&ctx.long_operation_manager).set_finished_retention(16)` at
+start-up), not by editing the generated file; 0 is taken as 1, and lowering it
+forgets the oldest at once. `store_operation_result()` refuses an id the
+manager does not record (never issued, or forgotten): what it stored would
+never be dropped. The completion signal stays unbounded in what it answers:
+`wait_for()` on a forgotten id returns at once.
 
 A cancel is a request, and only the operation's end settles it:
 
@@ -251,17 +267,18 @@ long operation manager and lets the status decide; the getter's answer is used
 only for an operation that completed. So it does not depend on what the getter
 reports: a bridge regenerated with `common/src/long_operation.rs` (whose
 `get_operation_outcome()` it reads a failure's detail from) over feature and
-frontend crates from Qleany 2.1.0 or older gives the same five answers, and does not return the partial result those
-getters hand over for an operation that still runs, failed or was cancelled.
-When the getter said "not yet" and the status then says "completed", the getter
+frontend crates from Qleany 2.1.0 or older gives the same five answers, and
+does not return the partial result those getters hand over for an operation
+that still runs, failed or was cancelled. When the getter said "not yet" and the status then says "completed", the getter
 is asked once more, so one call never answers "still running" for an operation
 that had ended when it returned.
 
-One thing a bridge cannot do over those older crates: their manager forgets an
-operation in `cleanup_finished_operations()`. After that call, a failed or
-cancelled operation is `OperationNotFound`, or, if it had stored a partial
-result, is answered with that result. Regenerating `common/src/long_operation.rs`
-removes both. The bridge itself never calls the cleanup.
+The bridge reads the operation's state in one call, `get_operation_outcome()`,
+because the manager forgets a status and its result together and two reads
+could fall on either side of that. An operation the manager has forgotten is
+`OperationNotFound`, as one it never issued: a caller polling long after the
+end, with more than the retention finished since, gets that instead of the
+answer it would have had. The bridge itself never calls the cleanup.
 
 A long operation with no output DTO made the bridge fail to compile, since
 UniFFI cannot lower `Option<()>`. Its bridge result method now returns `bool`,

@@ -124,7 +124,7 @@
 // as changes will be lost.
 
 use anyhow::Result;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Condvar, Mutex,
@@ -167,6 +167,11 @@ pub enum OperationError {
     /// No operation of this id was ever started.
     #[error("unknown operation: {0}")]
     NotFound(String),
+    /// The operation ended, and how it ended has been forgotten since: more
+    /// than [`LongOperationManager::finished_retention`] operations finished
+    /// after it.
+    #[error("forgotten operation: {0}")]
+    Forgotten(String),
 }
 
 // Progress information
@@ -473,19 +478,43 @@ impl OperationHandleTrait for OperationHandle {
 /// the end it announces. Progress events are sent under it too, and only
 /// while the operation runs, so none follows the final event.
 ///
-/// A status is never removed: how an operation ended stays known for the life
-/// of the manager, after `cleanup_finished_operations` as before it. The
-/// detail of a failure is kept with its status, written and read under the
-/// same lock, and lives exactly as long.
+/// How an operation ended stays known after `cleanup_finished_operations`, for
+/// the [`finished_retention`](LongOperationManager::finished_retention) most
+/// recently finished operations: when one more finishes, the status, result
+/// and failure detail of the one that finished first are forgotten together,
+/// under the same lock. A running operation is never forgotten.
 struct OperationStatuses {
     by_id: Mutex<HashMap<String, OperationStatus>>,
     /// The detail of each failed operation: see [`OperationError::Failed`].
     failure_details: Mutex<HashMap<String, String>>,
+    /// The operations that have ended and are still recorded, oldest first,
+    /// and how many of them to keep. Locked after `by_id`.
+    finished: Mutex<FinishedRecord>,
     results: Arc<Mutex<HashMap<String, String>>>,
     event_hub: Mutex<Option<Arc<EventHub>>>,
 }
 
+/// See [`OperationStatuses::finished`].
+struct FinishedRecord {
+    order: VecDeque<String>,
+    retention: usize,
+}
+
 impl OperationStatuses {
+    /// Forget the oldest finished operations beyond the retention. The caller
+    /// holds `by_id`.
+    fn forget_beyond_retention(&self, by_id: &mut HashMap<String, OperationStatus>) {
+        let mut finished = lock_or_recover(&self.finished);
+        while finished.order.len() > finished.retention {
+            let Some(oldest) = finished.order.pop_front() else {
+                break;
+            };
+            by_id.remove(&oldest);
+            lock_or_recover(&self.results).remove(&oldest);
+            lock_or_recover(&self.failure_details).remove(&oldest);
+        }
+    }
+
     fn get(&self, id: &str) -> Option<OperationStatus> {
         lock_or_recover(&self.by_id).get(id).cloned()
     }
@@ -514,6 +543,13 @@ impl OperationStatuses {
         if let Some(detail) = &detail {
             lock_or_recover(&self.failure_details).insert(id.to_string(), detail.clone());
         }
+        // Recorded as finished; the oldest beyond the retention are forgotten.
+        // Never this one: the retention is at least 1, so the handler of the
+        // final event below reads the end it announces.
+        lock_or_recover(&self.finished)
+            .order
+            .push_back(id.to_string());
+        self.forget_beyond_retention(&mut by_id);
         // A failure's whole account, its causes included, said once: the
         // status keeps the error's own text, which is what callers read a
         // tag from, and nothing else would ever tell why.
@@ -641,6 +677,10 @@ impl std::fmt::Debug for LongOperationManager {
     }
 }
 
+/// How many finished operations a manager remembers by default: see
+/// [`LongOperationManager::finished_retention`].
+pub const DEFAULT_FINISHED_RETENTION: usize = 64;
+
 impl LongOperationManager {
     pub fn new() -> Self {
         let results = Arc::new(Mutex::new(HashMap::new()));
@@ -650,6 +690,10 @@ impl LongOperationManager {
             statuses: Arc::new(OperationStatuses {
                 by_id: Mutex::new(HashMap::new()),
                 failure_details: Mutex::new(HashMap::new()),
+                finished: Mutex::new(FinishedRecord {
+                    order: VecDeque::new(),
+                    retention: DEFAULT_FINISHED_RETENTION,
+                }),
                 results: Arc::clone(&results),
                 event_hub: Mutex::new(None),
             }),
@@ -657,6 +701,33 @@ impl LongOperationManager {
             event_hub: None,
             completion: Arc::new(OperationCompletion::new()),
         }
+    }
+
+    /// A manager that remembers `retention` finished operations: see
+    /// [`finished_retention`](Self::finished_retention).
+    pub fn with_finished_retention(retention: usize) -> Self {
+        let manager = Self::new();
+        manager.set_finished_retention(retention);
+        manager
+    }
+
+    /// How many finished operations are remembered: how each one ended, its
+    /// result and the detail of its failure. When one more finishes, the
+    /// oldest finished beyond this number is forgotten, and
+    /// [`get_operation_outcome`](Self::get_operation_outcome) answers
+    /// [`OperationError::Forgotten`] for it. A running operation is never
+    /// forgotten and does not count. At least 1.
+    /// [`DEFAULT_FINISHED_RETENTION`] unless set.
+    pub fn finished_retention(&self) -> usize {
+        lock_or_recover(&self.statuses.finished).retention
+    }
+
+    /// Set [`finished_retention`](Self::finished_retention); 0 is taken as 1.
+    /// Lowering it forgets at once the oldest finished operations beyond it.
+    pub fn set_finished_retention(&self, retention: usize) {
+        let mut by_id = lock_or_recover(&self.statuses.by_id);
+        lock_or_recover(&self.statuses.finished).retention = retention.max(1);
+        self.statuses.forget_beyond_retention(&mut by_id);
     }
 
     /// Inject the event hub to allow sending long operation related events
@@ -779,7 +850,10 @@ impl LongOperationManager {
     }
 
     /// Get the status of an operation, or `None` for an id that was never
-    /// issued.
+    /// issued or whose end has been forgotten
+    /// ([`finished_retention`](Self::finished_retention));
+    /// [`get_operation_outcome`](Self::get_operation_outcome) tells the two
+    /// apart.
     ///
     /// A status other than `Running` is final, and stays known after
     /// [`cleanup_finished_operations`](Self::cleanup_finished_operations).
@@ -832,7 +906,8 @@ impl LongOperationManager {
     /// Remove finished operations from memory: their handle and progress.
     ///
     /// How each one ended stays known: `get_operation_status` and
-    /// `get_operation_outcome` answer for it as before. It is no longer
+    /// `get_operation_outcome` answer for it as before, within the
+    /// [`finished_retention`](Self::finished_retention). It is no longer
     /// listed, and `get_operation_progress`, `is_operation_finished` and
     /// `cancel_operation` treat it as unknown. An operation asked to stop
     /// that has not ended yet is not finished, and stays.
@@ -871,10 +946,15 @@ impl LongOperationManager {
         // Under the status lock, so that it cannot land after the result of
         // an operation that is completing and replace it.
         let by_id = lock_or_recover(&self.statuses.by_id);
-        if matches!(by_id.get(id), Some(OperationStatus::Completed)) {
-            return Err(anyhow::anyhow!(
-                "operation {id} has completed: its result is not replaced"
-            ));
+        match by_id.get(id) {
+            Some(OperationStatus::Completed) => {
+                return Err(anyhow::anyhow!(
+                    "operation {id} has completed: its result is not replaced"
+                ));
+            }
+            // Unknown or forgotten: nothing would ever drop what is stored.
+            None => return Err(anyhow::anyhow!("unknown operation: {id}")),
+            Some(_) => {}
         }
         lock_or_recover(&self.results).insert(id.to_string(), serialized);
         Ok(())
@@ -907,10 +987,14 @@ impl LongOperationManager {
     ///   Until it has, a cancel request leaves it running here.
     /// - `Err(OperationError::NotFound(id))`: no operation of this id was
     ///   ever started.
+    /// - `Err(OperationError::Forgotten(id))`: it ended, and more than
+    ///   [`finished_retention`](Self::finished_retention) operations finished
+    ///   after it, so how it ended is no longer known.
     ///
-    /// An answer other than "running" is final: every later call gives the
-    /// same one, [`cleanup_finished_operations`](Self::cleanup_finished_operations)
-    /// or not.
+    /// An answer other than "running" is final, until the operation is
+    /// forgotten: every later call gives the same one,
+    /// [`cleanup_finished_operations`](Self::cleanup_finished_operations) or
+    /// not.
     pub fn get_operation_outcome(&self, id: &str) -> Result<Option<String>, OperationError> {
         // One lock for the status and the result: an operation is settled,
         // and the result of a completed one stored, under it.
@@ -937,8 +1021,18 @@ impl LongOperationManager {
                     }
                 }
             }
+            None if self.was_issued(id) => Err(OperationError::Forgotten(id.to_string())),
             None => Err(OperationError::NotFound(id.to_string())),
         }
+    }
+
+    /// Whether `id` is one this manager issued: `op_<n>`, in that exact form,
+    /// with `n` no greater than the last number issued.
+    fn was_issued(&self, id: &str) -> bool {
+        let issued = *lock_or_recover(&self.next_id);
+        id.strip_prefix("op_")
+            .and_then(|n| n.parse::<u64>().ok())
+            .is_some_and(|n| n >= 1 && n <= issued && id == format!("op_{n}"))
     }
 
     /// A cloneable handle to the completion signal — the supported way to
@@ -1889,6 +1983,131 @@ mod tests {
             manager.get_operation_outcome("op_never"),
             Err(OperationError::NotFound("op_never".to_string()))
         );
+    }
+
+    /// Starts an `InstantOperation` and waits for its end.
+    fn completed(manager: &LongOperationManager) -> String {
+        let id = manager.start_operation(InstantOperation);
+        assert!(manager.wait_for_operation(&id, Some(Duration::from_secs(5))));
+        id
+    }
+
+    /// The record of finished operations is bounded, and what it forgets it
+    /// forgets whole: status, result and failure detail, after which the id
+    /// reads `Forgotten`, never `NotFound` nor "running".
+    #[test]
+    fn finished_operations_beyond_the_retention_are_forgotten_whole() {
+        let manager = LongOperationManager::with_finished_retention(1);
+        assert_eq!(manager.finished_retention(), 1);
+        let failed = manager.start_operation(FailingWithCause);
+        assert!(manager.wait_for_operation(&failed, Some(Duration::from_secs(5))));
+        assert_eq!(
+            manager.get_operation_outcome(&failed),
+            Err(failure("export", "export: disk full"))
+        );
+
+        let first = completed(&manager);
+        assert_eq!(
+            manager.get_operation_outcome(&failed),
+            Err(OperationError::Forgotten(failed.clone()))
+        );
+        assert_eq!(manager.get_operation_status(&failed), None);
+        assert!(lock_or_recover(&manager.statuses.failure_details).is_empty());
+
+        let second = completed(&manager);
+        assert_eq!(
+            manager.get_operation_outcome(&first),
+            Err(OperationError::Forgotten(first.clone()))
+        );
+        assert_eq!(manager.get_operation_result(&first), None);
+        assert_eq!(
+            manager.get_operation_outcome(&second),
+            Ok(Some("42".to_string()))
+        );
+        assert_eq!(lock_or_recover(&manager.statuses.by_id).len(), 1);
+        assert_eq!(lock_or_recover(&manager.results).len(), 1);
+    }
+
+    /// 0 is taken as 1: the operation that has just ended is always known to
+    /// whoever answers its final event.
+    #[test]
+    fn a_retention_of_zero_keeps_the_last_finished_operation() {
+        let manager = LongOperationManager::new();
+        assert_eq!(manager.finished_retention(), DEFAULT_FINISHED_RETENTION);
+        manager.set_finished_retention(0);
+        assert_eq!(manager.finished_retention(), 1);
+        let id = completed(&manager);
+        assert_eq!(manager.get_operation_outcome(&id), Ok(Some("42".to_string())));
+    }
+
+    /// Lowering the retention while it is full forgets the oldest at once.
+    #[test]
+    fn lowering_the_retention_forgets_the_oldest_at_once() {
+        let manager = LongOperationManager::with_finished_retention(3);
+        let ids: Vec<String> = (0..3).map(|_| completed(&manager)).collect();
+        for id in &ids {
+            assert_eq!(manager.get_operation_outcome(id), Ok(Some("42".to_string())));
+        }
+        manager.set_finished_retention(1);
+        for id in &ids[..2] {
+            assert_eq!(
+                manager.get_operation_outcome(id),
+                Err(OperationError::Forgotten(id.clone()))
+            );
+        }
+        assert_eq!(
+            manager.get_operation_outcome(&ids[2]),
+            Ok(Some("42".to_string()))
+        );
+    }
+
+    /// A running operation is not counted and never forgotten, however many
+    /// finish meanwhile, and its partial result stays with it.
+    #[test]
+    fn a_running_operation_is_never_forgotten() {
+        let manager = LongOperationManager::with_finished_retention(1);
+        let (gate, operation) = GatedCancellable::gated(None);
+        let running = manager.start_operation(operation);
+        manager.store_operation_result(&running, 3_u32).unwrap();
+        let others: Vec<String> = (0..3).map(|_| completed(&manager)).collect();
+        assert_eq!(manager.get_operation_outcome(&running), Ok(None));
+        assert_eq!(manager.get_operation_result(&running), Some("3".to_string()));
+
+        gate.mark_finished("release");
+        assert!(manager.wait_for_operation(&running, Some(Duration::from_secs(5))));
+        assert_eq!(
+            manager.get_operation_outcome(&running),
+            Ok(Some("7".to_string()))
+        );
+        assert_eq!(
+            manager.get_operation_outcome(&others[2]),
+            Err(OperationError::Forgotten(others[2].clone()))
+        );
+    }
+
+    /// Only an id in the form the manager issued is forgotten; anything else
+    /// was never started. Nothing is stored for an id the manager does not
+    /// record, which nothing would ever drop.
+    #[test]
+    fn only_ids_issued_are_forgotten_and_nothing_is_stored_for_others() {
+        let manager = LongOperationManager::with_finished_retention(1);
+        let first = completed(&manager);
+        completed(&manager);
+        assert_eq!(first, "op_1");
+        assert_eq!(
+            manager.get_operation_outcome("op_1"),
+            Err(OperationError::Forgotten("op_1".to_string()))
+        );
+        for id in ["op_01", "op_+1", "op_ 1", "op_0", "op_3", "1", "op_"] {
+            assert_eq!(
+                manager.get_operation_outcome(id),
+                Err(OperationError::NotFound(id.to_string())),
+                "{id}"
+            );
+        }
+        assert!(manager.store_operation_result("op_1", 0_u32).is_err());
+        assert!(manager.store_operation_result("op_never", 0_u32).is_err());
+        assert_eq!(manager.get_operation_result("op_never"), None);
     }
 
     #[test]

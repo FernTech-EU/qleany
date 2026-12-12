@@ -292,13 +292,11 @@ fn test_a_partial_result_is_never_the_result_of_the_operation() {
     assert!(lo::cancel_operation(&ctx, &cancelled));
     wait_until_finished(&ctx, &cancelled);
 
-    // Failed with a partial result stored: the use case fails at once, so
-    // the partial result is stored first, under the id it will be given.
-    lock_or_recover(&ctx.long_operation_manager)
-        .store_operation_result("op_2", partial.clone())
-        .unwrap();
-    let failed = pm::export_project_data(&ctx, &export("fail")).unwrap();
-    assert_eq!(failed, "op_2");
+    // Failed with a partial result stored: the use case runs until it is
+    // cancelled, then fails past its point of no return.
+    let failed = pm::export_project_data(&ctx, &export("stop-past-no-return")).unwrap();
+    store_partial(&failed);
+    assert!(lo::cancel_operation(&ctx, &failed));
     wait_until_finished(&ctx, &failed);
 
     for _ in 0..2 {
@@ -306,16 +304,17 @@ fn test_a_partial_result_is_never_the_result_of_the_operation() {
         assert_eq!(
             outcome(&failed),
             Err(Some(OperationError::Failed {
-                reason: "disk full".to_string(),
-                detail: "disk full".to_string(),
+                reason: "export".to_string(),
+                detail: "export: disk full".to_string(),
             }))
         );
         assert_eq!(
             lo::get_operation_status(&ctx, &failed),
-            Some(OperationStatus::Failed("disk full".to_string()))
+            Some(OperationStatus::Failed("export".to_string()))
         );
         // The partial result is still there for who asks for the string.
         assert!(lo::get_operation_result(&ctx, &cancelled).is_some());
+        assert!(lo::get_operation_result(&ctx, &failed).is_some());
         lo::cleanup_finished_operations(&ctx);
         assert!(lo::list_operations(&ctx).is_empty());
     }
