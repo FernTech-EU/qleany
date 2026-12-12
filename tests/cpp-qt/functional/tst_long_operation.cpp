@@ -41,6 +41,13 @@ enum class Then
     ThrowNewPastNoReturnInHandler, ///< throwPastNoReturn("short write") while handling "disk full"
     RethrowMarkOutsideHandler,  ///< calls rethrowPastNoReturn() with nothing to rethrow
     KeepCallbackAndReturn,      ///< keeps its progress callback, returns
+    ThrowNonStdOverStd,         ///< throws a non-std exception nested over "disk full"
+    ThrowStdOverNonStd,         ///< throws "export" nested over a non-std exception
+};
+
+/// An exception class that is not a std::exception.
+struct NotStd
+{
 };
 
 class GatedOperation : public LO::ILongOperation
@@ -132,6 +139,24 @@ class GatedOperation : public LO::ILongOperation
             LO::rethrowPastNoReturn();
         case Then::KeepCallbackAndReturn:
             break;
+        case Then::ThrowNonStdOverStd:
+            try
+            {
+                throw std::runtime_error("disk full");
+            }
+            catch (...)
+            {
+                std::throw_with_nested(NotStd{});
+            }
+        case Then::ThrowStdOverNonStd:
+            try
+            {
+                throw NotStd{};
+            }
+            catch (...)
+            {
+                std::throw_with_nested(std::runtime_error("export"));
+            }
         }
         return QJsonObject{{u"value"_s, 7}};
     }
@@ -227,6 +252,8 @@ class TestLongOperation : public QObject
     void cleanupFreesItsPlaceInTheRetention();
     void onlyTheIdsIssuedAreForgotten();
     void destroyingTheManagerStopsItsOperationsSilently();
+    void theCausesGoOnThroughALinkThatIsNotAStdException();
+    void atRetentionOneAQueuedReaderOfTheFirstEndReadsForgotten();
 };
 
 void TestLongOperation::cancelBeforeStart()
@@ -686,6 +713,58 @@ void TestLongOperation::destroyingTheManagerStopsItsOperationsSilently()
     QVERIFY(queued->cancelledOnEntry.load());
     QTest::qWait(50);
     QCOMPARE(emitted, 0);
+}
+
+void TestLongOperation::theCausesGoOnThroughALinkThatIsNotAStdException()
+{
+    const QString notStd = u"an exception that is not a std::exception"_s;
+    const QList<std::pair<Then, std::pair<QString, QString>>> cases = {
+        {Then::ThrowNonStdOverStd, {notStd, notStd + u": disk full"_s}},
+        {Then::ThrowStdOverNonStd, {u"export"_s, u"export: "_s + notStd}},
+    };
+    for (const auto &[then, expected] : cases)
+    {
+        LO::LongOperationManager manager;
+        FinalSignals signals_(&manager);
+        auto operation = std::make_shared<GatedOperation>(then);
+        const QString id = manager.startOperation(operation);
+        operation->release.release();
+        QVERIFY(signals_.waitForEnd());
+        QCOMPARE(signals_.failed.count(), 1);
+        QCOMPARE(manager.outcome(id).error, expected.first);
+        QCOMPARE(manager.outcome(id).detail, expected.second);
+    }
+}
+
+void TestLongOperation::atRetentionOneAQueuedReaderOfTheFirstEndReadsForgotten()
+{
+    // The contract of the bound at its smallest. A receiver connected
+    // directly reads the end its signal announces; one that gets the signal
+    // queued reads it later, and two ends later the first is forgotten.
+    LO::LongOperationManager manager;
+    manager.setFinishedRetention(1);
+    QHash<QString, Status> direct, queued;
+    connect(&manager, &LO::LongOperationManager::operationCompleted, this,
+            [&](const QString &id) { direct.insert(id, manager.outcome(id).status); }, Qt::DirectConnection);
+    connect(&manager, &LO::LongOperationManager::operationCompleted, this,
+            [&](const QString &id) { queued.insert(id, manager.outcome(id).status); }, Qt::QueuedConnection);
+
+    // Both workers end, in this order, before the manager's thread handles
+    // either end: no event is processed until the wait below.
+    auto first = std::make_shared<GatedOperation>(Then::Return);
+    const QString firstId = manager.startOperation(first);
+    first->release.release();
+    QVERIFY(QThreadPool::globalInstance()->waitForDone(kTimeoutMs));
+    auto second = std::make_shared<GatedOperation>(Then::Return);
+    const QString secondId = manager.startOperation(second);
+    second->release.release();
+    QVERIFY(QThreadPool::globalInstance()->waitForDone(kTimeoutMs));
+    QVERIFY(QTest::qWaitFor([&] { return queued.size() == 2; }, kTimeoutMs));
+
+    QCOMPARE(direct.value(firstId), Status::Completed);
+    QCOMPARE(direct.value(secondId), Status::Completed);
+    QCOMPARE(queued.value(firstId), Status::Forgotten);
+    QCOMPARE(queued.value(secondId), Status::Completed);
 }
 
 QTEST_MAIN(TestLongOperation)

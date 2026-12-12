@@ -33,6 +33,13 @@ QStringList describe(std::exception_ptr error)
             const auto *nested = dynamic_cast<const std::nested_exception *>(&e);
             error = nested ? nested->nested_ptr() : nullptr;
         }
+        catch (const std::nested_exception &nested)
+        {
+            // A link that is not a std::exception has no text, but may carry
+            // a cause (std::throw_with_nested on any class): go on to it.
+            parts << QStringLiteral("an exception that is not a std::exception");
+            error = nested.nested_ptr();
+        }
         catch (...)
         {
             parts << QStringLiteral("an exception that is not a std::exception");
@@ -164,11 +171,23 @@ void LongOperationManager::settle(const QString &operationId)
 
     QFutureWatcher<OperationEnding> *watcher = it->watcher;
     it->watcher = nullptr;
-    // No result at all: the task never ran or did not finish. A failure, so
-    // that the operation does not stay Running.
-    const OperationEnding ending =
-        watcher->future().resultCount() > 0 ? watcher->result() : OperationEnding{};
     watcher->deleteLater();
+    // No result at all (the task never ran or did not finish) is a failure,
+    // and so is anything thrown while the ending is read: the operation must
+    // not stay Running, nor end without its one final signal.
+    OperationEnding ending;
+    try
+    {
+        if (watcher->future().resultCount() > 0)
+            ending = watcher->result();
+    }
+    catch (...)
+    {
+        ending.status = OperationOutcome::Status::Failed;
+        ending.result = QJsonObject();
+        ending.error = QStringLiteral("the operation's outcome could not be read");
+        ending.detail = ending.error;
+    }
 
     // The record first, then the signal: a receiver reads the end it announces.
     it->outcome.status = ending.status;

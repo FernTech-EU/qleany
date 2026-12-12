@@ -178,12 +178,17 @@ is `NotFound`. `getProgress()` returns `std::nullopt` until the operation's firs
 made while it ran: one delivered after the end is ignored. The controllers start each operation with the
 kind `"<feature>.<use_case>"` (`LongOperationManager::operationKind()`), and `get<UseCase>Progress()`,
 `get<UseCase>Outcome()`, `get<UseCase>Result()` and `cancel<UseCase>()` act only on operations of their use
-case: an operation of another one is `NotFound` there, and is not cancelled. A record that was dropped takes
-its kind with it, so `Forgotten` is answered for any id issued.
+case: while it is recorded, an operation of another one is `NotFound` there, and is not cancelled. A record
+that was dropped takes its kind with it, so once forgotten any id the manager issued reads `Forgotten` in
+every use case's `get<UseCase>Outcome()`.
 
 The manager remembers how an operation ended, its result and its last progress until
 `cleanupOperation(id)` drops them, and for the `finishedRetention()` most recently finished operations at
-most (64 by default, `setFinishedRetention()` changes it); an older one is `Forgotten`.
+most (64 by default, `setFinishedRetention()` changes it); an older one is `Forgotten`. The bound must exceed
+the number of operations that can end before a receiver handles an end: a receiver connected directly reads
+the end its signal announces, but one that gets it queued (another thread, `Qt::QueuedConnection`) reads it
+later, and an operation forgotten meanwhile reads `Forgotten`. `operationCompleted` carries the result, so a
+receiver that needs it takes it from the signal; a caller that polls polls within that window.
 
 Features:
 - Background execution via `QtConcurrent::run`
