@@ -68,10 +68,12 @@ pub fn get_generate_cpp_qt_files_progress(
 /// The result of a generate_cpp_qt_files operation, for a caller that polls.
 ///
 /// `Ok(None)` means the operation is still running, and nothing else does.
-/// `Ok(Some(_))` is returned only for an operation that completed, and from
-/// then on. An operation that failed, was cancelled, or is not known returns
-/// an error that downcasts to `common::long_operation::OperationError`; that
-/// answer does not change either, `cleanup_finished_operations` included.
+/// `Ok(Some(_))` is returned only for an operation that completed. An
+/// operation that failed, was cancelled, or is not known returns an error that
+/// downcasts to `common::long_operation::OperationError`. An answer other than
+/// "running" stays the same, `cleanup_finished_operations` included, until the
+/// manager forgets the operation, more than its `finished_retention()` of
+/// other operations having ended since: then it is `OperationError::Forgotten`.
 pub fn get_generate_cpp_qt_files_result(
     long_operation_manager: &LongOperationManager,
     operation_id: &str,
@@ -106,10 +108,12 @@ pub fn get_fill_code_in_cpp_qt_files_progress(
 /// The result of a fill_code_in_cpp_qt_files operation, for a caller that polls.
 ///
 /// `Ok(None)` means the operation is still running, and nothing else does.
-/// `Ok(Some(_))` is returned only for an operation that completed, and from
-/// then on. An operation that failed, was cancelled, or is not known returns
-/// an error that downcasts to `common::long_operation::OperationError`; that
-/// answer does not change either, `cleanup_finished_operations` included.
+/// `Ok(Some(_))` is returned only for an operation that completed. An
+/// operation that failed, was cancelled, or is not known returns an error that
+/// downcasts to `common::long_operation::OperationError`. An answer other than
+/// "running" stays the same, `cleanup_finished_operations` included, until the
+/// manager forgets the operation, more than its `finished_retention()` of
+/// other operations having ended since: then it is `OperationError::Forgotten`.
 pub fn get_fill_code_in_cpp_qt_files_result(
     long_operation_manager: &LongOperationManager,
     operation_id: &str,

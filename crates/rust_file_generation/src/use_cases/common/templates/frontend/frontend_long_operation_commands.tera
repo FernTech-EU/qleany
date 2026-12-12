@@ -56,9 +56,10 @@ pub fn get_operation_result(ctx: &AppContext, operation_id: &str) -> Option<Stri
 
 /// How an operation ended: `Ok(None)` while it runs, `Ok(Some(json))` once it
 /// has completed, and the reason there is no result otherwise (failed,
-/// cancelled, or an id that was never issued). A partial result is never
-/// returned here, and the answer of an operation that has ended is the same
-/// for as long as the application runs.
+/// cancelled, an id that was never issued, or one forgotten past the
+/// manager's `finished_retention()`). A partial result is never returned here,
+/// and the answer of an operation that has ended is the same until the manager
+/// forgets it.
 pub fn get_operation_outcome(
     ctx: &AppContext,
     operation_id: &str,

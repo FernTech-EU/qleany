@@ -240,9 +240,13 @@ pub fn past_no_return(e: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(PastNoReturn(e))
 }
 
-/// Whether `e` was marked by [`past_no_return`].
+/// Whether `e`, or an error in its chain of causes, was marked by
+/// [`past_no_return`]: a mark stays found under `.context(..)` and under an
+/// error that gives the marked one as its `source()`. An error converted to
+/// `Box<dyn Error>` by anyhow's own `From` loses it: that box is anyhow's
+/// type, not the mark.
 pub fn is_past_no_return(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<PastNoReturn>().is_some()
+    e.chain().any(|cause| cause.is::<PastNoReturn>())
 }
 
 // Trait for operation handles (type-erased)
@@ -307,6 +311,13 @@ pub struct OperationCompletion {
     condvar: Condvar,
 }
 
+/// `n` for `op_<n>` written exactly as the manager writes it, `n` at least 1:
+/// `op_0`, `op_01`, `op_+1` and `op_ 1` are not ids it ever issued.
+fn issued_ordinal(id: &str) -> Option<u64> {
+    let n: u64 = id.strip_prefix("op_")?.parse().ok()?;
+    (n >= 1 && id == format!("op_{n}")).then_some(n)
+}
+
 /// Which operations have finished, in constant space for all but the ragged edge.
 ///
 /// The naive answer is a set of every id ever finished, and it grows for the
@@ -336,9 +347,9 @@ struct Completed {
 }
 
 impl Completed {
-    /// The number in `op_<n>`, for an id of that shape.
+    /// The number in `op_<n>`, for an id of the form the manager issues.
     fn ordinal(id: &str) -> Option<u64> {
-        id.strip_prefix("op_")?.parse().ok()
+        issued_ordinal(id)
     }
 
     fn contains(&self, id: &str) -> bool {
@@ -718,6 +729,14 @@ impl LongOperationManager {
     /// [`OperationError::Forgotten`] for it. A running operation is never
     /// forgotten and does not count. At least 1.
     /// [`DEFAULT_FINISHED_RETENTION`] unless set.
+    ///
+    /// The bound must exceed the number of operations that can end before a
+    /// listener handles an end. An operation is never forgotten by the end
+    /// that recorded it, and its final event is sent before the next end can
+    /// be recorded; but events are queued, and a listener that handles one
+    /// after more than this many other ends reads `Forgotten`. A listener
+    /// that needs the result takes it when it handles the event; a caller
+    /// that polls polls within that window.
     pub fn finished_retention(&self) -> usize {
         lock_or_recover(&self.statuses.finished).retention
     }
@@ -738,10 +757,15 @@ impl LongOperationManager {
 
     /// Start a new long operation and return its ID
     pub fn start_operation<Op: LongOperation>(&self, operation: Op) -> String {
+        // Recorded as running while the counter is held: a reader that sees
+        // the number issued (`was_issued`) finds the operation recorded, and
+        // nothing, the `Started` event included, can name it before.
         let id = {
             let mut next_id = lock_or_recover(&self.next_id);
             *next_id += 1;
-            format!("op_{}", *next_id)
+            let id = format!("op_{}", *next_id);
+            lock_or_recover(&self.statuses.by_id).insert(id.clone(), OperationStatus::Running);
+            id
         };
 
         // Emit started event
@@ -756,7 +780,6 @@ impl LongOperationManager {
         let progress = Arc::new(Mutex::new(OperationProgress::new(0.0, None)));
         let cancel_flag = Arc::new(AtomicBool::new(false));
 
-        lock_or_recover(&self.statuses.by_id).insert(id.clone(), OperationStatus::Running);
 
         let progress_clone = progress.clone();
         let cancel_flag_clone = cancel_flag.clone();
@@ -996,6 +1019,10 @@ impl LongOperationManager {
     /// [`cleanup_finished_operations`](Self::cleanup_finished_operations) or
     /// not.
     pub fn get_operation_outcome(&self, id: &str) -> Result<Option<String>, OperationError> {
+        // Read before the status, and not under its lock (`start_operation`
+        // takes them the other way round): an id issued by then is recorded
+        // by then, so missing from the statuses it has been forgotten.
+        let issued = self.was_issued(id);
         // One lock for the status and the result: an operation is settled,
         // and the result of a completed one stored, under it.
         let by_id = lock_or_recover(&self.statuses.by_id);
@@ -1021,7 +1048,7 @@ impl LongOperationManager {
                     }
                 }
             }
-            None if self.was_issued(id) => Err(OperationError::Forgotten(id.to_string())),
+            None if issued => Err(OperationError::Forgotten(id.to_string())),
             None => Err(OperationError::NotFound(id.to_string())),
         }
     }
@@ -1030,9 +1057,7 @@ impl LongOperationManager {
     /// with `n` no greater than the last number issued.
     fn was_issued(&self, id: &str) -> bool {
         let issued = *lock_or_recover(&self.next_id);
-        id.strip_prefix("op_")
-            .and_then(|n| n.parse::<u64>().ok())
-            .is_some_and(|n| n >= 1 && n <= issued && id == format!("op_{n}"))
+        issued_ordinal(id).is_some_and(|n| n <= issued)
     }
 
     /// A cloneable handle to the completion signal — the supported way to
@@ -2110,6 +2135,127 @@ mod tests {
         assert_eq!(manager.get_operation_result("op_never"), None);
     }
 
+    /// The contract of the bound, at its smallest: events are queued, so a
+    /// listener that handles an end after more than the retention of other
+    /// ends reads `Forgotten`. Here two operations end before anything is
+    /// read; the first one's `Completed` is in the queue, its result is not.
+    #[test]
+    fn at_retention_one_a_late_reader_of_the_first_end_reads_forgotten() {
+        let (manager, events) = manager_with_events();
+        manager.set_finished_retention(1);
+        let first = completed(&manager);
+        let second = completed(&manager);
+        let ended: Vec<String> = long_operation_payloads(&events)
+            .into_iter()
+            .filter(|(kind, _)| *kind == LongOperationEvent::Completed)
+            .map(|(_, data)| data["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ended, vec![first.clone(), second.clone()]);
+        assert_eq!(
+            manager.get_operation_outcome(&first),
+            Err(OperationError::Forgotten(first.clone()))
+        );
+        assert_eq!(
+            manager.get_operation_outcome(&second),
+            Ok(Some("42".to_string()))
+        );
+    }
+
+    /// An id is recorded as running before anything can name it: a listener
+    /// that polls on `Started` never reads `Forgotten` nor `NotFound`.
+    #[test]
+    fn an_operation_is_running_when_its_start_is_announced() {
+        let event_hub = Arc::new(EventHub::new());
+        let events = event_hub.subscribe_receiver();
+        let mut manager = LongOperationManager::with_finished_retention(10_000);
+        manager.set_event_hub(&event_hub);
+        let manager = Arc::new(manager);
+        const STARTS: usize = 500;
+
+        let reader = {
+            let manager = Arc::clone(&manager);
+            thread::spawn(move || {
+                let mut seen = 0;
+                while seen < STARTS {
+                    let event = events
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("no Started event");
+                    if event.origin == Origin::LongOperation(LongOperationEvent::Started) {
+                        let id = event.data.unwrap();
+                        let outcome = manager.get_operation_outcome(&id);
+                        assert!(
+                            outcome.is_ok(),
+                            "{id} read {outcome:?} on its Started event"
+                        );
+                        seen += 1;
+                    }
+                }
+            })
+        };
+        for _ in 0..STARTS {
+            manager.start_operation(InstantOperation);
+        }
+        reader.join().unwrap();
+    }
+
+    /// The mark is found anywhere in the chain of causes, as in C++: under
+    /// one or two contexts, and under an error that gives it as its source.
+    /// anyhow's conversion to `Box<dyn Error>` hides it (that box is anyhow's
+    /// type, not the mark), which is the documented limit.
+    #[test]
+    fn a_mark_is_found_under_contexts_and_sources() {
+        #[derive(Debug)]
+        struct Wrapper(Box<dyn std::error::Error + Send + Sync>);
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("wrapper")
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&*self.0)
+            }
+        }
+        let marked = || past_no_return(anyhow!("disk full"));
+        assert!(is_past_no_return(&marked()));
+        assert!(is_past_no_return(&marked().context("writing")));
+        assert!(is_past_no_return(&marked().context("writing").context("export")));
+        let mark: PastNoReturn = marked().downcast().unwrap();
+        assert!(is_past_no_return(&anyhow::Error::new(Wrapper(Box::new(mark)))));
+        let boxed: Box<dyn std::error::Error + Send + Sync> = marked().into();
+        assert!(!is_past_no_return(&anyhow::Error::new(Wrapper(boxed))));
+        assert!(!is_past_no_return(&anyhow!("disk full").context("writing")));
+    }
+
+    /// Through a context, the end after a cancel is a failure as unwrapped.
+    #[test]
+    fn a_marked_error_under_a_context_is_a_failure_after_a_cancel() {
+        struct MarkedUnderContext {
+            gate: Arc<OperationCompletion>,
+        }
+        impl LongOperation for MarkedUnderContext {
+            type Output = u32;
+            fn execute(
+                &self,
+                _progress_callback: Box<dyn Fn(OperationProgress) + Send>,
+                _cancel_flag: Arc<AtomicBool>,
+            ) -> Result<Self::Output> {
+                self.gate.wait_for("release", Some(Duration::from_secs(30)));
+                Err(past_no_return(anyhow!("disk full")).context("writing the export"))
+            }
+        }
+        let gate = Arc::new(OperationCompletion::new());
+        let manager = LongOperationManager::new();
+        let id = manager.start_operation(MarkedUnderContext { gate: gate.clone() });
+        assert!(manager.cancel_operation(&id));
+        gate.mark_finished("release");
+        assert!(manager.wait_for_operation(&id, Some(Duration::from_secs(5))));
+        assert_eq!(
+            manager.get_operation_outcome(&id),
+            Err(failure("writing the export", "writing the export: disk full"))
+        );
+    }
+
     #[test]
     fn test_operation_manager() {
         let manager = LongOperationManager::new();
@@ -2197,6 +2343,20 @@ mod completed_watermark_tests {
         assert!(c.contains("not-an-op"));
         assert_eq!(c.through, 0);
         assert_eq!(c.ahead_len(), 1);
+    }
+
+    /// Only the exact form issued counts: `op_0` is below every watermark and
+    /// `op_01` reads as 1, yet neither was issued, so neither has finished.
+    #[test]
+    fn an_id_not_issued_never_reads_finished() {
+        let mut c = Completed::default();
+        assert!(!c.contains("op_0"), "nothing has finished yet");
+        c.insert("op_1");
+        c.insert("op_2");
+        for id in ["op_0", "op_01", "op_+1", "op_ 1", "op_002", "op_3"] {
+            assert!(!c.contains(id), "{id}");
+        }
+        assert!(c.contains("op_1") && c.contains("op_2"));
     }
 
     /// Recording the same id twice must not push it into `ahead` a second time,

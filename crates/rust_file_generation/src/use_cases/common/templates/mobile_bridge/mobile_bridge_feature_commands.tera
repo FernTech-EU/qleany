@@ -341,8 +341,10 @@ impl MobileBackend {
 {%- endif %}
     /// ended without completing this fails instead: with `OperationFailed`
     /// and its reason and detail when it failed, with `OperationCancelled` when it was
-    /// cancelled, with `OperationNotFound` when the id is not known. An
-    /// answer other than "still running" is final. A result the operation
+    /// cancelled, with `OperationNotFound` when the id is not known (never
+    /// issued, or forgotten past the manager's retention of finished
+    /// operations). An answer other than "still running" stays the same until
+    /// the operation is forgotten. A result the operation
     /// stored for itself before it ended (a partial result) is never
     /// returned here.
     pub fn {{ feature.snake_name }}_get_{{ uc.snake_name }}_result(

@@ -76,6 +76,13 @@ impl MobileBackend {
     /// for every event emitted by the backend. Dispatch to the main thread
     /// if updating UI.
     ///
+    /// Events are queued. The long operation manager remembers a bounded
+    /// number of finished operations (64 unless the application sets it), so
+    /// that bound must exceed the number of operations that can end before
+    /// the listener handles an end: a `LongOperationCompleted` handled later
+    /// than that finds the result gone, and the result method answers
+    /// `OperationNotFound`. Ask for the result when the event is handled.
+    ///
     /// Replaces any previously registered event listener.
     pub fn set_event_listener(&self, listener: Box<dyn MobileEventListener>) {
         let mut disp = self.dispatcher.lock().unwrap();

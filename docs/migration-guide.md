@@ -185,7 +185,25 @@ start-up), not by editing the generated file; 0 is taken as 1, and lowering it
 forgets the oldest at once. `store_operation_result()` refuses an id the
 manager does not record (never issued, or forgotten): what it stored would
 never be dropped. The completion signal stays unbounded in what it answers:
-`wait_for()` on a forgotten id returns at once.
+`wait_for()` on a forgotten id returns at once. It answers only for ids in
+the form issued: `op_0` or `op_01` was never issued and never reads finished
+(the watermark used to answer `true` for them).
+
+The bound is a contract with the application: it must exceed the number of
+operations that can end before a listener handles an end. An operation is
+never forgotten by the end that records it, and its final event is sent
+before the next end can be recorded; but the event hub queues events, so a
+listener that handles the `Completed` of an operation after more than the
+retention of other ends reads `Forgotten`, and the result is gone (the
+`Completed` payload is only `{"id"}`; a `Failed` one carries `error` and
+`detail`). A listener that needs the result takes it when it handles the
+event; a caller that polls polls within that window. At retention 1, two
+operations ending before anything reads them leave the first `Forgotten`.
+
+An id is recorded as running before the `Started` event is sent and before
+the counter shows it issued, so a listener that polls on `Started` reads
+"running": it could read `Forgotten`, briefly, in earlier builds of this
+version.
 
 A cancel is a request, and only the operation's end settles it:
 
@@ -200,7 +218,10 @@ A cancel is a request, and only the operation's end settles it:
   operation marked it with the new `common::long_operation::past_no_return()`
   as an error of work done past the point from which a cancel no longer stops
   it: that one is `Failed`, with the error's own text. Marking changes nothing
-  of the error's text or causes (`is_past_no_return()` tells it). A panic is
+  of the error's text or causes (`is_past_no_return()` tells it, anywhere in
+  the chain of causes: under `.context(..)`, which 2.1.0's check already saw
+  through, and now also under an error that returns the marked one from
+  `source()`; anyhow's own conversion to `Box<dyn Error>` hides it). A panic is
   `Failed`, cancel or not.
 - If the operation had already ended, `cancel_operation()` changes nothing.
 - An operation whose result cannot be serialized has failed: its status is
@@ -373,7 +394,16 @@ It now follows the Rust rules, in Qt's terms:
   progress until `cleanupOperation()`, and for the 64 most recently finished
   operations at most (`setFinishedRetention()`, `finishedRetention()`). An
   operation whose record was dropped is `Forgotten`, not `NotFound`.
-  `cleanupOperation()` leaves a running operation alone.
+  `cleanupOperation()` leaves a running operation alone. The bound must
+  exceed the number of operations that can end before a receiver handles an
+  end: a receiver connected directly reads the end its signal announces, one
+  that gets the signal queued (another thread, or `Qt::QueuedConnection`)
+  reads it later, and at retention 1 reads `Forgotten` once another operation
+  has ended meanwhile. `operationCompleted` carries the result: a receiver
+  that needs it takes it from the signal.
+- A failure's `detail` goes on through causes that are not `std::exception`s:
+  each such link reads "an exception that is not a std::exception", and the
+  chain continues if it nests another exception.
 - Destroying the manager still asks every running operation to stop and waits
   for it; no signal is emitted for those.
 
@@ -384,7 +414,12 @@ per long operation use case, `get<UseCase>Outcome(operationId)` and
 and the QML mocks. These and `get<UseCase>Progress()` / `get<UseCase>Result()`
 act only on operations of their own use case: another use case's operation is
 `NotFound`, `std::nullopt` or not cancelled there (the progress getter used to
-answer for any id). A controller without a long operation manager returns an
+answer for any id), while it is recorded. A dropped record takes its kind with
+it, so once forgotten any id the manager issued reads `Forgotten` in every
+use case's `get<UseCase>Outcome()`: that it ended long ago is all that is
+known. The Rust manager records no kind: a typed getter given another use
+case's id answers that operation's state, and fails to read a result of
+another type (the mobile bridge reports that as `OperationFailed`). A controller without a long operation manager returns an
 empty id from the start method instead of dereferencing a null pointer. The
 QML mocks return an operation id for a long operation now instead of a QCoro
 task. The scaffold of
