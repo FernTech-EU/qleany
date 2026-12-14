@@ -305,9 +305,6 @@ struct UndoEntry {
 struct CompositeLevel {
     /// How many commands the group held when this level opened.
     start: usize,
-    /// Whether this level gave the group its name: see
-    /// [`UndoRedoManager::begin_composite_labeled`].
-    named: bool,
 }
 
 #[derive(Default)]
@@ -346,6 +343,12 @@ pub struct UndoRedoManager {
     composite_levels: Vec<CompositeLevel>,
     composite_stack_id: Option<u64>,
     composite_label: Option<UndoLabel>,
+    /// The open level the group's name belongs to, as an index into
+    /// `composite_levels`; read only while `composite_label` is set. It is the
+    /// level that gave the name, and once that one has ended, the level around
+    /// it, which then holds everything the naming level added. Cancelling the
+    /// level a name belongs to drops the name.
+    composite_label_level: usize,
     event_hub: Option<Arc<EventHub>>,
     /// Monotonic across every stack, so a sequence number is unique in the
     /// process and a caller never has to say *which* stack it means.
@@ -379,6 +382,7 @@ impl UndoRedoManager {
             composite_levels: Vec::new(),
             composite_stack_id: None,
             composite_label: None,
+            composite_label_level: 0,
             event_hub: None,
             next_seq: 1,
             last_pushed_seq: None,
@@ -538,23 +542,22 @@ impl UndoRedoManager {
         // `begin_composite_labeled` may name a group its opener left anonymous,
         // but never rename one that already has a name: the outermost caller
         // owns the description.
-        let mut named = false;
         let start = match &self.in_progress_composite {
             None => {
                 self.in_progress_composite = Some(CompositeCommand::labeled(stack_id, label));
                 self.composite_label = label;
-                named = label.is_some();
+                self.composite_label_level = 0;
                 0
             }
             Some(composite) => {
                 if self.composite_label.is_none() {
                     self.composite_label = label;
-                    named = label.is_some();
+                    self.composite_label_level = self.composite_levels.len();
                 }
                 composite.commands.len()
             }
         };
-        self.composite_levels.push(CompositeLevel { start, named });
+        self.composite_levels.push(CompositeLevel { start });
 
         self.emit(UndoRedoEvent::BeginComposite, stack_id.unwrap_or(0));
         Ok(())
@@ -565,8 +568,12 @@ impl UndoRedoManager {
     /// If no commands were added to the composite, nothing is added to the undo stack.
     /// If this is a nested composite, only the outermost composite is added to the undo stack.
     pub fn end_composite(&mut self) {
-        // Close the innermost level
+        // Close the innermost level. What it added, and a name it gave, now
+        // belong to the level around it.
         self.composite_levels.pop();
+        self.composite_label_level = self
+            .composite_label_level
+            .min(self.composite_levels.len().saturating_sub(1));
 
         // Only end the composite if we're at the outermost level
         if self.composite_levels.is_empty() {
@@ -636,8 +643,9 @@ impl UndoRedoManager {
             if let Some(composite) = &mut self.in_progress_composite {
                 let _ = composite.cancel_since(level.start);
             }
-            // A name this level gave the group goes with it.
-            if level.named {
+            // A name that belongs to this level goes with it: the one it
+            // gave, or one given by a level that ended inside it.
+            if self.composite_label_level >= self.composite_levels.len() {
                 self.composite_label = None;
             }
             self.last_pushed_seq = None;

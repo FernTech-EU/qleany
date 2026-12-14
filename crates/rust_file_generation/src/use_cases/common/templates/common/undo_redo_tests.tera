@@ -961,6 +961,97 @@ fn test_cancelling_a_nested_group_keeps_a_name_the_outer_one_gave() {
     );
 }
 
+/// A name given by a level that has ended belongs to the level around it. When
+/// that one is cancelled, everything the naming level added is taken back, and
+/// the name with it: the entry holds only what came after.
+#[test]
+fn test_cancelling_a_level_drops_a_name_given_by_a_level_ended_inside_it() {
+    let mut manager = UndoRedoManager::new();
+    let stack = manager.create_new_stack();
+    let add = |manager: &mut UndoRedoManager| {
+        manager
+            .add_command_to_stack(Box::new(NamedCommand { value: 0 }), Some(stack))
+            .unwrap();
+    };
+
+    manager.begin_composite(Some(stack)).unwrap();
+    manager.begin_composite(Some(stack)).unwrap();
+    manager
+        .begin_composite_labeled(Some(stack), Some(UndoLabel::act("create_tag")))
+        .unwrap();
+    add(&mut manager);
+    manager.end_composite();
+    manager.cancel_composite();
+    add(&mut manager);
+    manager.end_composite();
+
+    assert_eq!(manager.get_stack_size(stack), 1);
+    assert_eq!(manager.undo_label(Some(stack)), None);
+}
+
+/// The same name is free again after the cancel: a later level may give one.
+#[test]
+fn test_a_level_can_name_the_group_after_a_cancel_dropped_its_name() {
+    let mut manager = UndoRedoManager::new();
+    let stack = manager.create_new_stack();
+
+    manager.begin_composite(Some(stack)).unwrap();
+    manager.begin_composite(Some(stack)).unwrap();
+    manager
+        .begin_composite_labeled(Some(stack), Some(UndoLabel::act("create_tag")))
+        .unwrap();
+    manager.end_composite();
+    manager.cancel_composite();
+    manager
+        .begin_composite_labeled(Some(stack), Some(UndoLabel::act("rename_tag")))
+        .unwrap();
+    manager
+        .add_command_to_stack(Box::new(NamedCommand { value: 0 }), Some(stack))
+        .unwrap();
+    manager.end_composite();
+    manager.end_composite();
+
+    assert_eq!(
+        manager.undo_label(Some(stack)),
+        Some(UndoLabel::act("rename_tag"))
+    );
+}
+
+/// A name given by a level that ended stays when a later, sibling level is
+/// cancelled: what the naming level added is still in the group.
+#[test]
+fn test_cancelling_a_later_level_keeps_a_name_given_by_an_ended_one() {
+    let mut manager = UndoRedoManager::new();
+    let stack = manager.create_new_stack();
+    let add = |manager: &mut UndoRedoManager| {
+        manager
+            .add_command_to_stack(Box::new(NamedCommand { value: 0 }), Some(stack))
+            .unwrap();
+    };
+
+    manager.begin_composite(Some(stack)).unwrap();
+    manager
+        .begin_composite_labeled(Some(stack), Some(UndoLabel::act("create_tag")))
+        .unwrap();
+    add(&mut manager);
+    manager.end_composite();
+    manager.begin_composite(Some(stack)).unwrap();
+    add(&mut manager);
+    manager.cancel_composite();
+    // Deeper: the name now belongs to the outermost level, which stays open.
+    manager.begin_composite(Some(stack)).unwrap();
+    manager.begin_composite(Some(stack)).unwrap();
+    manager.end_composite();
+    manager.cancel_composite();
+    manager.end_composite();
+
+    assert_eq!(manager.get_stack_size(stack), 1);
+    assert_eq!(
+        manager.undo_label(Some(stack)),
+        Some(UndoLabel::act("create_tag"))
+    );
+}
+
 /// Three levels: cancelling the middle one takes back what it and the level
 /// inside it added, keeps what the outermost held, and a later nested group
 /// still joins the outermost one.

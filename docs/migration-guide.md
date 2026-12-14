@@ -17,6 +17,17 @@ A manifest saved at v7 is rejected by Qleany 2.1.0 and older with *"Manifest
 schema version 7 is newer than supported version 6"*. Keep a v6 copy if an
 older generator still has to read it.
 
+### Fixed: a group kept the name of a level cancelled around the one that gave it
+
+Rust. `begin_composite`, `begin_composite`, `begin_composite_labeled(x)`, a
+command, `end_composite`, `cancel_composite`, a command, `end_composite`
+recorded an entry named `x` that held only the last command. The cancel takes
+back everything the naming level added, and now its name too: a name belongs to
+the level that gave it, then, once that level has ended, to the level around
+it, and goes when the level it belongs to is cancelled. A name whose level
+ended inside a level that is not cancelled stays, as before. Regenerate
+`common/src/undo_redo.rs`. The C++/Qt undo system has no nested groups.
+
 ### Fixed: trailing whitespace left in generated Rust
 
 A template's conditional lines render as indentation with nothing after it.
