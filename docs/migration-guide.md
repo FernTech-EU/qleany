@@ -390,13 +390,28 @@ fails (`commandFinished(false)`); a query fails the same way through the query
 handler. An undo that fails this way stays at the head of its stack, as in
 [What a failed undo or redo leaves](#what-a-failed-undo-or-redo-leaves).
 
-The junction tables of the other kinds (`OneToOne`, `ManyToOne`,
-`UnorderedOneToMany`, `UnorderedManyToMany`) were not changed: their failed
-statements are still logged and skipped. Regenerate
-`common/database/snapshot_types.h`,
-`common/database/junction_table_ops/ordered_one_to_many.cpp` and
+The same holds for the junction tables of every other kind (`OneToOne`,
+`ManyToOne`, `UnorderedOneToMany`, `UnorderedManyToMany`): a relationship
+write whose statement failed reported success, took its place on the undo
+stack and announced a change it had not written. It now fails, writes nothing
+and announces nothing. And for the savepoints a feature use case can take
+inside its command (`createSavepoint`, `rollbackToSavepoint`,
+`releaseSavepoint`): a savepoint statement that fails throws, where it was
+logged and the work it was meant to take back was committed. A savepoint name
+is also forgotten when it is released and when the transaction ends, so a
+second `createSavepoint` in a later command opens one instead of logging
+*"savepoint already exists"* and doing nothing.
+
+What still only logs, on purpose: a failed `ROLLBACK` (it runs when the command
+has already failed, and throwing would replace that error with a worse one);
+the schema creation and `PRAGMA`s of `DbBuilder` and of a new connection, and
+the WAL checkpoints (they run outside any command; a table that could not be
+created makes every later statement on it fail, which now fails its command);
+`COMMIT` and `BEGIN`, which return `false` and make the use case throw already.
+Regenerate `common/database/snapshot_types.h`, `common/database/db_context.h`,
+`common/database/junction_table_ops/*.cpp` and
 `common/direct_access/*/*_table.cpp`. Rust's store has no statement that can
-fail this way.
+fail this way, and no store error is swallowed inside a command.
 
 ### Changed (C++/Qt): a move of an id the list does not hold is refused
 

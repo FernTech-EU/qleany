@@ -144,6 +144,11 @@ class TestUndoRedo : public QObject
     void testOrderedListWriteFailsWhenItsTableCannotBeWritten();
     void testCreateFailsWhenItsTableCannotBeWritten();
     void testUpdateFailsWhenItsTableCannotBeRead();
+    void testOneToOneWriteFailsWhenItsTableCannotBeWritten();
+    void testManyToOneWriteFailsWhenItsTableCannotBeWritten();
+    void testOneToManyWriteFailsWhenItsTableCannotBeWritten();
+    void testManyToManyWriteFailsWhenItsTableCannotBeWritten();
+    void testSavepointStatementThatFailsThrows();
 
   private:
     // Scaffold: Root → Workspace → Project (ready for tasks/tags)
@@ -185,6 +190,9 @@ class TestUndoRedo : public QObject
     // Rename a table of the store, from a connection of the test's own: what any statement that
     // names it does next fails, as a statement can fail on a full disk or a locked file.
     void renameTable(const QString &from, const QString &to);
+    // Run `write` with `table` renamed: the write must fail (an error is published and nothing
+    // reaches the stack), and `events` must have received nothing.
+    template <typename Write> void expectWriteFailsWithout(const QString &table, QSignalSpy &events, Write write);
 
     FullCppQtApp::Common::UndoRedo::UndoRedoSystem *m_undoRedoSystem = nullptr;
     FullCppQtApp::Common::UndoRedo::UndoRedoManager *m_manager = nullptr;
@@ -2078,6 +2086,100 @@ void TestUndoRedo::testUpdateFailsWhenItsTableCannotBeRead()
     QVERIFY(updated.isEmpty());
     QVERIFY(errors.count() >= 1);
     QVERIFY(!m_manager->canUndo(0));
+}
+
+// The junction tables of the other relationship kinds: their statements failed, were logged, and
+// the command reported success and took its place on the undo stack, announcing a change it had
+// not written. Each now fails the command, writes nothing and announces nothing.
+template <typename Write>
+void TestUndoRedo::expectWriteFailsWithout(const QString &table, QSignalSpy &events, Write write)
+{
+    m_manager->clearAllStacks();
+    QTest::qWait(50);
+    events.clear();
+    QSignalSpy errors(m_eventRegistry, &FullCppQtApp::Common::DirectAccess::EventRegistry::errorOccurred);
+    renameTable(table, table + u"_off"_s);
+    if (QTest::currentTestFailed())
+        return;
+    write();
+    QTest::qWait(50);
+    renameTable(table + u"_off"_s, table);
+    QVERIFY(errors.count() >= 1);
+    QVERIFY(!m_manager->canUndo(0));
+    QCOMPARE(events.count(), 0);
+}
+
+void TestUndoRedo::testOneToOneWriteFailsWhenItsTableCannotBeWritten()
+{
+    using ProjectEvents = FullCppQtApp::Common::DirectAccess::Project::ProjectEvents;
+    auto s = createScaffold();
+    int lead = createTeamMember(s.workspaceId, u"m"_s);
+    QSignalSpy changed(m_eventRegistry->projectEvents().data(), &ProjectEvents::relationshipChanged);
+    expectWriteFailsWithout(u"project_lead_to_team_member_junction"_s, changed, [&] {
+        QCoro::waitFor(m_projCtrl->setRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Lead, {lead}));
+    });
+    QCOMPARE(projectLead(s.projectId), QList<int>());
+}
+
+void TestUndoRedo::testManyToOneWriteFailsWhenItsTableCannotBeWritten()
+{
+    using TaskEvents = FullCppQtApp::Common::DirectAccess::Task::TaskEvents;
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"T"_s);
+    int category = createCategory(s.workspaceId, u"C"_s);
+    QSignalSpy changed(m_eventRegistry->taskEvents().data(), &TaskEvents::relationshipChanged);
+    expectWriteFailsWithout(u"task_category_to_category_junction"_s, changed, [&] {
+        QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Category, {category}));
+    });
+    QCOMPARE(taskCategory(task), QList<int>());
+}
+
+void TestUndoRedo::testOneToManyWriteFailsWhenItsTableCannotBeWritten()
+{
+    using WorkspaceEvents = FullCppQtApp::Common::DirectAccess::Workspace::WorkspaceEvents;
+    auto s = createScaffold();
+    int c1 = createCategory(s.workspaceId, u"c1"_s);
+    int c2 = createCategory(s.workspaceId, u"c2"_s);
+    DA::Workspace::WorkspaceController wsCtrl(this);
+    auto categories = [&] {
+        auto ids = QCoro::waitFor(wsCtrl.getRelationshipIds(s.workspaceId, DA::Workspace::WorkspaceRelationshipField::Categories));
+        std::sort(ids.begin(), ids.end());
+        return ids;
+    };
+    QSignalSpy changed(m_eventRegistry->workspaceEvents().data(), &WorkspaceEvents::relationshipChanged);
+    expectWriteFailsWithout(u"workspace_categories_to_category_junction"_s, changed, [&] {
+        QCoro::waitFor(wsCtrl.setRelationshipIds(s.workspaceId, DA::Workspace::WorkspaceRelationshipField::Categories, {c2}));
+    });
+    QCOMPARE(categories(), QList<int>({c1, c2}));
+}
+
+void TestUndoRedo::testManyToManyWriteFailsWhenItsTableCannotBeWritten()
+{
+    using TaskEvents = FullCppQtApp::Common::DirectAccess::Task::TaskEvents;
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"T"_s);
+    int tag = createTag(s.workspaceId, u"t"_s, u"#111111"_s);
+    QSignalSpy changed(m_eventRegistry->taskEvents().data(), &TaskEvents::relationshipChanged);
+    expectWriteFailsWithout(u"task_tags_to_tag_junction"_s, changed, [&] {
+        QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {tag}));
+    });
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->get({task})).first().tags, QList<int>());
+}
+
+// A savepoint statement that fails, inside a command, throws: the command fails and its
+// transaction is rolled back. It was logged, and the work the savepoint was meant to take back
+// stayed and was committed. Here the savepoint is gone because the transaction under it was
+// committed behind its back.
+void TestUndoRedo::testSavepointStatementThatFailsThrows()
+{
+    FullCppQtApp::Common::Database::DbSubContext sub(*m_dbContext);
+    QVERIFY(sub.beginTransaction());
+    sub.createSavepoint();
+    QSqlDatabase db = sub.getConnection();
+    QVERIFY(db.commit());
+    QVERIFY_THROWS_EXCEPTION(std::runtime_error, sub.rollbackToSavepoint());
+    QVERIFY_THROWS_EXCEPTION(std::runtime_error, sub.releaseSavepoint());
+    sub.rollback();
 }
 
 QTEST_MAIN(TestUndoRedo)

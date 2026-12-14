@@ -12,6 +12,7 @@
 #include <QThread>
 #include <QWriteLocker>
 #include <QtSql/QSqlDatabase>
+#include <stdexcept>
 #include <QtSql/QSqlError>
 #include <QtSql/QSqlQuery>
 
@@ -298,6 +299,8 @@ struct DbSubContext
                 ok = false;
             }
         }
+        // A commit ends the transaction and every savepoint in it
+        m_savepointName.clear();
         if (m_holdsWriteLock)
         {
             m_parentDbContext.releaseWriteLock();
@@ -323,6 +326,8 @@ struct DbSubContext
                 ok = false;
             }
         }
+        // So does a rollback
+        m_savepointName.clear();
         // Invalidate all caches: any read that occurred during the now-reverted
         // transaction may have populated a cache with uncommitted data.
         CacheRegistry::instance().invalidateAll();
@@ -349,10 +354,12 @@ struct DbSubContext
         const QString name =
             QStringLiteral("sp_%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces).remove("-"_L1));
 
+        // Inside a command: a savepoint statement that fails fails the command, whose
+        // transaction is then rolled back, rather than letting it commit what the savepoint
+        // was meant to take back.
         if (!q.exec(QStringLiteral("SAVEPOINT %1").arg(name)))
-        {
-            qWarning() << "SAVEPOINT failed:" << q.lastError().text();
-        }
+            throw std::runtime_error(
+                QStringLiteral("SAVEPOINT failed: %1").arg(q.lastError().text()).toStdString());
         m_savepointName = name;
     }
 
@@ -368,10 +375,12 @@ struct DbSubContext
         if (!db.isValid())
             return;
         QSqlQuery q(db);
+        // Inside a command: a savepoint statement that fails fails the command, whose
+        // transaction is then rolled back, rather than letting it commit what the savepoint
+        // was meant to take back.
         if (!q.exec(QStringLiteral("ROLLBACK TO SAVEPOINT %1").arg(m_savepointName)))
-        {
-            qWarning() << "ROLLBACK TO SAVEPOINT failed:" << q.lastError().text();
-        }
+            throw std::runtime_error(
+                QStringLiteral("ROLLBACK TO SAVEPOINT failed: %1").arg(q.lastError().text()).toStdString());
         // Invalidate all caches: any read that occurred since the savepoint
         // may have populated a cache with now-reverted data.
         CacheRegistry::instance().invalidateAll();
@@ -389,10 +398,14 @@ struct DbSubContext
         if (!db.isValid())
             return;
         QSqlQuery q(db);
+        // Inside a command: a savepoint statement that fails fails the command, whose
+        // transaction is then rolled back, rather than letting it commit what the savepoint
+        // was meant to take back.
         if (!q.exec(QStringLiteral("RELEASE SAVEPOINT %1").arg(m_savepointName)))
-        {
-            qWarning() << "RELEASE SAVEPOINT failed:" << q.lastError().text();
-        }
+            throw std::runtime_error(
+                QStringLiteral("RELEASE SAVEPOINT failed: %1").arg(q.lastError().text()).toStdString());
+        // Released: a later createSavepoint may open another one
+        m_savepointName.clear();
     }
 
   private:

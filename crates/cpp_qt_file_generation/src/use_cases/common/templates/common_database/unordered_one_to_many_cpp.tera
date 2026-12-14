@@ -5,9 +5,13 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QSqlDriver>
+#include <stdexcept>
 
 namespace {{ s.global.application_pascal_name }}::Common::Database::JunctionTableOps
 {
+
+// A statement that fails throws: a read that fails is not an empty answer, and a write that fails
+// must fail the command, so that its transaction is rolled back rather than committed half done.
 QHash<int, QList<int>> UnorderedOneToMany::getRightIdsMany(QSqlDatabase &db, const QList<int> &leftIds,
                                                            const QString &junctionTableName)
 {
@@ -33,8 +37,8 @@ QHash<int, QList<int>> UnorderedOneToMany::getRightIdsMany(QSqlDatabase &db, con
     QSqlQuery query(db);
     if (!query.prepare(sql))
     {
-        qCritical() << "Failed to prepare getRightIdsMany query:" << query.lastError().text();
-        return result;
+        throw std::runtime_error(
+            QStringLiteral("Failed to prepare getRightIdsMany query: %1").arg(query.lastError().text()).toStdString());
     }
     for (int leftId : leftIds)
     {
@@ -43,8 +47,8 @@ QHash<int, QList<int>> UnorderedOneToMany::getRightIdsMany(QSqlDatabase &db, con
 
     if (!query.exec())
     {
-        qCritical() << "Failed to execute getRightIdsMany query:" << query.lastError().text();
-        return result;
+        throw std::runtime_error(
+            QStringLiteral("Failed to execute getRightIdsMany query: %1").arg(query.lastError().text()).toStdString());
     }
 
     while (query.next())
@@ -99,12 +103,8 @@ QHash<int, bool> UnorderedOneToMany::removeWithLeftIdsMany(QSqlDatabase &db, con
     QSqlQuery query(db);
     if (!query.prepare(sql))
     {
-        qCritical() << "Failed to prepare removeWithLeftIdsMany query:" << query.lastError().text();
-        for (int leftId : leftIds)
-        {
-            result[leftId] = false;
-        }
-        return result;
+        throw std::runtime_error(
+            QStringLiteral("Failed to prepare removeWithLeftIdsMany query: %1").arg(query.lastError().text()).toStdString());
     }
     for (int leftId : leftIds)
     {
@@ -115,7 +115,8 @@ QHash<int, bool> UnorderedOneToMany::removeWithLeftIdsMany(QSqlDatabase &db, con
 
     if (!success)
     {
-        qCritical() << "Failed to execute removeWithLeftIdsMany query:" << query.lastError().text();
+        throw std::runtime_error(
+            QStringLiteral("Failed to execute removeWithLeftIdsMany query: %1").arg(query.lastError().text()).toStdString());
     }
 
     // Initialize all results based on success
@@ -164,12 +165,8 @@ QHash<int, bool> UnorderedOneToMany::removeWithRightIdsMany(QSqlDatabase &db, co
     QSqlQuery query(db);
     if (!query.prepare(sql))
     {
-        qCritical() << "Failed to prepare removeWithRightIdsMany query:" << query.lastError().text();
-        for (int rightId : rightIds)
-        {
-            result[rightId] = false;
-        }
-        return result;
+        throw std::runtime_error(
+            QStringLiteral("Failed to prepare removeWithRightIdsMany query: %1").arg(query.lastError().text()).toStdString());
     }
     for (int rightId : rightIds)
     {
@@ -180,7 +177,8 @@ QHash<int, bool> UnorderedOneToMany::removeWithRightIdsMany(QSqlDatabase &db, co
 
     if (!success)
     {
-        qCritical() << "Failed to execute removeWithRightIdsMany query:" << query.lastError().text();
+        throw std::runtime_error(
+            QStringLiteral("Failed to execute removeWithRightIdsMany query: %1").arg(query.lastError().text()).toStdString());
     }
 
     // Initialize all results based on success
@@ -223,8 +221,8 @@ QHash<int, QList<int>> UnorderedOneToMany::upsertRightIdsMany(QSqlDatabase &db,
     QSqlQuery insertQuery(db);
     if (!insertQuery.prepare(QStringLiteral("INSERT INTO %1 (left_id, right_id) VALUES (?, ?)").arg(junctionTableName)))
     {
-        qCritical() << "Failed to prepare upsertRightIdsMany insert query:" << insertQuery.lastError().text();
-        return result;
+        throw std::runtime_error(
+            QStringLiteral("Failed to prepare upsertRightIdsMany insert query: %1").arg(insertQuery.lastError().text()).toStdString());
     }
 
     for (auto it = leftIdToRightIds.begin(); it != leftIdToRightIds.end(); ++it)
@@ -238,7 +236,8 @@ QHash<int, QList<int>> UnorderedOneToMany::upsertRightIdsMany(QSqlDatabase &db,
             insertQuery.addBindValue(rightId);
             if (!insertQuery.exec())
             {
-                qCritical() << "Failed to execute upsertRightIdsMany insert query:" << insertQuery.lastError().text();
+                throw std::runtime_error(
+                    QStringLiteral("Failed to execute upsertRightIdsMany insert query: %1").arg(insertQuery.lastError().text()).toStdString());
             }
         }
 
@@ -287,8 +286,8 @@ QMap<int, int> UnorderedOneToMany::getLeftIdMany(QSqlDatabase &db, const QString
     QSqlQuery query(db);
     if (!query.prepare(sql))
     {
-        qCritical() << "Failed to prepare getLeftIdMany query:" << query.lastError().text();
-        return result;
+        throw std::runtime_error(
+            QStringLiteral("Failed to prepare getLeftIdMany query: %1").arg(query.lastError().text()).toStdString());
     }
     for (int rightId : rightIds)
     {
@@ -297,8 +296,8 @@ QMap<int, int> UnorderedOneToMany::getLeftIdMany(QSqlDatabase &db, const QString
 
     if (!query.exec())
     {
-        qCritical() << "Failed to execute getLeftIdMany query:" << query.lastError().text();
-        return result;
+        throw std::runtime_error(
+            QStringLiteral("Failed to execute getLeftIdMany query: %1").arg(query.lastError().text()).toStdString());
     }
 
     while (query.next())
@@ -330,16 +329,16 @@ int UnorderedOneToMany::getRightIdsCount(QSqlDatabase &db, int leftId, const QSt
     QSqlQuery query(db);
     if (!query.prepare(sql))
     {
-        qCritical() << "Failed to prepare getRightIdsCount query:" << query.lastError().text();
-        return 0;
+        throw std::runtime_error(
+            QStringLiteral("Failed to prepare getRightIdsCount query: %1").arg(query.lastError().text()).toStdString());
     }
     query.addBindValue(leftId);
 
     int count = 0;
     if (!query.exec())
     {
-        qCritical() << "Failed to execute getRightIdsCount query:" << query.lastError().text();
-        return count;
+        throw std::runtime_error(
+            QStringLiteral("Failed to execute getRightIdsCount query: %1").arg(query.lastError().text()).toStdString());
     }
 
     if (query.next())
@@ -370,8 +369,8 @@ QList<int> UnorderedOneToMany::getRightIdsInRange(QSqlDatabase &db, int leftId, 
     QSqlQuery query(db);
     if (!query.prepare(sql))
     {
-        qCritical() << "Failed to prepare getRightIdsInRange query:" << query.lastError().text();
-        return result;
+        throw std::runtime_error(
+            QStringLiteral("Failed to prepare getRightIdsInRange query: %1").arg(query.lastError().text()).toStdString());
     }
     query.addBindValue(leftId);
     query.addBindValue(limit);
@@ -379,8 +378,8 @@ QList<int> UnorderedOneToMany::getRightIdsInRange(QSqlDatabase &db, int leftId, 
 
     if (!query.exec())
     {
-        qCritical() << "Failed to execute getRightIdsInRange query:" << query.lastError().text();
-        return result;
+        throw std::runtime_error(
+            QStringLiteral("Failed to execute getRightIdsInRange query: %1").arg(query.lastError().text()).toStdString());
     }
 
     while (query.next())

@@ -5,9 +5,13 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QSqlDriver>
+#include <stdexcept>
 
 namespace {{ s.global.application_pascal_name }}::Common::Database::JunctionTableOps
 {
+
+// A statement that fails throws: a read that fails is not an empty answer, and a write that fails
+// must fail the command, so that its transaction is rolled back rather than committed half done.
 
 QHash<int, std::optional<int>> OneToOne::getRightIdMany(QSqlDatabase &db, const QList<int> &leftIds,
                                                         const QString &junctionTableName)
@@ -34,8 +38,8 @@ QHash<int, std::optional<int>> OneToOne::getRightIdMany(QSqlDatabase &db, const 
     QSqlQuery query(db);
     if (!query.prepare(sql))
     {
-        qCritical() << "Failed to prepare getRightIdMany query:" << query.lastError().text();
-        return result;
+        throw std::runtime_error(
+            QStringLiteral("Failed to prepare getRightIdMany query: %1").arg(query.lastError().text()).toStdString());
     }
     for (int leftId : leftIds)
     {
@@ -44,8 +48,8 @@ QHash<int, std::optional<int>> OneToOne::getRightIdMany(QSqlDatabase &db, const 
 
     if (!query.exec())
     {
-        qCritical() << "Failed to execute getRightIdMany query:" << query.lastError().text();
-        return result;
+        throw std::runtime_error(
+            QStringLiteral("Failed to execute getRightIdMany query: %1").arg(query.lastError().text()).toStdString());
     }
 
     while (query.next())
@@ -89,12 +93,8 @@ QHash<int, bool> OneToOne::removeWithLeftIdMany(QSqlDatabase &db, const QList<in
     QSqlQuery query(db);
     if (!query.prepare(sql))
     {
-        qCritical() << "Failed to prepare removeWithLeftIdMany query:" << query.lastError().text();
-        for (int leftId : leftIds)
-        {
-            result[leftId] = false;
-        }
-        return result;
+        throw std::runtime_error(
+            QStringLiteral("Failed to prepare removeWithLeftIdMany query: %1").arg(query.lastError().text()).toStdString());
     }
     for (int leftId : leftIds)
     {
@@ -105,7 +105,8 @@ QHash<int, bool> OneToOne::removeWithLeftIdMany(QSqlDatabase &db, const QList<in
 
     if (!success)
     {
-        qCritical() << "Failed to execute removeWithLeftIdMany query:" << query.lastError().text();
+        throw std::runtime_error(
+            QStringLiteral("Failed to execute removeWithLeftIdMany query: %1").arg(query.lastError().text()).toStdString());
     }
 
     // Initialize all results based on success
@@ -154,12 +155,8 @@ QHash<int, bool> OneToOne::removeWithRightIdsMany(QSqlDatabase &db, const QList<
     QSqlQuery query(db);
     if (!query.prepare(sql))
     {
-        qCritical() << "Failed to prepare removeWithRightIdsMany query:" << query.lastError().text();
-        for (int rightId : rightIds)
-        {
-            result[rightId] = false;
-        }
-        return result;
+        throw std::runtime_error(
+            QStringLiteral("Failed to prepare removeWithRightIdsMany query: %1").arg(query.lastError().text()).toStdString());
     }
     for (int rightId : rightIds)
     {
@@ -170,7 +167,8 @@ QHash<int, bool> OneToOne::removeWithRightIdsMany(QSqlDatabase &db, const QList<
 
     if (!success)
     {
-        qCritical() << "Failed to execute removeWithRightIdsMany query:" << query.lastError().text();
+        throw std::runtime_error(
+            QStringLiteral("Failed to execute removeWithRightIdsMany query: %1").arg(query.lastError().text()).toStdString());
     }
 
     // Initialize all results based on success
@@ -208,15 +206,15 @@ QHash<int, QList<int>> OneToOne::upsertRightIdMany(QSqlDatabase &db, const QHash
     QSqlQuery updateQuery(db);
     if (!updateQuery.prepare(QStringLiteral("UPDATE %1 SET right_id = ? WHERE left_id = ?").arg(junctionTableName)))
     {
-        qCritical() << "Failed to prepare upsertRightIdMany update query:" << updateQuery.lastError().text();
-        return result;
+        throw std::runtime_error(
+            QStringLiteral("Failed to prepare upsertRightIdMany update query: %1").arg(updateQuery.lastError().text()).toStdString());
     }
 
     QSqlQuery insertQuery(db);
     if (!insertQuery.prepare(QStringLiteral("INSERT INTO %1 (left_id, right_id) VALUES (?, ?)").arg(junctionTableName)))
     {
-        qCritical() << "Failed to prepare upsertRightIdMany insert query:" << insertQuery.lastError().text();
-        return result;
+        throw std::runtime_error(
+            QStringLiteral("Failed to prepare upsertRightIdMany insert query: %1").arg(insertQuery.lastError().text()).toStdString());
     }
 
     // Process each left_id to right_id mapping
@@ -231,10 +229,11 @@ QHash<int, QList<int>> OneToOne::upsertRightIdMany(QSqlDatabase &db, const QHash
 
         if (!updateQuery.exec() || updateQuery.numRowsAffected() == 0)
         {
-            // If the update failed due to SQL error, log it
+            // An update that failed (rather than found no row) fails the command
             if (updateQuery.lastError().isValid())
             {
-                qCritical() << "Failed to execute upsertRightIdMany update query:" << updateQuery.lastError().text();
+                throw std::runtime_error(
+                    QStringLiteral("Failed to execute upsertRightIdMany update query: %1").arg(updateQuery.lastError().text()).toStdString());
             }
 
             // If no rows were affected, insert new record
@@ -242,7 +241,8 @@ QHash<int, QList<int>> OneToOne::upsertRightIdMany(QSqlDatabase &db, const QHash
             insertQuery.addBindValue(rightId);
             if (!insertQuery.exec())
             {
-                qCritical() << "Failed to execute upsertRightIdMany insert query:" << insertQuery.lastError().text();
+                throw std::runtime_error(
+                    QStringLiteral("Failed to execute upsertRightIdMany insert query: %1").arg(insertQuery.lastError().text()).toStdString());
             }
         }
 
@@ -315,8 +315,8 @@ QHash<int, int> OneToOne::getLeftIdMany(QSqlDatabase &db, const QString &junctio
     QSqlQuery query(db);
     if (!query.prepare(sql))
     {
-        qCritical() << "Failed to prepare getLeftIdMany query:" << query.lastError().text();
-        return result;
+        throw std::runtime_error(
+            QStringLiteral("Failed to prepare getLeftIdMany query: %1").arg(query.lastError().text()).toStdString());
     }
     for (int rightId : rightIds)
     {
@@ -325,8 +325,8 @@ QHash<int, int> OneToOne::getLeftIdMany(QSqlDatabase &db, const QString &junctio
 
     if (!query.exec())
     {
-        qCritical() << "Failed to execute getLeftIdMany query:" << query.lastError().text();
-        return result;
+        throw std::runtime_error(
+            QStringLiteral("Failed to execute getLeftIdMany query: %1").arg(query.lastError().text()).toStdString());
     }
 
     while (query.next())
@@ -358,16 +358,16 @@ int OneToOne::getRightIdCount(QSqlDatabase &db, int leftId, const QString &junct
     QSqlQuery query(db);
     if (!query.prepare(sql))
     {
-        qCritical() << "Failed to prepare getRightIdCount query:" << query.lastError().text();
-        return 0;
+        throw std::runtime_error(
+            QStringLiteral("Failed to prepare getRightIdCount query: %1").arg(query.lastError().text()).toStdString());
     }
     query.addBindValue(leftId);
 
     int count = 0;
     if (!query.exec())
     {
-        qCritical() << "Failed to execute getRightIdCount query:" << query.lastError().text();
-        return count;
+        throw std::runtime_error(
+            QStringLiteral("Failed to execute getRightIdCount query: %1").arg(query.lastError().text()).toStdString());
     }
 
     if (query.next())
@@ -409,15 +409,15 @@ QList<int> OneToOne::getRightIdInRange(QSqlDatabase &db, int leftId, const QStri
     QSqlQuery query(db);
     if (!query.prepare(sql))
     {
-        qCritical() << "Failed to prepare getRightIdInRange query:" << query.lastError().text();
-        return {};
+        throw std::runtime_error(
+            QStringLiteral("Failed to prepare getRightIdInRange query: %1").arg(query.lastError().text()).toStdString());
     }
     query.addBindValue(leftId);
 
     if (!query.exec())
     {
-        qCritical() << "Failed to execute getRightIdInRange query:" << query.lastError().text();
-        return {};
+        throw std::runtime_error(
+            QStringLiteral("Failed to execute getRightIdInRange query: %1").arg(query.lastError().text()).toStdString());
     }
 
     if (query.next())
@@ -449,15 +449,15 @@ bool OneToOne::validateUniqueLeftId(QSqlDatabase &db, int leftId, int rightId, c
     QSqlQuery query(db);
     if (!query.prepare(sql))
     {
-        qCritical() << "Failed to prepare validateUniqueLeftId query:" << query.lastError().text();
-        return false;
+        throw std::runtime_error(
+            QStringLiteral("Failed to prepare validateUniqueLeftId query: %1").arg(query.lastError().text()).toStdString());
     }
     query.addBindValue(leftId);
 
     if (!query.exec())
     {
-        qCritical() << "Failed to execute validateUniqueLeftId query:" << query.lastError().text();
-        return false;
+        throw std::runtime_error(
+            QStringLiteral("Failed to execute validateUniqueLeftId query: %1").arg(query.lastError().text()).toStdString());
     }
 
     if (query.next())
@@ -482,15 +482,15 @@ bool OneToOne::validateUniqueRightId(QSqlDatabase &db, int leftId, int rightId, 
     QSqlQuery query(db);
     if (!query.prepare(sql))
     {
-        qCritical() << "Failed to prepare validateUniqueRightId query:" << query.lastError().text();
-        return false;
+        throw std::runtime_error(
+            QStringLiteral("Failed to prepare validateUniqueRightId query: %1").arg(query.lastError().text()).toStdString());
     }
     query.addBindValue(rightId);
 
     if (!query.exec())
     {
-        qCritical() << "Failed to execute validateUniqueRightId query:" << query.lastError().text();
-        return false;
+        throw std::runtime_error(
+            QStringLiteral("Failed to execute validateUniqueRightId query: %1").arg(query.lastError().text()).toStdString());
     }
 
     if (query.next())
