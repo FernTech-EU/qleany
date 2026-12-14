@@ -107,7 +107,7 @@ class Single{{ ent.pascal_name }} : public QObject
     bool m_dirty = false;
     bool m_isRefreshing = false;
     {%- for f in ent.fields %}
-    {{ f.cpp_qt_type }} m_{{ f.camel_name }};
+    {{ f.cpp_qt_type }} m_{{ f.camel_name }}{};
     {%- endfor %}
 
     QPointer<Common::DirectAccess::EventRegistry> m_eventRegistry;

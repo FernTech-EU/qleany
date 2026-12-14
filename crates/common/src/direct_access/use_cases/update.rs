@@ -58,7 +58,7 @@ pub struct UndoableUpdateUseCase<F: WriteUoWFactory> {
 
 impl<F: WriteUoWFactory> UndoableUpdateUseCase<F>
 where
-    F::Entity: PartialEq,
+    F::Entity: crate::types::SameValues,
 {
     pub fn new(uow_factory: F) -> Self {
         UndoableUpdateUseCase {
@@ -112,10 +112,17 @@ where
     }
 }
 
-/// The rows of `old` that `updated` holds with other values: what an update changed.
-fn changed_rows<E: HasId + PartialEq>(old: Vec<E>, updated: &[E]) -> Vec<E> {
+/// The rows of `old` that `updated` holds with other values: what an update changed. Compared
+/// with [`SameValues`](crate::types::SameValues), not `PartialEq`: a NaN rewritten is no change,
+/// and a zero whose sign flipped is one.
+fn changed_rows<E: HasId + crate::types::SameValues>(old: Vec<E>, updated: &[E]) -> Vec<E> {
     old.into_iter()
-        .filter(|before| updated.iter().find(|after| after.id() == before.id()) != Some(before))
+        .filter(|before| {
+            !updated
+                .iter()
+                .find(|after| after.id() == before.id())
+                .is_some_and(|after| after.same_values(before))
+        })
         .collect()
 }
 
@@ -228,7 +235,7 @@ pub struct UndoableUpdateWithRelationshipsUseCase<F: WriteUoWFactory> {
 
 impl<F: WriteUoWFactory> UndoableUpdateWithRelationshipsUseCase<F>
 where
-    F::Entity: PartialEq,
+    F::Entity: crate::types::SameValues,
 {
     pub fn new(uow_factory: F) -> Self {
         UndoableUpdateWithRelationshipsUseCase {

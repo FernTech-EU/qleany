@@ -4,6 +4,7 @@
 #include "single_{{ ent.snake_name }}.h"
 
 #include "service_locator.h"
+#include "direct_access/operators.h"
 
 namespace {{ s.global.application_pascal_name }}::DirectAccess::{{ ent.pascal_name }}
 {
@@ -201,7 +202,8 @@ void Single{{ ent.pascal_name }}::setId(int id)
 }
 void Single{{ ent.pascal_name }}::set{{ f.pascal_name }}(const {{ f.cpp_qt_type }} &{{ f.camel_name }})
 {
-    if (m_{{ f.camel_name }} != {{ f.camel_name }})
+    // Compared as values: a NaN set again is no change, a sign flip of a zero is one
+    if (!{{ s.global.application_pascal_name }}::Common::DirectAccess::sameValue(m_{{ f.camel_name }}, {{ f.camel_name }}))
     {
         m_{{ f.camel_name }} = {{ f.camel_name }};
         if (!m_isRefreshing)

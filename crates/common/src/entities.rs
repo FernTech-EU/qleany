@@ -21,6 +21,16 @@ impl HasId for Root {
     }
 }
 
+impl crate::types::SameValues for Root {
+    fn same_values(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.created_at == other.created_at
+            && self.updated_at == other.updated_at
+            && self.workspace == other.workspace
+            && self.system == other.system
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Workspace {
     pub id: EntityId,
@@ -41,6 +51,19 @@ impl HasId for Workspace {
     }
 }
 
+impl crate::types::SameValues for Workspace {
+    fn same_values(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.created_at == other.created_at
+            && self.updated_at == other.updated_at
+            && self.manifest_absolute_path == other.manifest_absolute_path
+            && self.global == other.global
+            && self.entities == other.entities
+            && self.features == other.features
+            && self.user_interface == other.user_interface
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct System {
     pub id: EntityId,
@@ -55,6 +78,16 @@ pub struct System {
 impl HasId for System {
     fn id(&self) -> EntityId {
         self.id
+    }
+}
+
+impl crate::types::SameValues for System {
+    fn same_values(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.created_at == other.created_at
+            && self.updated_at == other.updated_at
+            && self.version == other.version
+            && self.files == other.files
     }
 }
 
@@ -81,6 +114,22 @@ impl HasId for Entity {
     }
 }
 
+impl crate::types::SameValues for Entity {
+    fn same_values(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.created_at == other.created_at
+            && self.updated_at == other.updated_at
+            && self.name == other.name
+            && self.inherits_from == other.inherits_from
+            && self.only_for_heritage == other.only_for_heritage
+            && self.fields == other.fields
+            && self.relationships == other.relationships
+            && self.single_model == other.single_model
+            && self.undoable == other.undoable
+            && self.transient == other.transient
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Field {
     pub id: EntityId,
@@ -104,6 +153,25 @@ pub struct Field {
 impl HasId for Field {
     fn id(&self) -> EntityId {
         self.id
+    }
+}
+
+impl crate::types::SameValues for Field {
+    fn same_values(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.created_at == other.created_at
+            && self.updated_at == other.updated_at
+            && self.name == other.name
+            && self.field_type == other.field_type
+            && self.entity == other.entity
+            && self.relationship == other.relationship
+            && self.optional == other.optional
+            && self.is_list == other.is_list
+            && self.strong == other.strong
+            && self.list_model == other.list_model
+            && self.list_model_displayed_field == other.list_model_displayed_field
+            && self.enum_name == other.enum_name
+            && self.enum_values == other.enum_values
     }
 }
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
@@ -146,6 +214,16 @@ impl HasId for Feature {
     }
 }
 
+impl crate::types::SameValues for Feature {
+    fn same_values(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.created_at == other.created_at
+            && self.updated_at == other.updated_at
+            && self.name == other.name
+            && self.use_cases == other.use_cases
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct File {
     pub id: EntityId,
@@ -172,6 +250,28 @@ pub struct File {
 impl HasId for File {
     fn id(&self) -> EntityId {
         self.id
+    }
+}
+
+impl crate::types::SameValues for File {
+    fn same_values(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.created_at == other.created_at
+            && self.updated_at == other.updated_at
+            && self.name == other.name
+            && self.relative_path == other.relative_path
+            && self.group == other.group
+            && self.template_name == other.template_name
+            && self.generated_code == other.generated_code
+            && self.status == other.status
+            && self.nature == other.nature
+            && self.feature == other.feature
+            && self.all_features == other.all_features
+            && self.entity == other.entity
+            && self.all_entities == other.all_entities
+            && self.use_case == other.use_case
+            && self.all_use_cases == other.all_use_cases
+            && self.field == other.field
     }
 }
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
@@ -212,6 +312,21 @@ impl HasId for UseCase {
     }
 }
 
+impl crate::types::SameValues for UseCase {
+    fn same_values(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.created_at == other.created_at
+            && self.updated_at == other.updated_at
+            && self.name == other.name
+            && self.entities == other.entities
+            && self.undoable == other.undoable
+            && self.read_only == other.read_only
+            && self.long_operation == other.long_operation
+            && self.dto_in == other.dto_in
+            && self.dto_out == other.dto_out
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Dto {
     pub id: EntityId,
@@ -226,6 +341,16 @@ pub struct Dto {
 impl HasId for Dto {
     fn id(&self) -> EntityId {
         self.id
+    }
+}
+
+impl crate::types::SameValues for Dto {
+    fn same_values(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.created_at == other.created_at
+            && self.updated_at == other.updated_at
+            && self.name == other.name
+            && self.fields == other.fields
     }
 }
 
@@ -247,6 +372,20 @@ pub struct DtoField {
 impl HasId for DtoField {
     fn id(&self) -> EntityId {
         self.id
+    }
+}
+
+impl crate::types::SameValues for DtoField {
+    fn same_values(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.created_at == other.created_at
+            && self.updated_at == other.updated_at
+            && self.name == other.name
+            && self.field_type == other.field_type
+            && self.optional == other.optional
+            && self.is_list == other.is_list
+            && self.enum_name == other.enum_name
+            && self.enum_values == other.enum_values
     }
 }
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
@@ -282,6 +421,19 @@ impl HasId for Global {
     }
 }
 
+impl crate::types::SameValues for Global {
+    fn same_values(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.created_at == other.created_at
+            && self.updated_at == other.updated_at
+            && self.language == other.language
+            && self.application_name == other.application_name
+            && self.organisation_name == other.organisation_name
+            && self.organisation_domain == other.organisation_domain
+            && self.prefix_path == other.prefix_path
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Relationship {
     pub id: EntityId,
@@ -302,6 +454,22 @@ pub struct Relationship {
 impl HasId for Relationship {
     fn id(&self) -> EntityId {
         self.id
+    }
+}
+
+impl crate::types::SameValues for Relationship {
+    fn same_values(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.created_at == other.created_at
+            && self.updated_at == other.updated_at
+            && self.left_entity == other.left_entity
+            && self.right_entity == other.right_entity
+            && self.field_name == other.field_name
+            && self.relationship_type == other.relationship_type
+            && self.strength == other.strength
+            && self.direction == other.direction
+            && self.cardinality == other.cardinality
+            && self.order == other.order
     }
 }
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
@@ -359,5 +527,20 @@ pub struct UserInterface {
 impl HasId for UserInterface {
     fn id(&self) -> EntityId {
         self.id
+    }
+}
+
+impl crate::types::SameValues for UserInterface {
+    fn same_values(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.created_at == other.created_at
+            && self.updated_at == other.updated_at
+            && self.rust_cli == other.rust_cli
+            && self.rust_slint == other.rust_slint
+            && self.rust_teksilo == other.rust_teksilo
+            && self.cpp_qt_qtwidgets == other.cpp_qt_qtwidgets
+            && self.cpp_qt_qtquick == other.cpp_qt_qtquick
+            && self.rust_ios == other.rust_ios
+            && self.rust_android == other.rust_android
     }
 }

@@ -43,6 +43,9 @@
 #include "system/system_controller.h"
 #include "project_settings/dtos.h"
 #include "project_settings/project_settings_controller.h"
+#include "task/models/single_task.h"
+#include <cmath>
+#include <limits>
 
 using namespace Qt::StringLiterals;
 namespace DA = FullCppQtApp::DirectAccess;
@@ -158,6 +161,9 @@ class TestUndoRedo : public QObject
 
     // The savepoint helpers refuse what they cannot do
     void testSavepointHelpersRefuseWhatTheyCannotDo();
+
+    // A float is the same value when its bits are
+    void testSingleEntityTellsSignedZerosApartAndNaNsNot();
 
   private:
     // Scaffold: Root → Workspace → Project (ready for tasks/tags)
@@ -2260,6 +2266,24 @@ void TestUndoRedo::testSavepointHelpersRefuseWhatTheyCannotDo()
     sub.rollbackToSavepoint();
     sub.releaseSavepoint();
     QVERIFY(sub.commit());
+}
+
+// `m_weight != weight` held that a NaN differs from itself and that -0.0 equals 0.0: setting the
+// same NaN again announced a change and dirtied the model, and a sign flip of a zero was dropped.
+void TestUndoRedo::testSingleEntityTellsSignedZerosApartAndNaNsNot()
+{
+    DA::Task::SingleTask single;
+    single.setWeight(0.0f);
+    QSignalSpy changed(&single, &DA::Task::SingleTask::weightChanged);
+    single.setWeight(0.0f);
+    QCOMPARE(changed.count(), 0);
+    single.setWeight(-0.0f);
+    QCOMPARE(changed.count(), 1);
+    QVERIFY(std::signbit(single.weight()));
+    single.setWeight(std::numeric_limits<float>::quiet_NaN());
+    QCOMPARE(changed.count(), 2);
+    single.setWeight(std::numeric_limits<float>::quiet_NaN());
+    QCOMPARE(changed.count(), 2);
 }
 
 QTEST_MAIN(TestUndoRedo)

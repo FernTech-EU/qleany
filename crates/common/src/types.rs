@@ -6,3 +6,17 @@ pub type EntityId = u64;
 pub trait HasId {
     fn id(&self) -> EntityId;
 }
+
+/// Whether two rows hold the same values: what a write compares to tell "changed" from "left as
+/// it was". The derived `PartialEq` cannot say it for a float, since it holds that a NaN differs
+/// from itself and that -0.0 equals 0.0: a rewrite of a NaN would count as a change, and a sign
+/// flip of a zero as none. Every generated entity implements this, comparing its floats with
+/// [`same_f64`] and its other fields with `==`.
+pub trait SameValues {
+    fn same_values(&self, other: &Self) -> bool;
+}
+
+/// Whether two floats are the same value: the same bits, every NaN being the same value.
+pub fn same_f64(a: f64, b: f64) -> bool {
+    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+}

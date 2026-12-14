@@ -11,7 +11,7 @@ use frontend::EntityId;
 
 /// One row: the target's id plus each of its scalar fields.
 ///
-/// `PartialEq` powers the divergence check in `refresh_for`; `Clone` is what
+/// `same_values` powers the divergence check in `refresh_for`; `Clone` is what
 /// `ListModel::with_item` hands back.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FeatureUseCasesRow {
@@ -22,6 +22,28 @@ pub struct FeatureUseCasesRow {
     pub undoable: bool,
     pub read_only: bool,
     pub long_operation: bool,
+}
+
+impl frontend::common::types::SameValues for FeatureUseCasesRow {
+    /// Whether the row shows the same values. Not `PartialEq`: a row holding a NaN would never
+    /// equal itself, and every refresh would bump `version`, rebuilding a view that refreshes the
+    /// model in its own `build` at frame rate; and a zero whose sign flipped would be no change.
+    fn same_values(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.created_at == other.created_at
+            && self.updated_at == other.updated_at
+            && self.name == other.name
+            && self.undoable == other.undoable
+            && self.read_only == other.read_only
+            && self.long_operation == other.long_operation
+    }
+}
+
+/// Whether two lists of rows show the same values, row by row.
+#[cfg_attr(feature = "mocks", allow(dead_code))]
+fn same_rows(a: &[FeatureUseCasesRow], b: &[FeatureUseCasesRow]) -> bool {
+    use frontend::common::types::SameValues;
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_values(y))
 }
 
 impl FeatureUseCasesRow {
@@ -189,7 +211,7 @@ mod imp {
             // from its own `build` and binds `version` at rebuild level -- so an
             // unconditional bump is a write made by `build` itself: build ->
             // dirty -> rebuild -> build -> bump, forever, at frame rate.
-            let changed = self.rows() != rows;
+            let changed = !super::same_rows(&self.rows(), &rows);
 
             // Keyed, not `replace_all`: a `Reset` clears a positional selection,
             // while keyed reconciliation keeps the selection and any focused

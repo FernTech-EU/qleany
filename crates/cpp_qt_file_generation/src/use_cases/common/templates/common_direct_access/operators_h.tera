@@ -2,9 +2,52 @@
 #pragma once
 #include <QList>
 #include <QVariant>
+#include <cmath>
+#include <optional>
 
 namespace {{ s.global.application_pascal_name }}::Common::DirectAccess
 {
+
+// Whether two values are the same, as a model tells "changed" from "left as it was". `==` holds
+// that a NaN differs from itself and that -0.0 equals 0.0: setting the same NaN again would count
+// as a change, and a sign flip of a zero as none. A float is the same value as another when both
+// are NaN, or when they are equal with the same sign.
+inline bool sameFloat(double a, double b)
+{
+    return (std::isnan(a) && std::isnan(b)) || (a == b && std::signbit(a) == std::signbit(b));
+}
+
+template <typename T> inline bool sameValue(const T &a, const T &b)
+{
+    return a == b;
+}
+
+inline bool sameValue(const float &a, const float &b)
+{
+    return sameFloat(a, b);
+}
+
+inline bool sameValue(const double &a, const double &b)
+{
+    return sameFloat(a, b);
+}
+
+inline bool sameValue(const std::optional<float> &a, const std::optional<float> &b)
+{
+    return a.has_value() == b.has_value() && (!a.has_value() || sameFloat(*a, *b));
+}
+
+inline bool sameValue(const QList<float> &a, const QList<float> &b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (qsizetype i = 0; i < a.size(); ++i)
+    {
+        if (!sameFloat(a.at(i), b.at(i)))
+            return false;
+    }
+    return true;
+}
 
 // For std::optional<int> and QVariant
 
@@ -183,7 +226,7 @@ inline bool operator==(const std::optional<float> & lhs, const QVariant & rhs) {
     if (!lhs.has_value()) {
         return true; // Both are null/invalid
     }
-    return lhs.value() == rhs.toFloat();
+    return sameFloat(lhs.value(), rhs.toFloat());
 }
 
 inline bool operator!=(const std::optional<float> & lhs, const QVariant & rhs) {
@@ -203,7 +246,7 @@ inline QVariant toVariant(const std::optional<float> &opt) {
 inline bool operator==(const QList<float> & lhs, const QList<QVariant> & rhs) {
     if (lhs.size() != rhs.size()) return false;
     for (int i = 0; i < lhs.size(); ++i) {
-        if (lhs[i] != rhs[i].toFloat()) return false;
+        if (!sameFloat(lhs[i], rhs[i].toFloat())) return false;
     }
     return true;
 }

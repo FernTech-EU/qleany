@@ -29,7 +29,7 @@ use frontend::common::entities::{{ f.inner.enum_name }};
 
 /// One row: the target's id plus each of its scalar fields.
 ///
-/// `PartialEq` powers the divergence check in `refresh_for`; `Clone` is what
+/// `same_values` powers the divergence check in `refresh_for`; `Clone` is what
 /// `ListModel::with_item` hands back.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct {{ ent.pascal_name }}{{ lf.pascal_name }}Row {
@@ -37,6 +37,64 @@ pub struct {{ ent.pascal_name }}{{ lf.pascal_name }}Row {
     {%- for f in target.normal_fields %}
     pub {{ f.snake_name }}: {{ f.rust_type }},
     {%- endfor %}
+}
+
+impl frontend::common::types::SameValues for {{ ent.pascal_name }}{{ lf.pascal_name }}Row {
+    /// Whether the row shows the same values. Not `PartialEq`: a row holding a NaN would never
+    /// equal itself, and every refresh would bump `version`, rebuilding a view that refreshes the
+    /// model in its own `build` at frame rate; and a zero whose sign flipped would be no change.
+    fn same_values(&self, other: &Self) -> bool {
+        self.id == other.id
+        {%- for f in target.normal_fields %}
+        {%- if f.inner.field_type == "Float" %}
+            {%- if f.is_list %}
+            && self.{{ f.snake_name }}.len() == other.{{ f.snake_name }}.len()
+            && self.{{ f.snake_name }}.iter().zip(&other.{{ f.snake_name }}).all(|(a, b)| frontend::common::types::same_f64(*a, *b))
+            {%- elif f.optional %}
+            && match (self.{{ f.snake_name }}, other.{{ f.snake_name }}) {
+                (Some(a), Some(b)) => frontend::common::types::same_f64(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+            {%- else %}
+            && frontend::common::types::same_f64(self.{{ f.snake_name }}, other.{{ f.snake_name }})
+            {%- endif %}
+        {%- elif f.inner.field_type == "Enum" and f.enum_needs_float %}
+            // A float inside an enum: compared by its `Debug` text, which tells NaN and -0.0
+            // apart as `same_f64` does
+            && format!("{:?}", self.{{ f.snake_name }}) == format!("{:?}", other.{{ f.snake_name }})
+        {%- else %}
+            && self.{{ f.snake_name }} == other.{{ f.snake_name }}
+        {%- endif %}
+        {%- endfor %}
+    }
+}
+
+{%- set_global float_field = false %}
+{%- for f in target.normal_fields %}
+{%- if not float_field and f.inner.field_type == "Float" and not f.is_list and not f.optional %}{% set_global float_field = f %}{% endif %}
+{%- endfor %}
+{%- if float_field %}
+
+#[cfg(test)]
+mod same_rows_tests {
+    use super::*;
+
+    #[test]
+    fn a_nan_is_the_same_value_and_a_signed_zero_is_not() {
+        let row = |{{ float_field.snake_name }}: f64| {{ ent.pascal_name }}{{ lf.pascal_name }}Row { {{ float_field.snake_name }}, ..Default::default() };
+        assert!(same_rows(&[row(f64::NAN)], &[row(f64::NAN)]), "a refresh of a NaN row is no change");
+        assert!(!same_rows(&[row(0.0)], &[row(-0.0)]), "a sign flip is a change");
+        assert!(same_rows(&[row(1.5)], &[row(1.5)]));
+    }
+}
+{%- endif %}
+
+/// Whether two lists of rows show the same values, row by row.
+#[cfg_attr(feature = "mocks", allow(dead_code))]
+fn same_rows(a: &[{{ ent.pascal_name }}{{ lf.pascal_name }}Row], b: &[{{ ent.pascal_name }}{{ lf.pascal_name }}Row]) -> bool {
+    use frontend::common::types::SameValues;
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_values(y))
 }
 
 impl {{ ent.pascal_name }}{{ lf.pascal_name }}Row {
@@ -222,7 +280,7 @@ mod imp {
             // from its own `build` and binds `version` at rebuild level -- so an
             // unconditional bump is a write made by `build` itself: build ->
             // dirty -> rebuild -> build -> bump, forever, at frame rate.
-            let changed = self.rows() != rows;
+            let changed = !super::same_rows(&self.rows(), &rows);
 
             // Keyed, not `replace_all`: a `Reset` clears a positional selection,
             // while keyed reconciliation keeps the selection and any focused

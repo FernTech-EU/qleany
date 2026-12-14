@@ -11,7 +11,7 @@ fn setup() -> (TestContext, helpers::Scaffold) {
     (ctx, scaffold)
 }
 
-fn set_tags(ctx: &mut TestContext, stack: Option<u64>, task: u64, tags: &[u64]) {
+pub(crate) fn set_tags(ctx: &mut TestContext, stack: Option<u64>, task: u64, tags: &[u64]) {
     task_controller::set_relationship(
         &ctx.db,
         &ctx.hub,
@@ -59,14 +59,25 @@ fn test_an_update_that_changed_nothing_has_nothing_to_undo() {
     let same = task_controller::get(&ctx.db, &task).unwrap().unwrap();
 
     task_controller::update(&ctx.db, &ctx.hub, &mut ctx.undo, None, &same.clone().into()).unwrap();
-    task_controller::update_with_relationships(&ctx.db, &ctx.hub, &mut ctx.undo, None, &same).unwrap();
+    task_controller::update_with_relationships(&ctx.db, &ctx.hub, &mut ctx.undo, None, &same)
+        .unwrap();
     assert!(!ctx.undo.can_undo(None), "nothing changed, nothing to undo");
 
     let mut renamed = same.clone();
     renamed.title = "X".into();
-    task_controller::update(&ctx.db, &ctx.hub, &mut ctx.undo, Some(other), &renamed.into()).unwrap();
+    task_controller::update(
+        &ctx.db,
+        &ctx.hub,
+        &mut ctx.undo,
+        Some(other),
+        &renamed.into(),
+    )
+    .unwrap();
     ctx.undo.undo(None).unwrap();
-    assert_eq!(task_controller::get(&ctx.db, &task).unwrap().unwrap().title, "X");
+    assert_eq!(
+        task_controller::get(&ctx.db, &task).unwrap().unwrap().title,
+        "X"
+    );
 }
 
 /// An update of several rows of which one changed records that one alone:
@@ -92,9 +103,139 @@ fn test_an_update_undoes_only_the_rows_it_changed() {
     .unwrap();
     let mut row1_other = row1.clone();
     row1_other.title = "T1 elsewhere".into();
-    task_controller::update(&ctx.db, &ctx.hub, &mut ctx.undo, Some(other), &row1_other.into()).unwrap();
+    task_controller::update(
+        &ctx.db,
+        &ctx.hub,
+        &mut ctx.undo,
+        Some(other),
+        &row1_other.into(),
+    )
+    .unwrap();
     ctx.undo.undo(None).unwrap();
 
-    assert_eq!(task_controller::get(&ctx.db, &t1).unwrap().unwrap().title, "T1 elsewhere");
-    assert_eq!(task_controller::get(&ctx.db, &t2).unwrap().unwrap().title, "T2");
+    assert_eq!(
+        task_controller::get(&ctx.db, &t1).unwrap().unwrap().title,
+        "T1 elsewhere"
+    );
+    assert_eq!(
+        task_controller::get(&ctx.db, &t2).unwrap().unwrap().title,
+        "T2"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A float is the same value when its bits are
+// ---------------------------------------------------------------------------
+//
+// The derived `PartialEq` says a NaN differs from itself and -0.0 equals 0.0.
+// Telling "changed" from "left as it was" by it recorded a rewrite of a NaN
+// (whose undo wrote the NaN back over a later write), and lost a sign flip.
+
+fn set_weight(ctx: &mut TestContext, stack: Option<u64>, task: u64, weight: f64) {
+    let mut row = task_controller::get(&ctx.db, &task).unwrap().unwrap();
+    row.weight = weight;
+    task_controller::update(&ctx.db, &ctx.hub, &mut ctx.undo, stack, &row.into()).unwrap();
+}
+
+fn weight(ctx: &TestContext, task: u64) -> f64 {
+    task_controller::get(&ctx.db, &task)
+        .unwrap()
+        .unwrap()
+        .weight
+}
+
+#[test]
+fn test_rewriting_a_nan_is_no_change() {
+    let (mut ctx, s) = setup();
+    let other = ctx.undo.create_new_stack();
+    let task = helpers::create_task(&mut ctx, s.project_id, "T");
+    set_weight(&mut ctx, None, task, f64::NAN);
+    ctx.undo.clear_all_stacks();
+
+    set_weight(&mut ctx, None, task, f64::NAN);
+    assert!(
+        !ctx.undo.can_undo(None),
+        "a NaN written over a NaN changed nothing"
+    );
+    let same = task_controller::get(&ctx.db, &task).unwrap().unwrap();
+    task_controller::update_with_relationships(&ctx.db, &ctx.hub, &mut ctx.undo, None, &same)
+        .unwrap();
+    assert!(!ctx.undo.can_undo(None));
+
+    set_weight(&mut ctx, Some(other), task, 12.0);
+    ctx.undo.undo(None).unwrap();
+    assert_eq!(weight(&ctx, task), 12.0);
+}
+
+#[test]
+fn test_a_sign_flip_of_zero_is_a_change() {
+    let (mut ctx, s) = setup();
+    let task = helpers::create_task(&mut ctx, s.project_id, "T");
+    set_weight(&mut ctx, None, task, 0.0);
+    ctx.undo.clear_all_stacks();
+
+    set_weight(&mut ctx, None, task, -0.0);
+    assert!(ctx.undo.can_undo(None), "-0.0 is not 0.0");
+    assert!(weight(&ctx, task).is_sign_negative());
+    ctx.undo.undo(None).unwrap();
+    assert!(weight(&ctx, task).is_sign_positive());
+    ctx.undo.redo(None).unwrap();
+    assert!(weight(&ctx, task).is_sign_negative());
+}
+
+/// The same inside a list of floats.
+#[test]
+fn test_floats_in_a_list_compare_by_their_bits() {
+    let (mut ctx, s) = setup();
+    let project = |ctx: &TestContext| {
+        project_controller::get(&ctx.db, &s.project_id)
+            .unwrap()
+            .unwrap()
+    };
+    let mut row = project(&ctx);
+    row.scores = vec![f64::NAN, 0.0];
+    project_controller::update(&ctx.db, &ctx.hub, &mut ctx.undo, None, &row.into()).unwrap();
+    ctx.undo.clear_all_stacks();
+
+    let same = project(&ctx);
+    project_controller::update(&ctx.db, &ctx.hub, &mut ctx.undo, None, &same.into()).unwrap();
+    assert!(!ctx.undo.can_undo(None));
+    let mut flipped = project(&ctx);
+    flipped.scores = vec![f64::NAN, -0.0];
+    project_controller::update(&ctx.db, &ctx.hub, &mut ctx.undo, None, &flipped.into()).unwrap();
+    assert!(ctx.undo.can_undo(None));
+}
+
+/// An update that changed a relationship and flipped the sign of a float is
+/// announced as a change of the row, not as a change of the relationship alone:
+/// a listener that refreshes only the relationship would keep the old sign.
+#[test]
+fn test_a_sign_flip_is_announced_with_the_relationship_it_came_with() {
+    let (mut ctx, s) = setup();
+    let task = helpers::create_task(&mut ctx, s.project_id, "T");
+    let tag = helpers::create_tag(&mut ctx, s.workspace_id, "t", "#111");
+    set_weight(&mut ctx, None, task, 0.0);
+    let rx = ctx.hub.subscribe_receiver();
+    // What the writes before sent is not what this test reads.
+    let _ = rx.try_iter().count();
+    let mut row = task_controller::get(&ctx.db, &task).unwrap().unwrap();
+    row.weight = -0.0;
+    row.tags = vec![tag];
+    task_controller::update_with_relationships(&ctx.db, &ctx.hub, &mut ctx.undo, None, &row)
+        .unwrap();
+    let updates: Vec<Option<String>> = rx
+        .try_iter()
+        .filter(|e| {
+            e.origin
+                == common::event::Origin::DirectAccess(common::event::DirectAccessEntity::Task(
+                    common::event::EntityEvent::Updated,
+                ))
+        })
+        .map(|e| e.data)
+        .collect();
+    assert_eq!(
+        updates,
+        vec![None],
+        "one plain Updated for a row whose own field changed"
+    );
 }

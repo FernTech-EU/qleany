@@ -223,7 +223,12 @@ bool {{ ent.pascal_name }}{{ field.pascal_name }}ListModel::setData(const QModel
 
 
     case {{ f.pascal_name }}Role:
+        {%- if f.cpp_qt_type == "float" %}
+        // Compared as values: a NaN set again is no change, a sign flip of a zero is one
+        if (!{{ s.global.application_pascal_name }}::Common::DirectAccess::sameValue({{ target_ent.camel_name }}.{{ f.camel_name }}, {{ value_str_eq }}))
+        {%- else %}
         if ({{ target_ent.camel_name }}.{{ f.camel_name }} != {{ value_str_eq }})
+        {%- endif %}
         {
             {{ target_ent.camel_name }}.{{ f.camel_name }} = {{ value_str_copy }};
             changed = true;

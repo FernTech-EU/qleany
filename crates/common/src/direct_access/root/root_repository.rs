@@ -324,7 +324,9 @@ impl<'a> RootRepository<'a> {
             ));
             same_row.system = updated.system;
         }
-        if same_row != *updated {
+        // Compared as values: a zero whose sign flipped is a change of the row, which a listener
+        // of the relationship alone would miss
+        if !crate::types::SameValues::same_values(&same_row, updated) {
             changed.clear();
         }
         changed
