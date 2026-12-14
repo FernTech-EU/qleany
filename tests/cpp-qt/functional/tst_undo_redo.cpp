@@ -142,6 +142,8 @@ class TestUndoRedo : public QObject
     void testUndoRemoveFailsWhenAJunctionRowCannotBeWritten();
     void testUndoRemoveFailsWhenThePlaceCannotBeRead();
     void testOrderedListWriteFailsWhenItsTableCannotBeWritten();
+    void testCreateFailsWhenItsTableCannotBeWritten();
+    void testUpdateFailsWhenItsTableCannotBeRead();
 
   private:
     // Scaffold: Root → Workspace → Project (ready for tasks/tags)
@@ -2028,6 +2030,54 @@ void TestUndoRedo::testOrderedListWriteFailsWhenItsTableCannotBeWritten()
     QVERIFY(errors.count() >= 1);
     QVERIFY(!m_manager->canUndo(0));
     QCOMPARE(projectTasks(s.projectId), QList<int>({a, b}));
+}
+
+// An entity table's statements: a failed INSERT was logged and the loop went on, and the command
+// reported success with a row that was never written.
+void TestUndoRedo::testCreateFailsWhenItsTableCannotBeWritten()
+{
+    createScaffold();
+    m_manager->clearAllStacks();
+    const auto before = QCoro::waitFor(m_taskCtrl->getAll()).size();
+    QSignalSpy errors(m_eventRegistry, &FullCppQtApp::Common::DirectAccess::EventRegistry::errorOccurred);
+
+    renameTable(u"task"_s, u"task_off"_s);
+    if (QTest::currentTestFailed())
+        return;
+    DA::Task::CreateTaskDto dto;
+    dto.title = u"T"_s;
+    dto.dueDate = QDateTime::currentDateTimeUtc();
+    const auto created = QCoro::waitFor(m_taskCtrl->createOrphans({dto}));
+    QTest::qWait(50);
+    renameTable(u"task_off"_s, u"task"_s);
+
+    QVERIFY(created.isEmpty());
+    QVERIFY(errors.count() >= 1);
+    QVERIFY(!m_manager->canUndo(0));
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->getAll()).size(), before);
+}
+
+// A failed read of the rows to update was taken for "no such row": the update wrote nothing and
+// reported success.
+void TestUndoRedo::testUpdateFailsWhenItsTableCannotBeRead()
+{
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"Old"_s);
+    m_manager->clearAllStacks();
+    DA::Task::UpdateTaskDto renamed(QCoro::waitFor(m_taskCtrl->get({task})).first());
+    renamed.title = u"New"_s;
+    QSignalSpy errors(m_eventRegistry, &FullCppQtApp::Common::DirectAccess::EventRegistry::errorOccurred);
+
+    renameTable(u"task"_s, u"task_off"_s);
+    if (QTest::currentTestFailed())
+        return;
+    const auto updated = QCoro::waitFor(m_taskCtrl->update({renamed}));
+    QTest::qWait(50);
+    renameTable(u"task_off"_s, u"task"_s);
+
+    QVERIFY(updated.isEmpty());
+    QVERIFY(errors.count() >= 1);
+    QVERIFY(!m_manager->canUndo(0));
 }
 
 QTEST_MAIN(TestUndoRedo)
