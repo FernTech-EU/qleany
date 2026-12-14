@@ -967,13 +967,22 @@ impl UndoRedoManager {
             .unwrap_or(0)
     }
 
+    /// Say that a write recorded nothing: a controller whose command changed nothing does not
+    /// push it, and calls this instead. [`last_pushed_seq`](Self::last_pushed_seq) then reads
+    /// `None`, as after any other call that records nothing; it would otherwise still name the
+    /// previous entry, which [`undo_if_head`](Self::undo_if_head) would undo.
+    pub fn note_nothing_recorded(&mut self) {
+        self.last_pushed_seq = None;
+    }
+
     /// The sequence number of the entry the most recent push landed in.
     ///
     /// Read it immediately after the call that pushed — it is how a caller
     /// learns the number to hand to [`undo_if_head`](Self::undo_if_head) later,
     /// and every later push overwrites it. `None` after a push that recorded
     /// nothing (an untracked stack, or a command folded into an open
-    /// composite).
+    /// composite), and after a write that changed nothing
+    /// ([`note_nothing_recorded`](Self::note_nothing_recorded)).
     pub fn last_pushed_seq(&self) -> Option<u64> {
         self.last_pushed_seq
     }

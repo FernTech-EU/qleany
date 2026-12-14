@@ -117,6 +117,8 @@ pub fn update(
     // An update that changed nothing leaves no entry to undo.
     if uc.changed() {
         undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    } else {
+        undo_redo_manager.note_nothing_recorded();
     }
     Ok(result.into())
 }
@@ -136,6 +138,8 @@ pub fn update_multi(
     // An update that changed nothing leaves no entry to undo.
     if uc.changed() {
         undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    } else {
+        undo_redo_manager.note_nothing_recorded();
     }
     Ok(result.into_iter().map(|e| e.into()).collect())
 }
@@ -154,6 +158,8 @@ pub fn update_with_relationships(
     // An update that changed nothing leaves no entry to undo.
     if uc.changed() {
         undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    } else {
+        undo_redo_manager.note_nothing_recorded();
     }
     Ok(result.into())
 }
@@ -173,6 +179,8 @@ pub fn update_with_relationships_multi(
     // An update that changed nothing leaves no entry to undo.
     if uc.changed() {
         undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    } else {
+        undo_redo_manager.note_nothing_recorded();
     }
     Ok(result.into_iter().map(|e| e.into()).collect())
 }

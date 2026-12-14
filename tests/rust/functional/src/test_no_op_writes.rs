@@ -239,3 +239,123 @@ fn test_a_sign_flip_is_announced_with_the_relationship_it_came_with() {
         "one plain Updated for a row whose own field changed"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A write that recorded nothing says so
+// ---------------------------------------------------------------------------
+//
+// `last_pushed_seq` names the entry the last write landed in, for a later
+// `undo_if_head`. After a write that recorded nothing it still named the
+// previous entry, so `undo_if_head` undid that unrelated entry.
+
+#[test]
+fn test_a_write_that_recorded_nothing_names_no_entry() {
+    let (mut ctx, s) = setup();
+    let task = helpers::create_task(&mut ctx, s.project_id, "T");
+    let other = helpers::create_task(&mut ctx, s.project_id, "U");
+    let tag = helpers::create_tag(&mut ctx, s.workspace_id, "t", "#111");
+    set_tags(&mut ctx, None, task, &[tag]);
+    let row = task_controller::get(&ctx.db, &task).unwrap().unwrap();
+    let paths: Vec<(&str, Box<dyn Fn(&mut TestContext)>)> = vec![
+        (
+            "update",
+            Box::new(move |ctx: &mut TestContext| {
+                let row = row_of(ctx, task);
+                task_controller::update(&ctx.db, &ctx.hub, &mut ctx.undo, None, &row.into())
+                    .unwrap();
+            }),
+        ),
+        (
+            "update_multi",
+            Box::new(move |ctx: &mut TestContext| {
+                let row = row_of(ctx, task);
+                task_controller::update_multi(
+                    &ctx.db,
+                    &ctx.hub,
+                    &mut ctx.undo,
+                    None,
+                    &[row.into()],
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "update_with_relationships",
+            Box::new(move |ctx: &mut TestContext| {
+                let row = row_of(ctx, task);
+                task_controller::update_with_relationships(
+                    &ctx.db,
+                    &ctx.hub,
+                    &mut ctx.undo,
+                    None,
+                    &row,
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "update_with_relationships_multi",
+            Box::new(move |ctx: &mut TestContext| {
+                let row = row_of(ctx, task);
+                task_controller::update_with_relationships_multi(
+                    &ctx.db,
+                    &ctx.hub,
+                    &mut ctx.undo,
+                    None,
+                    &[row],
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "set_relationship",
+            Box::new(move |ctx: &mut TestContext| set_tags(ctx, None, task, &[tag])),
+        ),
+        (
+            "move_relationship",
+            Box::new(move |ctx: &mut TestContext| {
+                let first = project_controller::get_relationship(
+                    &ctx.db,
+                    &s.project_id,
+                    &ProjectRelationshipField::Tasks,
+                )
+                .unwrap()[0];
+                project_controller::move_relationship(
+                    &ctx.db,
+                    &ctx.hub,
+                    &mut ctx.undo,
+                    None,
+                    &s.project_id,
+                    &ProjectRelationshipField::Tasks,
+                    &[first],
+                    0,
+                )
+                .unwrap();
+            }),
+        ),
+    ];
+    let _ = row;
+    for (name, no_op) in paths {
+        // A real write first: it names its entry.
+        let mut renamed = task_controller::get(&ctx.db, &other).unwrap().unwrap();
+        renamed.title = format!("{}+", renamed.title);
+        task_controller::update(&ctx.db, &ctx.hub, &mut ctx.undo, None, &renamed.into()).unwrap();
+        let seq = ctx.undo.last_pushed_seq();
+        assert!(seq.is_some(), "{name}: the real write names its entry");
+
+        no_op(&mut ctx);
+        assert_eq!(
+            ctx.undo.last_pushed_seq(),
+            None,
+            "{name}: a write that recorded nothing names no entry"
+        );
+        assert!(
+            ctx.undo.can_undo(None),
+            "{name}: the earlier entry is still there"
+        );
+    }
+}
+
+fn row_of(ctx: &TestContext, task: u64) -> TaskDto {
+    task_controller::get(&ctx.db, &task).unwrap().unwrap()
+}
