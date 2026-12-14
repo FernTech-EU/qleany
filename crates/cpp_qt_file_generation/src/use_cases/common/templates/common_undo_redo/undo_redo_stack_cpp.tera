@@ -80,6 +80,8 @@ void UndoRedoStack::execute()
 
     // Connect to command finished signal
     connect(command.get(), &UndoRedoCommand::finished, this, &UndoRedoStack::onCommandFinished, Qt::UniqueConnection);
+    connect(command.get(), &UndoRedoCommand::finishedWithResult, this, &UndoRedoStack::onCommandFinishedWithResult,
+            Qt::UniqueConnection);
 
     updateState();
 
@@ -103,6 +105,8 @@ void UndoRedoStack::undo()
 
     // Connect to command finished signal
     connect(command.get(), &UndoRedoCommand::finished, this, &UndoRedoStack::onCommandFinished, Qt::UniqueConnection);
+    connect(command.get(), &UndoRedoCommand::finishedWithResult, this, &UndoRedoStack::onCommandFinishedWithResult,
+            Qt::UniqueConnection);
 
     updateState();
 
@@ -126,6 +130,8 @@ void UndoRedoStack::redo()
 
     // Connect to command finished signal
     connect(command.get(), &UndoRedoCommand::finished, this, &UndoRedoStack::onCommandFinished, Qt::UniqueConnection);
+    connect(command.get(), &UndoRedoCommand::finishedWithResult, this, &UndoRedoStack::onCommandFinishedWithResult,
+            Qt::UniqueConnection);
 
     updateState();
 
@@ -155,6 +161,7 @@ bool UndoRedoStack::popCommand(const std::shared_ptr<UndoRedoCommand> &command)
 
     // Disconnect the command so its late finished signal doesn't interfere
     disconnect(command.get(), &UndoRedoCommand::finished, this, &UndoRedoStack::onCommandFinished);
+    disconnect(command.get(), &UndoRedoCommand::finishedWithResult, this, &UndoRedoStack::onCommandFinishedWithResult);
 
     if (m_currentCommand == command)
     {
@@ -275,6 +282,11 @@ void UndoRedoStack::onCommandFinished(bool success)
     m_currentCommand.reset();
     updateState();
     Q_EMIT commandFinished(success);
+}
+
+void UndoRedoStack::onCommandFinishedWithResult(const Result<void> &result)
+{
+    Q_EMIT commandFinishedWithResult(result);
 }
 
 void UndoRedoStack::updateState()

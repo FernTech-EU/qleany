@@ -91,6 +91,9 @@ void GroupCommand::asyncUndo()
     if (m_executionInProgress || m_commands.isEmpty())
     {
         Q_EMIT finished(m_commands.isEmpty());
+        Q_EMIT finishedWithResult(m_commands.isEmpty() ? Result<void>()
+                                                       : Result<void>("group \"%1\" is already running"_L1.arg(text()),
+                                                                      ErrorCategory::ExecutionError));
         return;
     }
 
@@ -116,6 +119,9 @@ void GroupCommand::asyncRedo()
     if (m_executionInProgress || m_commands.isEmpty())
     {
         Q_EMIT finished(m_commands.isEmpty());
+        Q_EMIT finishedWithResult(m_commands.isEmpty() ? Result<void>()
+                                                       : Result<void>("group \"%1\" is already running"_L1.arg(text()),
+                                                                      ErrorCategory::ExecutionError));
         return;
     }
 

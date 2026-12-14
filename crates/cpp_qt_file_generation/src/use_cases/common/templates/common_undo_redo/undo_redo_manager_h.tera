@@ -81,6 +81,8 @@ class UndoRedoManager : public QObject
     void undoTextChanged(const QString &undoText);
     void redoTextChanged(const QString &redoText);
     void commandFinished(bool success);
+    // What the command said, failure or success, with the stack it ran on
+    void commandFinishedWithResult(int stackId, const Result<void> &result);
 
   private Q_SLOTS:
     void onStackCanUndoChanged(bool canUndo);
@@ -88,6 +90,7 @@ class UndoRedoManager : public QObject
     void onStackUndoTextChanged(const QString &undoText);
     void onStackRedoTextChanged(const QString &redoText);
     void onStackCommandFinished(bool success);
+    void onStackCommandFinishedWithResult(const Result<void> &result);
 
   private:
     UndoRedoStack *getOrCreateStack(int stackId);

@@ -45,9 +45,12 @@ class UndoRedoStack : public QObject
     void undoTextChanged(const QString &undoText);
     void redoTextChanged(const QString &redoText);
     void commandFinished(bool success);
+    // What the command said, failure or success, after commandFinished
+    void commandFinishedWithResult(const Result<void> &result);
 
   private Q_SLOTS:
     void onCommandFinished(bool success);
+    void onCommandFinishedWithResult(const Result<void> &result);
 
   private:
     void updateState();

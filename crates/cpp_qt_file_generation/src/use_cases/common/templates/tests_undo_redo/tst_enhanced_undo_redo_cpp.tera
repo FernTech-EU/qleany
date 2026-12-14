@@ -66,6 +66,11 @@ class TestEnhancedUndoRedo : public QObject
     void testGroupRedoThatCannotBeTakenBackStops();
     void testFailedGroupRedoStaysOnTheRedoStack();
 
+    // What the system tells an application listening to it
+    void testFailedCommandReachesTheSystemSignals();
+    void testGroupFailuresReachTheSystemSignals();
+    void testGroupEarlyReturnsReportAResult();
+
     // Test 13: MaxStackSize via Manager API
     void testMaxStackSizeViaManager();
 
@@ -792,6 +797,134 @@ void TestEnhancedUndoRedo::testFailedGroupRedoStaysOnTheRedoStack()
     QVERIFY(finished.at(3).first().toBool());
     QCOMPARE(total.load(), 111);
     QVERIFY(m_stack->canUndo());
+}
+
+namespace
+{
+// What the system said about the last command: commandExecutedWithResult and commandErrorOccurred
+struct SystemReport
+{
+    int results = 0;
+    bool success = true;
+    int errors = 0;
+    int stackId = -1;
+    QString error;
+    ErrorSeverity severity = ErrorSeverity::Info;
+};
+
+QList<QMetaObject::Connection> listen(UndoRedoSystem &system, SystemReport &report)
+{
+    return {QObject::connect(&system, &UndoRedoSystem::commandExecutedWithResult,
+                             [&report](int, const Result<void> &result) {
+                                 ++report.results;
+                                 report.success = result.isSuccess();
+                             }),
+            QObject::connect(&system, &UndoRedoSystem::commandErrorOccurred,
+                             [&report](int stackId, const QString &error, ErrorCategory, ErrorSeverity severity) {
+                                 ++report.errors;
+                                 report.stackId = stackId;
+                                 report.error = error;
+                                 report.severity = severity;
+                             })};
+}
+} // namespace
+
+// A command that fails tells the system why: the result reached the command and stopped there,
+// and commandExecutedWithResult and commandErrorOccurred never fired.
+void TestEnhancedUndoRedo::testFailedCommandReachesTheSystemSignals()
+{
+    auto command = std::make_shared<UndoRedoCommand>("Failing"_L1);
+    command->setExecuteFunction([](QPromise<Result<void>> &promise) {
+        Q_UNUSED(promise)
+        throw std::runtime_error("execute refused");
+    });
+    SystemReport report;
+    const auto connections = listen(*m_system, report);
+    m_system->executeCommand(command, 0);
+    QTRY_COMPARE(report.errors, 1);
+    QCOMPARE(report.results, 1);
+    QVERIFY(!report.success);
+    QCOMPARE(report.stackId, 0);
+    QVERIFY2(report.error.contains("execute refused"_L1), qPrintable(report.error));
+
+    // And a command that succeeds says so
+    auto ok = std::make_shared<UndoRedoCommand>("Fine"_L1);
+    ok->setExecuteFunction([](QPromise<Result<void>> &promise) { Q_UNUSED(promise) });
+    m_system->executeCommand(ok, 0);
+    QTRY_COMPARE(report.results, 2);
+    QVERIFY(report.success);
+    QCOMPARE(report.errors, 1);
+    for (const auto &c : connections)
+        QObject::disconnect(c);
+}
+
+// A group's undo fails. The application listening to the system can tell a group put back as it
+// was from a group left partly undone because a step back failed too: both used to reach it as a
+// bare commandExecuted(false).
+void TestEnhancedUndoRedo::testGroupFailuresReachTheSystemSignals()
+{
+    std::atomic<int> total{0};
+    Switches switches;
+    auto group = switchedGroup(total, switches);
+    SystemReport report;
+    const auto connections = listen(*m_system, report);
+    m_system->executeCommand(group, 0);
+    QTRY_COMPARE(report.results, 1);
+    QCOMPARE(total.load(), 111);
+
+    // The undo of the oldest is refused; the group is put back as it was
+    switches.refuseUndo[0] = true;
+    m_system->manager()->undo(0);
+    QTRY_COMPARE(report.errors, 1);
+    QVERIFY2(report.error.contains("as it was"_L1), qPrintable(report.error));
+    QCOMPARE(report.severity, ErrorSeverity::Error);
+    QCOMPARE(total.load(), 111);
+
+    // And the redo of the middle one too: the group is left partly undone
+    switches.refuseRedo[1] = true;
+    m_system->manager()->undo(0);
+    QTRY_COMPARE(report.errors, 2);
+    QVERIFY2(report.error.contains("partly undone"_L1), qPrintable(report.error));
+    QCOMPARE(report.severity, ErrorSeverity::Critical);
+    QCOMPARE(total.load(), 1);
+    QCOMPARE(group->appliedCount(), 1);
+    for (const auto &c : connections)
+        QObject::disconnect(c);
+}
+
+// An undo or redo asked of a group that is running, or that holds no command, answered with
+// finished alone: a caller waiting on finishedWithResult waited for ever.
+void TestEnhancedUndoRedo::testGroupEarlyReturnsReportAResult()
+{
+    GroupCommand empty("Empty"_L1);
+    for (auto step : {&GroupCommand::asyncUndo, &GroupCommand::asyncRedo})
+    {
+        int results = 0;
+        bool success = false;
+        auto connection = QObject::connect(&empty, &GroupCommand::finishedWithResult, [&](const Result<void> &r) {
+            ++results;
+            success = r.isSuccess();
+        });
+        (empty.*step)();
+        QTRY_COMPARE(results, 1);
+        QVERIFY(success);
+        QObject::disconnect(connection);
+    }
+
+    std::atomic<int> total{0};
+    std::atomic<bool> refuseUndo{false};
+    std::atomic<bool> refuseRedo{false};
+    auto running = gatedGroup(total, 1, refuseUndo, refuseRedo, FailureStrategy::StopOnFailure);
+    QVERIFY(runStep(*running, &GroupCommand::asyncExecute));
+    QList<bool> outcomes;
+    auto connection = QObject::connect(running.get(), &GroupCommand::finishedWithResult,
+                                       [&](const Result<void> &r) { outcomes.append(r.isSuccess()); });
+    running->asyncUndo();
+    running->asyncUndo(); // asked while the first is running: refused at once
+    QTRY_COMPARE(outcomes.size(), 2);
+    QCOMPARE(outcomes.count(false), 1);
+    QCOMPARE(outcomes.count(true), 1);
+    QObject::disconnect(connection);
 }
 
 QTEST_MAIN(TestEnhancedUndoRedo)

@@ -75,6 +75,7 @@ void UndoRedoCommand::asyncExecute()
         // No execute function, emit finished signal immediately
         m_wasAlreadyExecuted = true;
         Q_EMIT finished(true);
+        Q_EMIT finishedWithResult(Result<void>());
     }
 }
 
@@ -116,6 +117,7 @@ void UndoRedoCommand::asyncUndo()
     {
         // No undo function, emit finished signal immediately
         Q_EMIT finished(true);
+        Q_EMIT finishedWithResult(Result<void>());
     }
 }
 
@@ -158,6 +160,7 @@ void UndoRedoCommand::asyncRedo()
     {
         // No redo function, emit finished signal immediately
         Q_EMIT finished(true);
+        Q_EMIT finishedWithResult(Result<void>());
     }
 }
 

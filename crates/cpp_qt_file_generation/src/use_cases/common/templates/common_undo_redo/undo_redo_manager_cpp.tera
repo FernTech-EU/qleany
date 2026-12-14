@@ -7,6 +7,7 @@ namespace {{ s.global.application_pascal_name }}::Common::UndoRedo
 
 UndoRedoManager::UndoRedoManager(QObject *parent) : QObject(parent), m_currentStackId(0), m_nextStackId(1)
 {
+    qRegisterMetaType<Result<void>>();
 }
 
 int UndoRedoManager::createStack()
@@ -377,6 +378,23 @@ void UndoRedoManager::onStackCommandFinished(bool success)
     Q_EMIT commandFinished(success);
 }
 
+void UndoRedoManager::onStackCommandFinishedWithResult(const Result<void> &result)
+{
+    int stackId = m_currentStackId;
+    {
+        QMutexLocker locker(&m_mutex);
+        for (auto it = m_stacks.cbegin(); it != m_stacks.cend(); ++it)
+        {
+            if (it.value().get() == sender())
+            {
+                stackId = it.key();
+                break;
+            }
+        }
+    }
+    Q_EMIT commandFinishedWithResult(stackId, result);
+}
+
 UndoRedoStack *UndoRedoManager::getOrCreateStack(int stackId)
 {
     // Assumes mutex is already locked
@@ -401,6 +419,8 @@ void UndoRedoManager::connectStackSignals(UndoRedoStack *stack)
             Qt::QueuedConnection);
     connect(stack, &UndoRedoStack::commandFinished, this, &UndoRedoManager::onStackCommandFinished,
             Qt::QueuedConnection);
+    connect(stack, &UndoRedoStack::commandFinishedWithResult, this,
+            &UndoRedoManager::onStackCommandFinishedWithResult, Qt::QueuedConnection);
 }
 
 void UndoRedoManager::updateCurrentStackSignals()

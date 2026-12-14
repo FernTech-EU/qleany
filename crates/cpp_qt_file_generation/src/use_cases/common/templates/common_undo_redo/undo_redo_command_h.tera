@@ -144,3 +144,7 @@ class UndoRedoCommand : public QObject
 };
 
 } // namespace {{ s.global.application_pascal_name }}::Common::UndoRedo
+
+// Result<void> travels in queued signals, from a command through its stack and the manager to
+// the UndoRedoSystem (commandExecutedWithResult, commandErrorOccurred)
+Q_DECLARE_METATYPE({{ s.global.application_pascal_name }}::Common::UndoRedo::Result<void>)
