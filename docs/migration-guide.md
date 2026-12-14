@@ -305,6 +305,31 @@ A listener that refreshes on these events runs once more per removal. One that
 took every `Updated` of an entity for a change the user made to it now also
 gets the ones a removal elsewhere causes; in Rust `data` tells them apart.
 
+### Changed: cancelling a group undoes all it can, and can say what it could not
+
+Rust. `cancel_composite` undoes the commands of the level it cancels, newest
+first, and drops them. Inside an enclosing level every command was offered its
+undo even when a newer one failed. At the outermost level the composite was
+undone as a recorded group is: since the fixes above, the first failure stopped
+it and the commands already undone were redone, so the whole group stayed
+applied, and was dropped all the same. The outermost level is now cancelled as
+a nested one is: every command is offered its undo, one whose undo fails stays
+applied, and all are dropped. Either way nothing records a command that stayed
+applied, and no later undo can take it back.
+
+`cancel_composite` returns nothing and only logs that. The new
+`UndoRedoManager::try_cancel_composite() -> Result<()>` does the same cancel
+and returns the first failure, with how many of the level's commands stayed
+applied; `frontend::commands::undo_redo_commands::try_cancel_composite(ctx)` and
+`MobileBackend::try_cancel_composite()` wrap it. These are additions:
+`cancel_composite` keeps its signature. Regenerate `common/src/undo_redo.rs`,
+`frontend/src/commands/undo_redo_commands.rs` and
+`mobile_bridge/src/undo_redo_commands.rs`. C++/Qt has no composite to cancel:
+a `GroupCommand` is assembled from commands already run, and
+`rollbackDeferredCommands`, which takes them back when an assembly fails,
+returns `false` to its caller at the first undo that fails (that command and
+the older ones stay applied).
+
 ### Fixed: a group kept the name of a level cancelled around the one that gave it
 
 Rust. `begin_composite`, `begin_composite`, `begin_composite_labeled(x)`, a

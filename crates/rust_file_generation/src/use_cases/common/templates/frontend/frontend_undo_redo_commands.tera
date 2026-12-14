@@ -124,10 +124,22 @@ pub fn end_composite(ctx: &AppContext) {
 }
 
 /// Cancels the current composite command group, before it is saved to the stack.
+///
+/// A command of the group whose undo fails stays applied, and nothing records
+/// it: see `UndoRedoManager::cancel_composite`. This only logs that;
+/// [`try_cancel_composite`] returns it.
 pub fn cancel_composite(ctx: &AppContext) {
     let mut undo_redo_manager = common::long_operation::lock_or_recover(&ctx.undo_redo_manager);
     undo_redo_manager.set_event_hub(&ctx.event_hub);
     undo_redo_manager.cancel_composite();
+}
+
+/// [`cancel_composite`], returning the first undo that failed and how many of
+/// the group's commands stayed applied. The cancel is done either way.
+pub fn try_cancel_composite(ctx: &AppContext) -> Result<()> {
+    let mut undo_redo_manager = common::long_operation::lock_or_recover(&ctx.undo_redo_manager);
+    undo_redo_manager.set_event_hub(&ctx.event_hub);
+    undo_redo_manager.try_cancel_composite()
 }
 
 /// Clears the undo and redo stacks for a specific stack ID.

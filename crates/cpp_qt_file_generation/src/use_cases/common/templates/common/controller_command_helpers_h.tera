@@ -570,7 +570,8 @@ executeDeferredCommandVoid(
  *                   They will be undone in reverse order.
  * @param timeoutMs  Timeout per individual undo operation (default 500ms).
  *
- * @return true if all rollbacks succeeded, false if any failed.
+ * @return true if all rollbacks succeeded. false at the first undo that fails: the rollback stops
+ *         there, and that command and the older ones stay applied.
  */
 [[nodiscard]] inline QCoro::Task<bool> rollbackDeferredCommands(
     const QList<std::shared_ptr<SCUndoRedo::UndoRedoCommand>> &commands,

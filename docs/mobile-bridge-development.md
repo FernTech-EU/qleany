@@ -123,7 +123,7 @@ Undoable entities accept an optional `stack_id` parameter.
 - `undo(stack_id)` / `redo(stack_id)`
 - `can_undo(stack_id)` / `can_redo(stack_id)` (lightweight, UI-thread-safe)
 - `create_new_stack()` / `delete_stack(stack_id)`
-- `begin_composite(stack_id)` / `end_composite()` / `cancel_composite()`
+- `begin_composite(stack_id)` / `end_composite()` / `cancel_composite()` / `try_cancel_composite()`
 - `clear_stack(stack_id)` / `clear_all_stacks()`
 - `get_stack_size(stack_id)` (lightweight, UI-thread-safe)
 

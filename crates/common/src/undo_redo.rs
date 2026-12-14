@@ -225,20 +225,29 @@ impl CompositeCommand {
     /// to undo, since the level they belonged to is gone either way, so every
     /// one of them is still offered its undo: stopping at the first failure
     /// would leave the older ones applied inside a group that goes on to be
-    /// recorded. Returns the first failure.
+    /// recorded. A command whose undo fails stays applied, and nothing records
+    /// it any more. Returns the first failure, saying how many commands stayed
+    /// applied.
     fn cancel_since(&mut self, start: usize) -> Result<()> {
         let start = start.min(self.commands.len());
-        let mut outcome = Ok(());
+        let dropped = self.commands.len() - start;
+        let mut first_failure = None;
+        let mut failures = 0;
         for command in self.commands[start..].iter_mut().rev() {
             if let Err(e) = command.undo() {
-                log::error!("Undo failed while cancelling a nested composite: {e}");
-                if outcome.is_ok() {
-                    outcome = Err(e);
-                }
+                log::error!("Undo failed while cancelling a composite: {e}");
+                failures += 1;
+                first_failure.get_or_insert(e);
             }
         }
         self.commands.truncate(start);
-        outcome
+        match first_failure {
+            None => Ok(()),
+            Some(e) => Err(e.context(format!(
+                "cancelling the group left {failures} of its {dropped} commands applied, and no \
+                 entry records them"
+            ))),
+        }
     }
 }
 
@@ -695,15 +704,35 @@ impl UndoRedoManager {
     /// used to undo and drop the whole group at any depth: one failed step
     /// inside an edit block took back the block's earlier edits too, and the
     /// rest of the block then landed on the stack as separate entries.
+    ///
+    /// Every command of the level is offered its undo, newest first, at any
+    /// depth. One whose undo fails (the undo of a removal whose owner was
+    /// removed on another stack, say) stays applied, and the cancel goes on
+    /// with the older ones; all of them are dropped, so nothing records the
+    /// ones that stayed applied and no undo can take them back. This method
+    /// only logs that; [`try_cancel_composite`](Self::try_cancel_composite)
+    /// returns it.
     pub fn cancel_composite(&mut self) {
+        if let Err(e) = self.try_cancel_composite() {
+            log::error!("cancel_composite: {e:#}");
+        }
+    }
+
+    /// [`cancel_composite`](Self::cancel_composite), returning the first undo
+    /// that failed: its error, with the number of the level's commands that
+    /// stayed applied. The cancel itself is done either way, and the stacks
+    /// keep no entry for the level's commands; the error is for the
+    /// application to tell the user, or to repair what stayed applied.
+    pub fn try_cancel_composite(&mut self) -> Result<()> {
         let cancelled_on = self.composite_stack_id.unwrap_or(0);
 
         if let Some(level) = self.composite_levels.pop()
             && !self.composite_levels.is_empty()
         {
-            if let Some(composite) = &mut self.in_progress_composite {
-                let _ = composite.cancel_since(level.start);
-            }
+            let outcome = match &mut self.in_progress_composite {
+                Some(composite) => composite.cancel_since(level.start),
+                None => Ok(()),
+            };
             // A name that belongs to this level goes with it: the one it
             // gave, or one given by a level that ended inside it.
             if self.composite_label_level >= self.composite_levels.len() {
@@ -711,16 +740,18 @@ impl UndoRedoManager {
             }
             self.last_pushed_seq = None;
             self.emit(UndoRedoEvent::CancelComposite, cancelled_on);
-            return;
+            return outcome;
         }
 
-        // The outermost level: undo any sub-commands that were already executed
-        // in this composite
-        if let Some(ref mut composite) = self.in_progress_composite {
-            let _ = composite.undo();
-        }
+        // The outermost level: undo every sub-command already executed in this
+        // composite, newest first, as a nested level does. A group undo would
+        // stop at a failure and redo what it had undone, leaving the whole
+        // group applied and unrecorded.
+        let outcome = match self.in_progress_composite.take() {
+            Some(mut composite) => composite.cancel_since(0),
+            None => Ok(()),
+        };
 
-        self.in_progress_composite = None;
         self.composite_stack_id = None;
         self.composite_label = None;
         // A cancelled group is not history: same reasoning as the record-nothing
@@ -728,6 +759,7 @@ impl UndoRedoManager {
         self.last_pushed_seq = None;
 
         self.emit(UndoRedoEvent::CancelComposite, cancelled_on);
+        outcome
     }
 
     /// Adds a command to the global undo stack (ID 0).

@@ -1665,3 +1665,103 @@ fn test_a_group_whose_redo_cannot_be_taken_back_is_left_partly_redone() {
     manager.undo(Some(stack)).unwrap();
     assert_eq!(*counter.lock().unwrap(), 0);
 }
+
+// ── What a cancel that cannot undo everything leaves ───────────────────────
+
+/// A nested cancel whose newer command refuses its undo: the older one is
+/// still undone, the refusing one stays applied, the level is dropped, and
+/// `try_cancel_composite` says so.
+#[test]
+fn test_try_cancel_composite_says_what_stayed_applied() {
+    let counter = Arc::new(Mutex::new(0));
+    let mut manager = UndoRedoManager::new();
+    let stack = manager.create_new_stack();
+
+    manager.begin_composite(Some(stack)).unwrap();
+    manager.begin_composite(Some(stack)).unwrap();
+    let mut cmd = TestCommand::new(counter.clone(), 3);
+    cmd.redo().unwrap();
+    manager
+        .add_command_to_stack(Box::new(cmd), Some(stack))
+        .unwrap();
+    manager
+        .add_command_to_stack(Box::new(FailingUndoCommand), Some(stack))
+        .unwrap();
+    let error = manager.try_cancel_composite().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("left 1 of its 2 commands applied"),
+        "{error:#}"
+    );
+    assert_eq!(*counter.lock().unwrap(), 0);
+    manager.end_composite();
+    assert_eq!(manager.get_stack_size(stack), 0);
+}
+
+/// The outermost level is cancelled the same way. It used to be undone as a
+/// recorded group is: the failure stopped it and the commands it had undone
+/// were redone, so the whole group stayed applied, and was dropped all the
+/// same.
+#[test]
+fn test_cancelling_the_outermost_group_undoes_all_it_can() {
+    let counter = Arc::new(Mutex::new(0));
+    let mut manager = UndoRedoManager::new();
+    let stack = manager.create_new_stack();
+
+    manager.begin_composite(Some(stack)).unwrap();
+    for (index, value) in [5, 7].into_iter().enumerate() {
+        let mut cmd = TestCommand::new(counter.clone(), value);
+        cmd.redo().unwrap();
+        manager
+            .add_command_to_stack(Box::new(cmd), Some(stack))
+            .unwrap();
+        if index == 0 {
+            manager
+                .add_command_to_stack(Box::new(FailingUndoCommand), Some(stack))
+                .unwrap();
+        }
+    }
+    assert_eq!(*counter.lock().unwrap(), 12);
+
+    let error = manager.try_cancel_composite().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("left 1 of its 3 commands applied"),
+        "{error:#}"
+    );
+    assert_eq!(
+        *counter.lock().unwrap(),
+        0,
+        "both counters undone around the refusal"
+    );
+    assert_eq!(manager.get_stack_size(stack), 0);
+    assert_eq!(manager.get_redo_stack_size(stack), 0);
+    // The group is closed: another stack may open one.
+    let other = manager.create_new_stack();
+    manager.begin_composite(Some(other)).unwrap();
+    manager.end_composite();
+}
+
+/// `cancel_composite` does the same and only logs the failure.
+#[test]
+fn test_cancel_composite_does_what_try_cancel_composite_does() {
+    let counter = Arc::new(Mutex::new(0));
+    let mut manager = UndoRedoManager::new();
+    let stack = manager.create_new_stack();
+
+    manager.begin_composite(Some(stack)).unwrap();
+    let mut cmd = TestCommand::new(counter.clone(), 5);
+    cmd.redo().unwrap();
+    manager
+        .add_command_to_stack(Box::new(cmd), Some(stack))
+        .unwrap();
+    manager
+        .add_command_to_stack(Box::new(FailingUndoCommand), Some(stack))
+        .unwrap();
+    manager.cancel_composite();
+
+    assert_eq!(*counter.lock().unwrap(), 0);
+    assert_eq!(manager.get_stack_size(stack), 0);
+    assert!(
+        manager.try_cancel_composite().is_ok(),
+        "nothing is open any more"
+    );
+}
