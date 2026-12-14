@@ -71,7 +71,7 @@ impl<RF: Clone + Send + 'static, F: WriteRelUoWFactory<RF> + Send + 'static> Und
     for UndoableSetRelationshipUseCase<RF, F>
 {
     fn undo(&mut self) -> Result<()> {
-        if let Some((id, field, before)) = self.undo_stack.pop_back() {
+        if let Some((id, field, before)) = self.undo_stack.back().cloned() {
             let mut uow = self.uow_factory.create();
             uow.begin_transaction()?;
             // Capture the current list before restoring, for redo: `redo` pops what it
@@ -79,18 +79,21 @@ impl<RF: Clone + Send + 'static, F: WriteRelUoWFactory<RF> + Send + 'static> Und
             let current = uow.get_relationship(&id, &field)?;
             uow.set_relationship(&id, &field, &before)?;
             uow.commit()?;
+            // Moved across only once the undo is done: a failed one is asked again.
+            self.undo_stack.pop_back();
             self.redo_stack.push_back((id, field, current));
         }
         Ok(())
     }
 
     fn redo(&mut self) -> Result<()> {
-        if let Some((id, field, right_ids)) = self.redo_stack.pop_back() {
+        if let Some((id, field, right_ids)) = self.redo_stack.back().cloned() {
             let mut uow = self.uow_factory.create();
             uow.begin_transaction()?;
             let before = uow.get_relationship(&id, &field)?;
             uow.set_relationship(&id, &field, &right_ids)?;
             uow.commit()?;
+            self.redo_stack.pop_back();
             self.undo_stack.push_back((id, field, before));
         }
         Ok(())
