@@ -228,6 +228,42 @@ Regenerate `common/src/direct_access/use_cases/update.rs` and
 `set_relationship.rs` (Rust), or `common/direct_access/*/*_repository.cpp`
 (C++/Qt).
 
+### Fixed: a write could name a row that does not exist
+
+Rust and C++/Qt. `set_relationship` (`setRelationshipIds`) refuses a target
+that does not exist, but other writes of a relationship did not check it, and
+the junction tables of C++/Qt have no foreign key to refuse it either:
+
+- `update_with_relationships` (`updateWithRelationships`) checked the targets of
+  list fields in Rust, and none at all in C++/Qt. A `one_to_one` or
+  `many_to_one` field took an id that names no row. So did its undo and its
+  redo: a task moved from category c1 to c2, c1 removed on another stack, and
+  the undo gave the task back c1; a task given c1, the update undone, c1
+  removed, and the redo gave it c1 again.
+- `create` and `create_orphan` (`create`, `createOrphans`) did the same: a
+  to-one field unchecked in Rust, no field checked in C++/Qt.
+- Rust: the store's `update` and `update_with_relationships` wrote a row that
+  did not exist. The generated controllers check first, but a feature's unit
+  of work called with the id of a removed row brought the row back, under no
+  owner.
+
+Every target of every relationship field is now checked, in the ordinary write
+and in its undo and redo, as `set_relationship` checks it: Rust returns
+`RepositoryError::MissingRelationshipTarget`, C++/Qt fails the command with
+*"updateWithRelationships: category: child entities do not exist: …"*. Nothing
+of the call is written. An undo or redo refused this way stays at the head of
+its stack, as in [What a failed undo or redo leaves](#what-a-failed-undo-or-redo-leaves).
+A required to-one field that holds 0 has not been given a row yet: 0 names no
+row and is not checked, so a project is still created before its settings.
+A Rust update of a row that does not exist returns
+`RepositoryError::ConstraintViolation("update: Task 5 does not exist")`; C++/Qt
+already left such a row out.
+
+Regenerate `common/src/direct_access/*/*_table.rs` and
+`common/src/database/hashmap_store.rs` (Rust), or
+`common/direct_access/*/*_repository.{h,cpp}` (C++/Qt), where the private
+`checkTargetsExist` is new.
+
 ### Changed: a move that changes nothing is not a change
 
 Rust and C++/Qt. `move_relationship` (`moveRelationshipIds`) of an item to the

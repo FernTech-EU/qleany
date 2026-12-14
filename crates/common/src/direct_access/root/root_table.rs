@@ -44,16 +44,16 @@ impl<'a> RootHashMapTable<'a> {
         }
     }
 
-    /// Validate a batch of row replacements for one relationship before any is
-    /// written. Costs O(targets in `rows`): exclusivity is checked against the
-    /// junction's reverse index, never by walking the relationship's other rows.
-    fn validate_relationship_updates(
+    /// Check that every target `rows` names for `field` has a row of its entity: what any write
+    /// of a relationship checks first, for every kind of relationship. `creating_ids` are rows of
+    /// this entity created in the same batch, which a self-referential field may name.
+    fn validate_targets_exist(
         &self,
         field: &RootRelationshipField,
         rows: &[(EntityId, Vec<EntityId>)],
         _creating_ids: &[EntityId],
     ) -> Result<(), RepositoryError> {
-        let scalar = match field {
+        match field {
             RootRelationshipField::System => {
                 let targets = read_or_recover(&self.store.systems);
                 let missing: Vec<_> = rows
@@ -68,7 +68,6 @@ impl<'a> RootHashMapTable<'a> {
                         ids: missing,
                     });
                 }
-                true
             }
             RootRelationshipField::Workspace => {
                 let targets = read_or_recover(&self.store.workspaces);
@@ -84,14 +83,74 @@ impl<'a> RootHashMapTable<'a> {
                         ids: missing,
                     });
                 }
-                true
             }
+        }
+        Ok(())
+    }
+
+    /// Validate a batch of row replacements for one relationship before any is
+    /// written. Costs O(targets in `rows`): exclusivity is checked against the
+    /// junction's reverse index, never by walking the relationship's other rows.
+    fn validate_relationship_updates(
+        &self,
+        field: &RootRelationshipField,
+        rows: &[(EntityId, Vec<EntityId>)],
+        creating_ids: &[EntityId],
+    ) -> Result<(), RepositoryError> {
+        self.validate_targets_exist(field, rows, creating_ids)?;
+        let scalar = match field {
+            RootRelationshipField::System => true,
+            RootRelationshipField::Workspace => true,
         };
         crate::database::hashmap_store::validate_junction_updates(
             self.resolve_junction(field),
             rows,
             scalar,
         )
+    }
+
+    /// The targets the to-one fields of `entities` name, checked as
+    /// [`validate_targets_exist`](Self::validate_targets_exist) checks a list. A required field
+    /// that holds 0 has not been given a row yet: 0 names none, and is not checked.
+    fn validate_to_one_targets_exist(
+        &self,
+        entities: &[Root],
+        _creating_ids: &[EntityId],
+    ) -> Result<(), RepositoryError> {
+        self.validate_targets_exist(
+            &RootRelationshipField::Workspace,
+            &entities
+                .iter()
+                .map(|e| (e.id, e.workspace.into_iter().collect::<Vec<EntityId>>()))
+                .collect::<Vec<_>>(),
+            _creating_ids,
+        )?;
+        self.validate_targets_exist(
+            &RootRelationshipField::System,
+            &entities
+                .iter()
+                .map(|e| (e.id, e.system.into_iter().collect::<Vec<EntityId>>()))
+                .collect::<Vec<_>>(),
+            _creating_ids,
+        )?;
+        let _ = entities;
+        Ok(())
+    }
+
+    /// Refuse a batch that names a row this table does not hold: an update writes rows that
+    /// exist, and never brings one back.
+    fn validate_rows_exist(&self, entities: &[Root]) -> Result<(), RepositoryError> {
+        let rows = read_or_recover(&self.store.roots);
+        if let Some(missing) = entities
+            .iter()
+            .find(|entity| !rows.contains_key(&entity.id))
+        {
+            return Err(RepositoryError::ConstraintViolation(format!(
+                "update: Root {} does not exist",
+                missing.id
+            )));
+        }
+        Ok(())
     }
 
     fn hydrate(&self, entity: &mut Root) {
@@ -134,6 +193,10 @@ impl<'a> RootTable for RootHashMapTable<'a> {
             })
             .collect();
 
+        self.validate_to_one_targets_exist(
+            &entities,
+            &entities.iter().map(|e| e.id).collect::<Vec<_>>(),
+        )?;
         let mut created = Vec::with_capacity(entities.len());
         let mut root_map = write_or_recover(&self.store.roots);
 
@@ -259,6 +322,7 @@ impl<'a> RootTable for RootHashMapTable<'a> {
 
     // Scalar-only update: writes entity data but does NOT touch junction tables.
     fn update_multi(&mut self, entities: &[Root]) -> Result<Vec<Root>, RepositoryError> {
+        self.validate_rows_exist(entities)?;
         let mut root_map = write_or_recover(&self.store.roots);
         for entity in entities {
             root_map.insert(entity.id, entity.clone());
@@ -288,6 +352,9 @@ impl<'a> RootTable for RootHashMapTable<'a> {
         &mut self,
         entities: &[Root],
     ) -> Result<Vec<Root>, RepositoryError> {
+        self.validate_rows_exist(entities)?;
+
+        self.validate_to_one_targets_exist(entities, &[])?;
         let mut root_map = write_or_recover(&self.store.roots);
         for entity in entities {
             // one-to-one constraint check: ensure workspace is not already referenced by another root

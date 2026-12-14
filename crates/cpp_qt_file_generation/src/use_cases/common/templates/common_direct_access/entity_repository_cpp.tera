@@ -33,6 +33,9 @@ SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::{{ ent.pascal_name }}
 
 QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::createOrphans(const QList<SCE::{{ ent.pascal_name }}> &{{ ent.camel_plural_name }})
 {
+    {%- if ent.forward_relationships %}
+    checkTargetsExist({{ ent.camel_plural_name }}, "createOrphans");
+    {%- endif %}
     auto created = m_table->createMany({{ ent.camel_plural_name }});
     emitCreated(extractIds(created));
     return created;
@@ -42,6 +45,9 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
 
 QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::create(const QList<SCE::{{ ent.pascal_name }}> &{{ ent.camel_plural_name }}, int ownerId, int index)
 {
+    {%- if ent.forward_relationships %}
+    checkTargetsExist({{ ent.camel_plural_name }}, "create");
+    {%- endif %}
     const auto created = m_table->createMany({{ ent.camel_plural_name }});
     const auto createdIds = extractIds(created);
 
@@ -141,6 +147,9 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
     std::ranges::copy_if({{ ent.camel_plural_name }}, std::back_inserter(toUpdate),
         [&existingIds](const SCE::{{ ent.pascal_name }} &r) { return existingIds.contains(r.id); });
 
+    {%- if ent.forward_relationships %}
+    checkTargetsExist(toUpdate, "updateWithRelationships");
+    {%- endif %}
     auto updated = m_table->updateWithRelationshipsMany(toUpdate);
     emitUpdated(extractIds(updated));
     return updated;
@@ -255,6 +264,49 @@ void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::announceRelation
         emitRelationshipChanged(id, relationship, held.value(id));
     }
     emitUpdated(changed);
+}
+
+void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::checkTargetsExist(const QList<SCE::{{ ent.pascal_name }}> &{{ ent.camel_plural_name }}, const char *operation) const
+{
+    {%- for rid, r in ent.forward_relationships %}
+    {
+        // {{ r.field_camel_name }}
+        QSet<int> wanted;
+        for (const auto &entity : {{ ent.camel_plural_name }})
+        {
+            {%- if r.inner.cardinality == "ZeroOrMore" or r.inner.cardinality == "OneOrMore" %}
+            wanted.unite(QSet<int>(entity.{{ r.field_camel_name }}.begin(), entity.{{ r.field_camel_name }}.end()));
+            {%- elif r.inner.cardinality == "ZeroOrOne" %}
+            if (entity.{{ r.field_camel_name }}.has_value())
+                wanted.insert(entity.{{ r.field_camel_name }}.value());
+            {%- else %}
+            // A required field holds 0 until it is given a row: 0 names none
+            if (entity.{{ r.field_camel_name }} != 0)
+                wanted.insert(entity.{{ r.field_camel_name }});
+            {%- endif %}
+        }
+        {%- if r.inner.right_entity == e %}
+        // Self-referential: a row of this very batch may point at another one of it
+        for (const auto &entity : {{ ent.camel_plural_name }})
+            wanted.remove(entity.id);
+        {%- endif %}
+        if (!wanted.isEmpty())
+        {
+            auto repo = RepositoryFactory::create{{ s.entities[r.inner.right_entity].pascal_name }}Repository(m_dbSubContext, m_eventRegistry, m_signalBuffer);
+            const QList<int> ids(wanted.begin(), wanted.end());
+            for (const auto &found : repo->get(ids))
+                wanted.remove(found.id);
+            if (!wanted.isEmpty())
+            {
+                QList<int> missing(wanted.begin(), wanted.end());
+                std::sort(missing.begin(), missing.end());
+                throw std::runtime_error(QStringLiteral("%1: {{ r.field_camel_name }}: child entities do not exist: %2")
+                                             .arg(QLatin1StringView(operation), QDebug::toString(missing))
+                                             .toStdString());
+            }
+        }
+    }
+    {%- endfor %}
 }
 
 void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::setRelationshipIds(int {{ ent.camel_name }}Id, {{ ent.pascal_name }}RelationshipField relationship, QList<int> relatedIds)

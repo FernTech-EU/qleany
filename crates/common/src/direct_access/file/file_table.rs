@@ -48,16 +48,16 @@ impl<'a> FileHashMapTable<'a> {
         }
     }
 
-    /// Validate a batch of row replacements for one relationship before any is
-    /// written. Costs O(targets in `rows`): exclusivity is checked against the
-    /// junction's reverse index, never by walking the relationship's other rows.
-    fn validate_relationship_updates(
+    /// Check that every target `rows` names for `field` has a row of its entity: what any write
+    /// of a relationship checks first, for every kind of relationship. `creating_ids` are rows of
+    /// this entity created in the same batch, which a self-referential field may name.
+    fn validate_targets_exist(
         &self,
         field: &FileRelationshipField,
         rows: &[(EntityId, Vec<EntityId>)],
         _creating_ids: &[EntityId],
     ) -> Result<(), RepositoryError> {
-        let scalar = match field {
+        match field {
             FileRelationshipField::Entity => {
                 let targets = read_or_recover(&self.store.entities);
                 let missing: Vec<_> = rows
@@ -72,7 +72,6 @@ impl<'a> FileHashMapTable<'a> {
                         ids: missing,
                     });
                 }
-                true
             }
             FileRelationshipField::Feature => {
                 let targets = read_or_recover(&self.store.features);
@@ -88,7 +87,6 @@ impl<'a> FileHashMapTable<'a> {
                         ids: missing,
                     });
                 }
-                true
             }
             FileRelationshipField::Field => {
                 let targets = read_or_recover(&self.store.fields);
@@ -104,7 +102,6 @@ impl<'a> FileHashMapTable<'a> {
                         ids: missing,
                     });
                 }
-                true
             }
             FileRelationshipField::UseCase => {
                 let targets = read_or_recover(&self.store.use_cases);
@@ -120,14 +117,92 @@ impl<'a> FileHashMapTable<'a> {
                         ids: missing,
                     });
                 }
-                true
             }
+        }
+        Ok(())
+    }
+
+    /// Validate a batch of row replacements for one relationship before any is
+    /// written. Costs O(targets in `rows`): exclusivity is checked against the
+    /// junction's reverse index, never by walking the relationship's other rows.
+    fn validate_relationship_updates(
+        &self,
+        field: &FileRelationshipField,
+        rows: &[(EntityId, Vec<EntityId>)],
+        creating_ids: &[EntityId],
+    ) -> Result<(), RepositoryError> {
+        self.validate_targets_exist(field, rows, creating_ids)?;
+        let scalar = match field {
+            FileRelationshipField::Entity => true,
+            FileRelationshipField::Feature => true,
+            FileRelationshipField::Field => true,
+            FileRelationshipField::UseCase => true,
         };
         crate::database::hashmap_store::validate_junction_updates(
             self.resolve_junction(field),
             rows,
             scalar,
         )
+    }
+
+    /// The targets the to-one fields of `entities` name, checked as
+    /// [`validate_targets_exist`](Self::validate_targets_exist) checks a list. A required field
+    /// that holds 0 has not been given a row yet: 0 names none, and is not checked.
+    fn validate_to_one_targets_exist(
+        &self,
+        entities: &[File],
+        _creating_ids: &[EntityId],
+    ) -> Result<(), RepositoryError> {
+        self.validate_targets_exist(
+            &FileRelationshipField::Feature,
+            &entities
+                .iter()
+                .map(|e| (e.id, e.feature.into_iter().collect::<Vec<EntityId>>()))
+                .collect::<Vec<_>>(),
+            _creating_ids,
+        )?;
+        self.validate_targets_exist(
+            &FileRelationshipField::Entity,
+            &entities
+                .iter()
+                .map(|e| (e.id, e.entity.into_iter().collect::<Vec<EntityId>>()))
+                .collect::<Vec<_>>(),
+            _creating_ids,
+        )?;
+        self.validate_targets_exist(
+            &FileRelationshipField::UseCase,
+            &entities
+                .iter()
+                .map(|e| (e.id, e.use_case.into_iter().collect::<Vec<EntityId>>()))
+                .collect::<Vec<_>>(),
+            _creating_ids,
+        )?;
+        self.validate_targets_exist(
+            &FileRelationshipField::Field,
+            &entities
+                .iter()
+                .map(|e| (e.id, e.field.into_iter().collect::<Vec<EntityId>>()))
+                .collect::<Vec<_>>(),
+            _creating_ids,
+        )?;
+        let _ = entities;
+        Ok(())
+    }
+
+    /// Refuse a batch that names a row this table does not hold: an update writes rows that
+    /// exist, and never brings one back.
+    fn validate_rows_exist(&self, entities: &[File]) -> Result<(), RepositoryError> {
+        let rows = read_or_recover(&self.store.files);
+        if let Some(missing) = entities
+            .iter()
+            .find(|entity| !rows.contains_key(&entity.id))
+        {
+            return Err(RepositoryError::ConstraintViolation(format!(
+                "update: File {} does not exist",
+                missing.id
+            )));
+        }
+        Ok(())
     }
 
     fn hydrate(&self, entity: &mut File) {
@@ -176,6 +251,10 @@ impl<'a> FileTable for FileHashMapTable<'a> {
             })
             .collect();
 
+        self.validate_to_one_targets_exist(
+            &entities,
+            &entities.iter().map(|e| e.id).collect::<Vec<_>>(),
+        )?;
         let mut created = Vec::with_capacity(entities.len());
         let mut file_map = write_or_recover(&self.store.files);
 
@@ -274,6 +353,7 @@ impl<'a> FileTable for FileHashMapTable<'a> {
 
     // Scalar-only update: writes entity data but does NOT touch junction tables.
     fn update_multi(&mut self, entities: &[File]) -> Result<Vec<File>, RepositoryError> {
+        self.validate_rows_exist(entities)?;
         let mut file_map = write_or_recover(&self.store.files);
         for entity in entities {
             file_map.insert(entity.id, entity.clone());
@@ -303,6 +383,9 @@ impl<'a> FileTable for FileHashMapTable<'a> {
         &mut self,
         entities: &[File],
     ) -> Result<Vec<File>, RepositoryError> {
+        self.validate_rows_exist(entities)?;
+
+        self.validate_to_one_targets_exist(entities, &[])?;
         let mut file_map = write_or_recover(&self.store.files);
         for entity in entities {
             file_map.insert(entity.id, entity.clone());

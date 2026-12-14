@@ -81,7 +81,7 @@ Updates scalar fields only (no relationship changes). Accepts `UpdateCarDto` whi
 QCoro::Task<QList<CarDto>> updateWithRelationships(const QList<CarDto> &cars);
 ```
 
-Updates both scalar fields and relationship (junction table) data. Accepts the full `CarDto`. Use this when you need to change relationship fields alongside scalar fields in a single atomic operation.
+Updates both scalar fields and relationship (junction table) data. Accepts the full `CarDto`. Use this when you need to change relationship fields alongside scalar fields in a single atomic operation. Every target of every relationship field must exist, as for `setRelationshipIds` (a required to-one field that holds 0 has none yet and is not checked); otherwise the command fails and writes nothing. `create` and `createOrphans` check the same. The undo and the redo of `updateWithRelationships` check it too, and fail while a target they would write back is gone.
 
 #### remove
 

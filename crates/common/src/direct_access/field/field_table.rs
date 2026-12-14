@@ -42,16 +42,16 @@ impl<'a> FieldHashMapTable<'a> {
         }
     }
 
-    /// Validate a batch of row replacements for one relationship before any is
-    /// written. Costs O(targets in `rows`): exclusivity is checked against the
-    /// junction's reverse index, never by walking the relationship's other rows.
-    fn validate_relationship_updates(
+    /// Check that every target `rows` names for `field` has a row of its entity: what any write
+    /// of a relationship checks first, for every kind of relationship. `creating_ids` are rows of
+    /// this entity created in the same batch, which a self-referential field may name.
+    fn validate_targets_exist(
         &self,
         field: &FieldRelationshipField,
         rows: &[(EntityId, Vec<EntityId>)],
         _creating_ids: &[EntityId],
     ) -> Result<(), RepositoryError> {
-        let scalar = match field {
+        match field {
             FieldRelationshipField::Entity => {
                 let targets = read_or_recover(&self.store.entities);
                 let missing: Vec<_> = rows
@@ -66,14 +66,65 @@ impl<'a> FieldHashMapTable<'a> {
                         ids: missing,
                     });
                 }
-                true
             }
+        }
+        Ok(())
+    }
+
+    /// Validate a batch of row replacements for one relationship before any is
+    /// written. Costs O(targets in `rows`): exclusivity is checked against the
+    /// junction's reverse index, never by walking the relationship's other rows.
+    fn validate_relationship_updates(
+        &self,
+        field: &FieldRelationshipField,
+        rows: &[(EntityId, Vec<EntityId>)],
+        creating_ids: &[EntityId],
+    ) -> Result<(), RepositoryError> {
+        self.validate_targets_exist(field, rows, creating_ids)?;
+        let scalar = match field {
+            FieldRelationshipField::Entity => true,
         };
         crate::database::hashmap_store::validate_junction_updates(
             self.resolve_junction(field),
             rows,
             scalar,
         )
+    }
+
+    /// The targets the to-one fields of `entities` name, checked as
+    /// [`validate_targets_exist`](Self::validate_targets_exist) checks a list. A required field
+    /// that holds 0 has not been given a row yet: 0 names none, and is not checked.
+    fn validate_to_one_targets_exist(
+        &self,
+        entities: &[Field],
+        _creating_ids: &[EntityId],
+    ) -> Result<(), RepositoryError> {
+        self.validate_targets_exist(
+            &FieldRelationshipField::Entity,
+            &entities
+                .iter()
+                .map(|e| (e.id, e.entity.into_iter().collect::<Vec<EntityId>>()))
+                .collect::<Vec<_>>(),
+            _creating_ids,
+        )?;
+        let _ = entities;
+        Ok(())
+    }
+
+    /// Refuse a batch that names a row this table does not hold: an update writes rows that
+    /// exist, and never brings one back.
+    fn validate_rows_exist(&self, entities: &[Field]) -> Result<(), RepositoryError> {
+        let rows = read_or_recover(&self.store.fields);
+        if let Some(missing) = entities
+            .iter()
+            .find(|entity| !rows.contains_key(&entity.id))
+        {
+            return Err(RepositoryError::ConstraintViolation(format!(
+                "update: Field {} does not exist",
+                missing.id
+            )));
+        }
+        Ok(())
     }
 
     fn hydrate(&self, entity: &mut Field) {
@@ -113,6 +164,10 @@ impl<'a> FieldTable for FieldHashMapTable<'a> {
             })
             .collect();
 
+        self.validate_to_one_targets_exist(
+            &entities,
+            &entities.iter().map(|e| e.id).collect::<Vec<_>>(),
+        )?;
         let mut created = Vec::with_capacity(entities.len());
         let mut field_map = write_or_recover(&self.store.fields);
 
@@ -196,6 +251,7 @@ impl<'a> FieldTable for FieldHashMapTable<'a> {
 
     // Scalar-only update: writes entity data but does NOT touch junction tables.
     fn update_multi(&mut self, entities: &[Field]) -> Result<Vec<Field>, RepositoryError> {
+        self.validate_rows_exist(entities)?;
         let mut field_map = write_or_recover(&self.store.fields);
         for entity in entities {
             field_map.insert(entity.id, entity.clone());
@@ -225,6 +281,9 @@ impl<'a> FieldTable for FieldHashMapTable<'a> {
         &mut self,
         entities: &[Field],
     ) -> Result<Vec<Field>, RepositoryError> {
+        self.validate_rows_exist(entities)?;
+
+        self.validate_to_one_targets_exist(entities, &[])?;
         let mut field_map = write_or_recover(&self.store.fields);
         for entity in entities {
             field_map.insert(entity.id, entity.clone());

@@ -1618,6 +1618,13 @@ macro_rules! impl_leaf_entity_table {
 
             fn update_multi(&mut self, entities: &[$Entity]) -> Result<Vec<$Entity>, $crate::error::RepositoryError> {
                 let mut map = $crate::database::hashmap_store::write_or_recover(&self.store.$store_field);
+                // An update writes rows that exist, and never brings one back.
+                if let Some(missing) = entities.iter().find(|entity| !map.contains_key(&entity.id)) {
+                    return Err($crate::error::RepositoryError::ConstraintViolation(format!(
+                        "update: {} {} does not exist",
+                        $entity_name, missing.id
+                    )));
+                }
                 let mut result = Vec::with_capacity(entities.len());
                 for entity in entities {
                     map.insert(entity.id, entity.clone());

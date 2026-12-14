@@ -50,16 +50,16 @@ impl<'a> WorkspaceHashMapTable<'a> {
         }
     }
 
-    /// Validate a batch of row replacements for one relationship before any is
-    /// written. Costs O(targets in `rows`): exclusivity is checked against the
-    /// junction's reverse index, never by walking the relationship's other rows.
-    fn validate_relationship_updates(
+    /// Check that every target `rows` names for `field` has a row of its entity: what any write
+    /// of a relationship checks first, for every kind of relationship. `creating_ids` are rows of
+    /// this entity created in the same batch, which a self-referential field may name.
+    fn validate_targets_exist(
         &self,
         field: &WorkspaceRelationshipField,
         rows: &[(EntityId, Vec<EntityId>)],
         _creating_ids: &[EntityId],
     ) -> Result<(), RepositoryError> {
-        let scalar = match field {
+        match field {
             WorkspaceRelationshipField::Entities => {
                 let targets = read_or_recover(&self.store.entities);
                 let missing: Vec<_> = rows
@@ -74,7 +74,6 @@ impl<'a> WorkspaceHashMapTable<'a> {
                         ids: missing,
                     });
                 }
-                false
             }
             WorkspaceRelationshipField::Features => {
                 let targets = read_or_recover(&self.store.features);
@@ -90,7 +89,6 @@ impl<'a> WorkspaceHashMapTable<'a> {
                         ids: missing,
                     });
                 }
-                false
             }
             WorkspaceRelationshipField::Global => {
                 let targets = read_or_recover(&self.store.globals);
@@ -106,7 +104,6 @@ impl<'a> WorkspaceHashMapTable<'a> {
                         ids: missing,
                     });
                 }
-                true
             }
             WorkspaceRelationshipField::UserInterface => {
                 let targets = read_or_recover(&self.store.user_interfaces);
@@ -122,14 +119,92 @@ impl<'a> WorkspaceHashMapTable<'a> {
                         ids: missing,
                     });
                 }
-                true
             }
+        }
+        Ok(())
+    }
+
+    /// Validate a batch of row replacements for one relationship before any is
+    /// written. Costs O(targets in `rows`): exclusivity is checked against the
+    /// junction's reverse index, never by walking the relationship's other rows.
+    fn validate_relationship_updates(
+        &self,
+        field: &WorkspaceRelationshipField,
+        rows: &[(EntityId, Vec<EntityId>)],
+        creating_ids: &[EntityId],
+    ) -> Result<(), RepositoryError> {
+        self.validate_targets_exist(field, rows, creating_ids)?;
+        let scalar = match field {
+            WorkspaceRelationshipField::Entities => false,
+            WorkspaceRelationshipField::Features => false,
+            WorkspaceRelationshipField::Global => true,
+            WorkspaceRelationshipField::UserInterface => true,
         };
         crate::database::hashmap_store::validate_junction_updates(
             self.resolve_junction(field),
             rows,
             scalar,
         )
+    }
+
+    /// The targets the to-one fields of `entities` name, checked as
+    /// [`validate_targets_exist`](Self::validate_targets_exist) checks a list. A required field
+    /// that holds 0 has not been given a row yet: 0 names none, and is not checked.
+    fn validate_to_one_targets_exist(
+        &self,
+        entities: &[Workspace],
+        _creating_ids: &[EntityId],
+    ) -> Result<(), RepositoryError> {
+        self.validate_targets_exist(
+            &WorkspaceRelationshipField::Global,
+            &entities
+                .iter()
+                .map(|e| {
+                    (
+                        e.id,
+                        Some(e.global)
+                            .filter(|id| *id != EntityId::default())
+                            .into_iter()
+                            .collect::<Vec<EntityId>>(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            _creating_ids,
+        )?;
+        self.validate_targets_exist(
+            &WorkspaceRelationshipField::UserInterface,
+            &entities
+                .iter()
+                .map(|e| {
+                    (
+                        e.id,
+                        Some(e.user_interface)
+                            .filter(|id| *id != EntityId::default())
+                            .into_iter()
+                            .collect::<Vec<EntityId>>(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            _creating_ids,
+        )?;
+        let _ = entities;
+        Ok(())
+    }
+
+    /// Refuse a batch that names a row this table does not hold: an update writes rows that
+    /// exist, and never brings one back.
+    fn validate_rows_exist(&self, entities: &[Workspace]) -> Result<(), RepositoryError> {
+        let rows = read_or_recover(&self.store.workspaces);
+        if let Some(missing) = entities
+            .iter()
+            .find(|entity| !rows.contains_key(&entity.id))
+        {
+            return Err(RepositoryError::ConstraintViolation(format!(
+                "update: Workspace {} does not exist",
+                missing.id
+            )));
+        }
+        Ok(())
     }
 
     fn hydrate(&self, entity: &mut Workspace) {
@@ -197,6 +272,10 @@ impl<'a> WorkspaceTable for WorkspaceHashMapTable<'a> {
                 .iter()
                 .map(|e| (e.id, e.features.clone()))
                 .collect::<Vec<_>>(),
+            &entities.iter().map(|e| e.id).collect::<Vec<_>>(),
+        )?;
+        self.validate_to_one_targets_exist(
+            &entities,
             &entities.iter().map(|e| e.id).collect::<Vec<_>>(),
         )?;
         let mut created = Vec::with_capacity(entities.len());
@@ -329,6 +408,7 @@ impl<'a> WorkspaceTable for WorkspaceHashMapTable<'a> {
 
     // Scalar-only update: writes entity data but does NOT touch junction tables.
     fn update_multi(&mut self, entities: &[Workspace]) -> Result<Vec<Workspace>, RepositoryError> {
+        self.validate_rows_exist(entities)?;
         let mut workspace_map = write_or_recover(&self.store.workspaces);
         for entity in entities {
             workspace_map.insert(entity.id, entity.clone());
@@ -361,6 +441,8 @@ impl<'a> WorkspaceTable for WorkspaceHashMapTable<'a> {
         &mut self,
         entities: &[Workspace],
     ) -> Result<Vec<Workspace>, RepositoryError> {
+        self.validate_rows_exist(entities)?;
+
         self.validate_relationship_updates(
             &WorkspaceRelationshipField::Entities,
             &entities
@@ -377,6 +459,7 @@ impl<'a> WorkspaceTable for WorkspaceHashMapTable<'a> {
                 .collect::<Vec<_>>(),
             &[],
         )?;
+        self.validate_to_one_targets_exist(entities, &[])?;
         let mut workspace_map = write_or_recover(&self.store.workspaces);
         for entity in entities {
             // one-to-one constraint check: ensure global is not already referenced by another workspace

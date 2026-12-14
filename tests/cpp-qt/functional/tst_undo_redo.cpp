@@ -124,6 +124,14 @@ class TestUndoRedo : public QObject
     // Undo and redo of a move are inverses, whatever another stack does
     void testMoveUndoRedoAreInverses();
 
+    // Every write names only rows that exist
+    void testUpdateWithRelationshipsRefusesMissingToOneTarget();
+    void testUpdateWithRelationshipsRefusesMissingListTarget();
+    void testCreateRefusesMissingTarget();
+    void testCreateAcceptsRequiredToOneFieldNotGivenYet();
+    void testUndoUpdateWithRelationshipsFailsWhileOldTargetIsGone();
+    void testRedoUpdateWithRelationshipsFailsWhileTargetIsGone();
+
   private:
     // Scaffold: Root → Workspace → Project (ready for tasks/tags)
     struct Scaffold
@@ -140,6 +148,7 @@ class TestUndoRedo : public QObject
     int createTeamMember(int workspaceId, const QString &name);
     int createProject(int workspaceId, const QString &title);
     void undoExpectingFailure();
+    void redoExpectingFailure();
     void doUndo();
     void doRedo();
     QList<int> projectTasks(int projectId);
@@ -1193,6 +1202,15 @@ void TestUndoRedo::undoExpectingFailure()
     QVERIFY(!spy.first().first().toBool());
 }
 
+void TestUndoRedo::redoExpectingFailure()
+{
+    QVERIFY(m_manager->canRedo(0));
+    QSignalSpy spy(m_manager, &FullCppQtApp::Common::UndoRedo::UndoRedoManager::commandFinished);
+    m_manager->redo(0);
+    QTRY_VERIFY_WITH_TIMEOUT(spy.count() >= 1, 5000);
+    QVERIFY(!spy.first().first().toBool());
+}
+
 // Removing a member tells the project it led (a weak one-to-one field).
 void TestUndoRedo::testRemovingTargetAnnouncesOneToOneReferrer()
 {
@@ -1735,6 +1753,126 @@ void TestUndoRedo::testMoveUndoRedoAreInverses()
             if (QTest::currentTestFailed())
                 QFAIL(context.constData());
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Every write names only rows that exist
+// ---------------------------------------------------------------------------
+// The Rust suite checks the same in test_relationship_targets.rs.
+
+static constexpr int Missing = 999999;
+
+// updateWithRelationships checked no target at all: a to-one field took an id that names no row,
+// and the junction tables have no foreign key to refuse it.
+void TestUndoRedo::testUpdateWithRelationshipsRefusesMissingToOneTarget()
+{
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"T"_s);
+    m_manager->clearAllStacks();
+    auto dto = QCoro::waitFor(m_taskCtrl->get({task})).first();
+    dto.category = Missing;
+    dto.title = u"renamed"_s;
+
+    QVERIFY(QCoro::waitFor(m_taskCtrl->updateWithRelationships({dto})).isEmpty());
+    const auto after = QCoro::waitFor(m_taskCtrl->get({task})).first();
+    QCOMPARE(after.category, std::optional<int>());
+    QCOMPARE(after.title, u"T"_s);
+    QVERIFY(!m_manager->canUndo(0));
+}
+
+// The same for a list field.
+void TestUndoRedo::testUpdateWithRelationshipsRefusesMissingListTarget()
+{
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"T"_s);
+    int tag = createTag(s.workspaceId, u"kept"_s, u"#ffffff"_s);
+    auto dto = QCoro::waitFor(m_taskCtrl->get({task})).first();
+    dto.tags = {tag, Missing};
+
+    QVERIFY(QCoro::waitFor(m_taskCtrl->updateWithRelationships({dto})).isEmpty());
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->get({task})).first().tags, QList<int>());
+}
+
+// create checked no target either.
+void TestUndoRedo::testCreateRefusesMissingTarget()
+{
+    auto s = createScaffold();
+    const auto before = projectTasks(s.projectId);
+    DA::Task::CreateTaskDto withCategory;
+    withCategory.title = u"T"_s;
+    withCategory.dueDate = QDateTime::currentDateTimeUtc();
+    withCategory.category = Missing;
+    QVERIFY(QCoro::waitFor(m_taskCtrl->create({withCategory}, s.projectId)).isEmpty());
+
+    DA::Task::CreateTaskDto withTags;
+    withTags.title = u"T"_s;
+    withTags.dueDate = QDateTime::currentDateTimeUtc();
+    withTags.tags = {Missing};
+    QVERIFY(QCoro::waitFor(m_taskCtrl->create({withTags}, s.projectId)).isEmpty());
+
+    QCOMPARE(projectTasks(s.projectId), before);
+}
+
+// A required to-one field holds 0 until it is given a row: 0 names no row and is not a target to
+// check. A project is created before its settings.
+void TestUndoRedo::testCreateAcceptsRequiredToOneFieldNotGivenYet()
+{
+    auto s = createScaffold();
+    QVERIFY(createProject(s.workspaceId, u"P2"_s) > 0);
+}
+
+// A task's category is changed from c1 to c2, then c1 is removed on another stack. The undo would
+// give the task back a category that does not exist: it fails and changes nothing, each time.
+void TestUndoRedo::testUndoUpdateWithRelationshipsFailsWhileOldTargetIsGone()
+{
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"T"_s);
+    int c1 = createCategory(s.workspaceId, u"c1"_s);
+    int c2 = createCategory(s.workspaceId, u"c2"_s);
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Category, {c1}));
+    m_manager->clearAllStacks();
+
+    auto dto = QCoro::waitFor(m_taskCtrl->get({task})).first();
+    dto.category = c2;
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->updateWithRelationships({dto})).size(), 1);
+    DA::Category::CategoryController otherCategoryCtrl(this, 1);
+    QCoro::waitFor(otherCategoryCtrl.remove({c1}));
+    QTest::qWait(50);
+
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        undoExpectingFailure();
+        QCOMPARE(taskCategory(task), QList<int>({c2}));
+        QVERIFY(m_manager->canUndo(0));
+        QVERIFY(!m_manager->canRedo(0));
+    }
+}
+
+// The redo has the same duty: a task is given category c1, the update is undone, the category is
+// removed on another stack, then the update redone.
+void TestUndoRedo::testRedoUpdateWithRelationshipsFailsWhileTargetIsGone()
+{
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"T"_s);
+    int c1 = createCategory(s.workspaceId, u"c1"_s);
+    m_manager->clearAllStacks();
+
+    auto dto = QCoro::waitFor(m_taskCtrl->get({task})).first();
+    dto.category = c1;
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->updateWithRelationships({dto})).size(), 1);
+    doUndo();
+    QCOMPARE(taskCategory(task), QList<int>());
+    DA::Category::CategoryController otherCategoryCtrl(this, 1);
+    QCoro::waitFor(otherCategoryCtrl.remove({c1}));
+    QTest::qWait(50);
+
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        redoExpectingFailure();
+        QCOMPARE(taskCategory(task), QList<int>());
+        QVERIFY(m_manager->canRedo(0));
+        QVERIFY(!m_manager->canUndo(0));
     }
 }
 

@@ -46,16 +46,16 @@ impl<'a> UseCaseHashMapTable<'a> {
         }
     }
 
-    /// Validate a batch of row replacements for one relationship before any is
-    /// written. Costs O(targets in `rows`): exclusivity is checked against the
-    /// junction's reverse index, never by walking the relationship's other rows.
-    fn validate_relationship_updates(
+    /// Check that every target `rows` names for `field` has a row of its entity: what any write
+    /// of a relationship checks first, for every kind of relationship. `creating_ids` are rows of
+    /// this entity created in the same batch, which a self-referential field may name.
+    fn validate_targets_exist(
         &self,
         field: &UseCaseRelationshipField,
         rows: &[(EntityId, Vec<EntityId>)],
         _creating_ids: &[EntityId],
     ) -> Result<(), RepositoryError> {
-        let scalar = match field {
+        match field {
             UseCaseRelationshipField::DtoIn => {
                 let targets = read_or_recover(&self.store.dtos);
                 let missing: Vec<_> = rows
@@ -70,7 +70,6 @@ impl<'a> UseCaseHashMapTable<'a> {
                         ids: missing,
                     });
                 }
-                true
             }
             UseCaseRelationshipField::DtoOut => {
                 let targets = read_or_recover(&self.store.dtos);
@@ -86,7 +85,6 @@ impl<'a> UseCaseHashMapTable<'a> {
                         ids: missing,
                     });
                 }
-                true
             }
             UseCaseRelationshipField::Entities => {
                 let targets = read_or_recover(&self.store.entities);
@@ -102,14 +100,75 @@ impl<'a> UseCaseHashMapTable<'a> {
                         ids: missing,
                     });
                 }
-                false
             }
+        }
+        Ok(())
+    }
+
+    /// Validate a batch of row replacements for one relationship before any is
+    /// written. Costs O(targets in `rows`): exclusivity is checked against the
+    /// junction's reverse index, never by walking the relationship's other rows.
+    fn validate_relationship_updates(
+        &self,
+        field: &UseCaseRelationshipField,
+        rows: &[(EntityId, Vec<EntityId>)],
+        creating_ids: &[EntityId],
+    ) -> Result<(), RepositoryError> {
+        self.validate_targets_exist(field, rows, creating_ids)?;
+        let scalar = match field {
+            UseCaseRelationshipField::DtoIn => true,
+            UseCaseRelationshipField::DtoOut => true,
+            UseCaseRelationshipField::Entities => false,
         };
         crate::database::hashmap_store::validate_junction_updates(
             self.resolve_junction(field),
             rows,
             scalar,
         )
+    }
+
+    /// The targets the to-one fields of `entities` name, checked as
+    /// [`validate_targets_exist`](Self::validate_targets_exist) checks a list. A required field
+    /// that holds 0 has not been given a row yet: 0 names none, and is not checked.
+    fn validate_to_one_targets_exist(
+        &self,
+        entities: &[UseCase],
+        _creating_ids: &[EntityId],
+    ) -> Result<(), RepositoryError> {
+        self.validate_targets_exist(
+            &UseCaseRelationshipField::DtoIn,
+            &entities
+                .iter()
+                .map(|e| (e.id, e.dto_in.into_iter().collect::<Vec<EntityId>>()))
+                .collect::<Vec<_>>(),
+            _creating_ids,
+        )?;
+        self.validate_targets_exist(
+            &UseCaseRelationshipField::DtoOut,
+            &entities
+                .iter()
+                .map(|e| (e.id, e.dto_out.into_iter().collect::<Vec<EntityId>>()))
+                .collect::<Vec<_>>(),
+            _creating_ids,
+        )?;
+        let _ = entities;
+        Ok(())
+    }
+
+    /// Refuse a batch that names a row this table does not hold: an update writes rows that
+    /// exist, and never brings one back.
+    fn validate_rows_exist(&self, entities: &[UseCase]) -> Result<(), RepositoryError> {
+        let rows = read_or_recover(&self.store.use_cases);
+        if let Some(missing) = entities
+            .iter()
+            .find(|entity| !rows.contains_key(&entity.id))
+        {
+            return Err(RepositoryError::ConstraintViolation(format!(
+                "update: UseCase {} does not exist",
+                missing.id
+            )));
+        }
+        Ok(())
     }
 
     fn hydrate(&self, entity: &mut UseCase) {
@@ -159,6 +218,10 @@ impl<'a> UseCaseTable for UseCaseHashMapTable<'a> {
                 .iter()
                 .map(|e| (e.id, e.entities.clone()))
                 .collect::<Vec<_>>(),
+            &entities.iter().map(|e| e.id).collect::<Vec<_>>(),
+        )?;
+        self.validate_to_one_targets_exist(
+            &entities,
             &entities.iter().map(|e| e.id).collect::<Vec<_>>(),
         )?;
         let mut created = Vec::with_capacity(entities.len());
@@ -291,6 +354,7 @@ impl<'a> UseCaseTable for UseCaseHashMapTable<'a> {
 
     // Scalar-only update: writes entity data but does NOT touch junction tables.
     fn update_multi(&mut self, entities: &[UseCase]) -> Result<Vec<UseCase>, RepositoryError> {
+        self.validate_rows_exist(entities)?;
         let mut use_case_map = write_or_recover(&self.store.use_cases);
         for entity in entities {
             use_case_map.insert(entity.id, entity.clone());
@@ -320,6 +384,8 @@ impl<'a> UseCaseTable for UseCaseHashMapTable<'a> {
         &mut self,
         entities: &[UseCase],
     ) -> Result<Vec<UseCase>, RepositoryError> {
+        self.validate_rows_exist(entities)?;
+
         self.validate_relationship_updates(
             &UseCaseRelationshipField::Entities,
             &entities
@@ -328,6 +394,7 @@ impl<'a> UseCaseTable for UseCaseHashMapTable<'a> {
                 .collect::<Vec<_>>(),
             &[],
         )?;
+        self.validate_to_one_targets_exist(entities, &[])?;
         let mut use_case_map = write_or_recover(&self.store.use_cases);
         for entity in entities {
             // one-to-one constraint check: ensure dto_in is not already referenced by another use_case

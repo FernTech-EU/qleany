@@ -69,3 +69,6 @@ mod test_restore_validity;
 
 #[cfg(test)]
 mod test_ordered_list_scenarios;
+
+#[cfg(test)]
+mod test_relationship_targets;

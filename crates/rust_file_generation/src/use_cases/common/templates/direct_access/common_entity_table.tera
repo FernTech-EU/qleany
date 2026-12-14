@@ -73,16 +73,16 @@ impl<'a> {{ s.entities[e].pascal_name }}HashMapTable<'a> {
         }
     }
 
-    /// Validate a batch of row replacements for one relationship before any is
-    /// written. Costs O(targets in `rows`): exclusivity is checked against the
-    /// junction's reverse index, never by walking the relationship's other rows.
-    fn validate_relationship_updates(
+    /// Check that every target `rows` names for `field` has a row of its entity: what any write
+    /// of a relationship checks first, for every kind of relationship. `creating_ids` are rows of
+    /// this entity created in the same batch, which a self-referential field may name.
+    fn validate_targets_exist(
         &self,
         field: &{{ s.entities[e].pascal_name }}RelationshipField,
         rows: &[(EntityId, Vec<EntityId>)],
         _creating_ids: &[EntityId],
     ) -> Result<(), RepositoryError> {
-        let scalar = match field {
+        match field {
             {% for rid, r in s.entities[e].forward_relationships %}
             {{ s.entities[e].pascal_name }}RelationshipField::{{ r.field_pascal_name }} => {
                 let targets = read_or_recover(&self.store.{{ s.entities[r.inner.right_entity].snake_name | pluralize }});
@@ -102,11 +102,69 @@ impl<'a> {{ s.entities[e].pascal_name }}HashMapTable<'a> {
                 if !missing.is_empty() {
                     return Err(RepositoryError::MissingRelationshipTarget { operation: "relationship update", ids: missing });
                 }
-                {{ r.inner.relationship_type == "OneToOne" or r.inner.relationship_type == "ManyToOne" }}
             }
+            {%- endfor %}
+        }
+        Ok(())
+    }
+
+    /// Validate a batch of row replacements for one relationship before any is
+    /// written. Costs O(targets in `rows`): exclusivity is checked against the
+    /// junction's reverse index, never by walking the relationship's other rows.
+    fn validate_relationship_updates(
+        &self,
+        field: &{{ s.entities[e].pascal_name }}RelationshipField,
+        rows: &[(EntityId, Vec<EntityId>)],
+        creating_ids: &[EntityId],
+    ) -> Result<(), RepositoryError> {
+        self.validate_targets_exist(field, rows, creating_ids)?;
+        let scalar = match field {
+            {% for rid, r in s.entities[e].forward_relationships %}
+            {{ s.entities[e].pascal_name }}RelationshipField::{{ r.field_pascal_name }} => {{ r.inner.relationship_type == "OneToOne" or r.inner.relationship_type == "ManyToOne" }},
             {%- endfor %}
         };
         crate::database::hashmap_store::validate_junction_updates(self.resolve_junction(field), rows, scalar)
+    }
+
+    /// The targets the to-one fields of `entities` name, checked as
+    /// [`validate_targets_exist`](Self::validate_targets_exist) checks a list. A required field
+    /// that holds 0 has not been given a row yet: 0 names none, and is not checked.
+    fn validate_to_one_targets_exist(
+        &self,
+        entities: &[{{ s.entities[e].pascal_name }}],
+        _creating_ids: &[EntityId],
+    ) -> Result<(), RepositoryError> {
+        {%- for f in s.entities[e].fields %}
+        {%- if f.inner.field_type == "Entity" and not f.is_list %}
+        self.validate_targets_exist(
+            &{{ s.entities[e].pascal_name }}RelationshipField::{{ f.pascal_name }},
+            &entities
+                .iter()
+                {%- if f.optional %}
+                .map(|e| (e.id, e.{{ f.snake_name }}.into_iter().collect::<Vec<EntityId>>()))
+                {%- else %}
+                .map(|e| (e.id, Some(e.{{ f.snake_name }}).filter(|id| *id != EntityId::default()).into_iter().collect::<Vec<EntityId>>()))
+                {%- endif %}
+                .collect::<Vec<_>>(),
+            _creating_ids,
+        )?;
+        {%- endif %}
+        {%- endfor %}
+        let _ = entities;
+        Ok(())
+    }
+
+    /// Refuse a batch that names a row this table does not hold: an update writes rows that
+    /// exist, and never brings one back.
+    fn validate_rows_exist(&self, entities: &[{{ s.entities[e].pascal_name }}]) -> Result<(), RepositoryError> {
+        let rows = read_or_recover(&self.store.{{ s.entities[e].snake_name | pluralize }});
+        if let Some(missing) = entities.iter().find(|entity| !rows.contains_key(&entity.id)) {
+            return Err(RepositoryError::ConstraintViolation(format!(
+                "update: {{ s.entities[e].pascal_name }} {} does not exist",
+                missing.id
+            )));
+        }
+        Ok(())
     }
 
     fn hydrate(&self, entity: &mut {{ s.entities[e].pascal_name }}) {
@@ -170,6 +228,7 @@ impl<'a> {{ s.entities[e].pascal_name }}Table for {{ s.entities[e].pascal_name }
         )?;
         {%- endif %}
         {%- endfor %}
+        self.validate_to_one_targets_exist(&entities, &entities.iter().map(|e| e.id).collect::<Vec<_>>())?;
         let mut created = Vec::with_capacity(entities.len());
         let mut {{ s.entities[e].snake_name }}_map = write_or_recover(&self.store.{{ s.entities[e].snake_name | pluralize }});
 
@@ -278,6 +337,7 @@ impl<'a> {{ s.entities[e].pascal_name }}Table for {{ s.entities[e].pascal_name }
 
     // Scalar-only update: writes entity data but does NOT touch junction tables.
     fn update_multi(&mut self, entities: &[{{ s.entities[e].pascal_name }}]) -> Result<Vec<{{ s.entities[e].pascal_name }}>, RepositoryError> {
+        self.validate_rows_exist(entities)?;
         let mut {{ s.entities[e].snake_name }}_map = write_or_recover(&self.store.{{ s.entities[e].snake_name | pluralize }});
         for entity in entities {
             {{ s.entities[e].snake_name }}_map.insert(entity.id, entity.clone());
@@ -304,6 +364,7 @@ impl<'a> {{ s.entities[e].pascal_name }}Table for {{ s.entities[e].pascal_name }
     }
 
     fn update_with_relationships_multi(&mut self, entities: &[{{ s.entities[e].pascal_name }}]) -> Result<Vec<{{ s.entities[e].pascal_name }}>, RepositoryError> {
+        self.validate_rows_exist(entities)?;
         {% for f in s.entities[e].fields %}
         {%- if f.inner.field_type == "Entity" and f.is_list %}
         self.validate_relationship_updates(
@@ -313,6 +374,7 @@ impl<'a> {{ s.entities[e].pascal_name }}Table for {{ s.entities[e].pascal_name }
         )?;
         {%- endif %}
         {%- endfor %}
+        self.validate_to_one_targets_exist(entities, &[])?;
         let mut {{ s.entities[e].snake_name }}_map = write_or_recover(&self.store.{{ s.entities[e].snake_name | pluralize }});
         for entity in entities {
             {% for f in s.entities[e].fields %}

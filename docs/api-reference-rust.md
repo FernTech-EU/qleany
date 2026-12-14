@@ -159,7 +159,7 @@ pub fn update_with_relationships(
 ) -> Result<CarDto>
 ```
 
-Updates both scalar fields and relationship (junction table) data. Accepts the full `CarDto`. Use when you need to change relationship fields alongside scalar fields.
+Updates both scalar fields and relationship (junction table) data. Accepts the full `CarDto`. Use when you need to change relationship fields alongside scalar fields. Every target of every relationship field must exist, as for `set_relationship` (a required to-one field that holds 0 has none yet and is not checked); otherwise the call returns `MissingRelationshipTarget` and writes nothing. Its undo and its redo check the same, and fail while a target they would write back is gone.
 
 The event it emits says what changed. If a scalar field changed (or nothing did), it is one `CarUpdated` without `data`. If only relationships changed, it is one `CarUpdated` per changed relationship with `"<Field>:<ids>"` in `data`, the form `set_relationship` uses.
 

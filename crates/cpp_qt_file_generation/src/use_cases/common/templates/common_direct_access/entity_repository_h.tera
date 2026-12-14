@@ -131,6 +131,9 @@ class {{ ent.pascal_name }}Repository : public I{{ ent.pascal_name }}Repository
 
     {%- if ent.forward_relationships %}
     void emitRelationshipChanged(int {{ ent.camel_name }}Id, {{ ent.pascal_name }}RelationshipField rel, const QList<int> &relatedIds) const;
+    // Throws unless every target the relationship fields of `entities` name exists, as
+    // setRelationshipIds checks: a write never stores an id that names no row.
+    void checkTargetsExist(const QList<SCE::{{ ent.pascal_name }}> &entities, const char *operation) const;
     {%- endif %}
 };
 
