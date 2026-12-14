@@ -346,6 +346,33 @@ the undo. Regenerate `common/src/direct_access/use_cases/move_relationship.rs` (
 `common/direct_access/use_case_helpers/move_relationship_ids_uc.h` and
 `common/database/junction_table_ops/ordered_one_to_many.cpp` (C++/Qt).
 
+### Fixed (C++/Qt): a statement that failed was logged and the command committed
+
+C++/Qt. The SQL of the restore of removed rows (`SnapshotUtil`), of the
+ordered junction tables (`OrderedOneToMany`) and of the entity tables logged a
+failed statement with `qCritical` and went on, so the command committed what
+the statements before it had written: the undo of a removal whose junction
+INSERT failed brought the task back without its tags and announced it as
+created. A failed probe read as an answer: "owner present", "place free". And a
+failed read returned an empty list, which a write could then store: the owner
+list a removal rewrites is read first.
+
+Every statement on those paths now throws `std::runtime_error` when it fails
+(the snapshot captures, the restore's writes and probes, the reads and writes
+of `OrderedOneToMany`, and the inserts, updates, reads and deletes of
+`<Entity>Table`). The use case rolls its transaction back and the command
+fails (`commandFinished(false)`); a query fails the same way through the query
+handler. An undo that fails this way stays at the head of its stack, as in
+[What a failed undo or redo leaves](#what-a-failed-undo-or-redo-leaves).
+
+The junction tables of the other kinds (`OneToOne`, `ManyToOne`,
+`UnorderedOneToMany`, `UnorderedManyToMany`) were not changed: their failed
+statements are still logged and skipped. Regenerate
+`common/database/snapshot_types.h`,
+`common/database/junction_table_ops/ordered_one_to_many.cpp` and
+`common/direct_access/*/*_table.cpp`. Rust's store has no statement that can
+fail this way.
+
 ### Changed (C++/Qt): a move of an id the list does not hold is refused
 
 C++/Qt. `moveRelationshipIds` of an id its ordered list does not hold, or of

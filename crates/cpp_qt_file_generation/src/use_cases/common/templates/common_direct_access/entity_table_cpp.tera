@@ -180,11 +180,10 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
         {%- endif %}
     {%- endfor %}
 
+        // A statement that fails fails the command: its transaction is rolled back rather than
+        // committed with the rows written before it
         if (!q.exec())
-        {
-            qCritical() << "Failed to insert {{ ent.pascal_name }}:" << q.lastError().text();
-            return {};
-        }
+            throw std::runtime_error(QStringLiteral("Failed to insert {{ ent.pascal_name }}: %1").arg(q.lastError().text()).toStdString());
 
         // Retrieve the auto-generated id
         if (!hasExplicitId)
@@ -281,7 +280,9 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
         {%- endif %}
     {%- endfor %}
 
-        if (q.exec() && q.numRowsAffected() > 0)
+        if (!q.exec())
+            throw std::runtime_error(QStringLiteral("Failed to update {{ ent.pascal_name }}: %1").arg(q.lastError().text()).toStdString());
+        if (q.numRowsAffected() > 0)
         {
             updatedIds.append(r.id);
         }
@@ -364,7 +365,9 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
         {%- endif %}
     {%- endfor %}
 
-        if (q.exec() && q.numRowsAffected() > 0)
+        if (!q.exec())
+            throw std::runtime_error(QStringLiteral("Failed to update {{ ent.pascal_name }}: %1").arg(q.lastError().text()).toStdString());
+        if (q.numRowsAffected() > 0)
         {
             // Handle junction table relationships
             {%- for f in ent.fields %}
@@ -421,7 +424,8 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
     for (int id : ids)
         q.addBindValue(id);
 
-    if (q.exec())
+    if (!q.exec())
+        throw std::runtime_error(QStringLiteral("Failed to read {{ ent.pascal_name }}: %1").arg(q.lastError().text()).toStdString());
     {
         QList<int> foundIds;
         while (q.next())
@@ -581,7 +585,8 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
     QSqlQuery q(db);
     q.prepare(sql);
 
-    if (q.exec())
+    if (!q.exec())
+        throw std::runtime_error(QStringLiteral("Failed to read {{ ent.pascal_name }}: %1").arg(q.lastError().text()).toStdString());
     {
         QList<int> foundIds;
         while (q.next())
@@ -764,7 +769,9 @@ QList<int> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Table::removeMany(cons
         q.addBindValue(id);
 
     QList<int> removed;
-    if (q.exec() && q.numRowsAffected() > 0)
+    if (!q.exec())
+        throw std::runtime_error(QStringLiteral("Failed to remove {{ ent.pascal_name }}: %1").arg(q.lastError().text()).toStdString());
+    if (q.numRowsAffected() > 0)
     {
         // If all rows were deleted, return all ids; otherwise fall back to per-id verification
         if (q.numRowsAffected() == ids.size())
@@ -788,11 +795,10 @@ QList<int> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Table::removeMany(cons
                 selectQ.addBindValue(id);
 
             QSet<int> remainingIds;
-            if (selectQ.exec())
-            {
-                while (selectQ.next())
-                    remainingIds.insert(selectQ.value(0).toInt());
-            }
+            if (!selectQ.exec())
+                throw std::runtime_error(QStringLiteral("Failed to read {{ ent.pascal_name }}: %1").arg(selectQ.lastError().text()).toStdString());
+            while (selectQ.next())
+                remainingIds.insert(selectQ.value(0).toInt());
 
             for (int id : ids)
             {

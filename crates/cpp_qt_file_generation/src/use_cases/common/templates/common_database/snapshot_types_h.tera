@@ -72,20 +72,16 @@ class SnapshotUtil
         for (int id : ids)
             q.addBindValue(id);
 
-        if (q.exec())
+        // A snapshot that misses rows would restore less than was removed: a failed read fails
+        // the command
+        execOrThrow(q, "captureRowsByIds");
+        const QSqlRecord rec = q.record();
+        while (q.next())
         {
-            const QSqlRecord rec = q.record();
-            while (q.next())
-            {
-                QVariantMap row;
-                for (int i = 0; i < rec.count(); ++i)
-                    row.insert(rec.fieldName(i), q.value(i));
-                snap.rows.append(std::move(row));
-            }
-        }
-        else
-        {
-            qCritical() << "SnapshotUtil::captureRowsByIds failed:" << q.lastError().text();
+            QVariantMap row;
+            for (int i = 0; i < rec.count(); ++i)
+                row.insert(rec.fieldName(i), q.value(i));
+            snap.rows.append(std::move(row));
         }
         return snap;
     }
@@ -114,20 +110,16 @@ class SnapshotUtil
         for (int id : leftIds)
             q.addBindValue(id);
 
-        if (q.exec())
+        // A snapshot that misses rows would restore less than was removed: a failed read fails
+        // the command
+        execOrThrow(q, "captureJunctionByLeft");
+        const QSqlRecord rec = q.record();
+        while (q.next())
         {
-            const QSqlRecord rec = q.record();
-            while (q.next())
-            {
-                QVariantMap row;
-                for (int i = 0; i < rec.count(); ++i)
-                    row.insert(rec.fieldName(i), q.value(i));
-                snap.rows.append(std::move(row));
-            }
-        }
-        else
-        {
-            qCritical() << "SnapshotUtil::captureJunctionByLeft failed:" << q.lastError().text();
+            QVariantMap row;
+            for (int i = 0; i < rec.count(); ++i)
+                row.insert(rec.fieldName(i), q.value(i));
+            snap.rows.append(std::move(row));
         }
         return snap;
     }
@@ -156,20 +148,16 @@ class SnapshotUtil
         for (int id : rightIds)
             q.addBindValue(id);
 
-        if (q.exec())
+        // A snapshot that misses rows would restore less than was removed: a failed read fails
+        // the command
+        execOrThrow(q, "captureJunctionByRight");
+        const QSqlRecord rec = q.record();
+        while (q.next())
         {
-            const QSqlRecord rec = q.record();
-            while (q.next())
-            {
-                QVariantMap row;
-                for (int i = 0; i < rec.count(); ++i)
-                    row.insert(rec.fieldName(i), q.value(i));
-                snap.rows.append(std::move(row));
-            }
-        }
-        else
-        {
-            qCritical() << "SnapshotUtil::captureJunctionByRight failed:" << q.lastError().text();
+            QVariantMap row;
+            for (int i = 0; i < rec.count(); ++i)
+                row.insert(rec.fieldName(i), q.value(i));
+            snap.rows.append(std::move(row));
         }
         return snap;
     }
@@ -195,20 +183,16 @@ class SnapshotUtil
         for (int id : rightIds)
             q.addBindValue(id);
 
-        if (q.exec())
+        // A snapshot that misses rows would restore less than was removed: a failed read fails
+        // the command
+        execOrThrow(q, "captureJunctionOfLeftsHolding");
+        const QSqlRecord rec = q.record();
+        while (q.next())
         {
-            const QSqlRecord rec = q.record();
-            while (q.next())
-            {
-                QVariantMap row;
-                for (int i = 0; i < rec.count(); ++i)
-                    row.insert(rec.fieldName(i), q.value(i));
-                snap.rows.append(std::move(row));
-            }
-        }
-        else
-        {
-            qCritical() << "SnapshotUtil::captureJunctionOfLeftsHolding failed:" << q.lastError().text();
+            QVariantMap row;
+            for (int i = 0; i < rec.count(); ++i)
+                row.insert(rec.fieldName(i), q.value(i));
+            snap.rows.append(std::move(row));
         }
         return snap;
     }
@@ -337,8 +321,7 @@ class SnapshotUtil
             for (const QString &col : columns)
                 q.bindValue(":"_L1 + col, row.value(col));
 
-            if (!q.exec())
-                qCritical() << "SnapshotUtil::restoreRows failed:" << q.lastError().text();
+            execOrThrow(q, "restoreRows");
         }
     }
 
@@ -382,8 +365,7 @@ class SnapshotUtil
             if (!uniqueColumn.isEmpty())
                 q.bindValue(":held"_L1, row.value(uniqueColumn));
 
-            if (!q.exec())
-                qCritical() << "SnapshotUtil::insertValidJunctionRows failed:" << q.lastError().text();
+            execOrThrow(q, "insertValidJunctionRows");
         }
     }
 
@@ -397,9 +379,9 @@ class SnapshotUtil
         {
             q.prepare(sql);
             q.addBindValue(row.value("left_id"_L1));
-            if (!q.exec())
-                qCritical() << "SnapshotUtil::junctionLeftIsGone failed:" << q.lastError().text();
-            else if (!q.next())
+            // A probe that fails is not an answer: it fails the command
+            execOrThrow(q, "junctionLeftIsGone");
+            if (!q.next())
                 return true;
         }
         return false;
@@ -417,9 +399,8 @@ class SnapshotUtil
             q.prepare(sql);
             q.addBindValue(row.value("left_id"_L1));
             q.addBindValue(row.value("right_id"_L1));
-            if (!q.exec())
-                qCritical() << "SnapshotUtil::junctionPlaceIsTaken failed:" << q.lastError().text();
-            else if (q.next())
+            execOrThrow(q, "junctionPlaceIsTaken");
+            if (q.next())
                 return true;
         }
         return false;
@@ -455,8 +436,7 @@ class SnapshotUtil
         for (int id : leftIds)
             dq.addBindValue(id);
 
-        if (!dq.exec())
-            qCritical() << "SnapshotUtil::restoreJunctionRowsByLeft DELETE failed:" << dq.lastError().text();
+        execOrThrow(dq, "restoreJunctionRowsByLeft DELETE");
 
         // Insert snapshotted rows
         insertValidJunctionRows(db, snap, leftTable, rightTable, exclusive ? u"right_id"_s : QString());
@@ -491,8 +471,7 @@ class SnapshotUtil
         for (int id : rightIds)
             dq.addBindValue(id);
 
-        if (!dq.exec())
-            qCritical() << "SnapshotUtil::restoreJunctionRowsByRight DELETE failed:" << dq.lastError().text();
+        execOrThrow(dq, "restoreJunctionRowsByRight DELETE");
 
         // Insert snapshotted rows
         insertValidJunctionRows(db, snap, leftTable, rightTable, single ? u"left_id"_s : QString());

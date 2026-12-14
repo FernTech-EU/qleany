@@ -8,6 +8,9 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSignalSpy>
+#include <QSqlDatabase>
+#include <QSqlError>
+#include <QSqlQuery>
 #include <QTest>
 #include <QUuid>
 #include <QCoro/QCoroTask>
@@ -135,6 +138,11 @@ class TestUndoRedo : public QObject
     // A move of ids the list does not hold
     void testMoveRequiresDistinctMembersOfTheList();
 
+    // A statement that fails during a restore fails the command
+    void testUndoRemoveFailsWhenAJunctionRowCannotBeWritten();
+    void testUndoRemoveFailsWhenThePlaceCannotBeRead();
+    void testOrderedListWriteFailsWhenItsTableCannotBeWritten();
+
   private:
     // Scaffold: Root → Workspace → Project (ready for tasks/tags)
     struct Scaffold
@@ -171,6 +179,10 @@ class TestUndoRedo : public QObject
     DA::Task::TaskController *m_otherTaskCtrl = nullptr;
     DA::Project::ProjectController *m_otherProjCtrl = nullptr;
     FullCppQtApp::Common::DirectAccess::EventRegistry *m_eventRegistry = nullptr;
+    FullCppQtApp::Common::Database::DbContext *m_dbContext = nullptr;
+    // Rename a table of the store, from a connection of the test's own: what any statement that
+    // names it does next fails, as a statement can fail on a full disk or a locked file.
+    void renameTable(const QString &from, const QString &to);
 
     FullCppQtApp::Common::UndoRedo::UndoRedoSystem *m_undoRedoSystem = nullptr;
     FullCppQtApp::Common::UndoRedo::UndoRedoManager *m_manager = nullptr;
@@ -181,7 +193,8 @@ void TestUndoRedo::initTestCase()
     FullCppQtApp::Common::DirectAccess::registerConverters();
 
     auto *locator = new FullCppQtApp::Common::ServiceLocator(this);
-    locator->setDbContext(new FullCppQtApp::Common::Database::DbContext(this));
+    m_dbContext = new FullCppQtApp::Common::Database::DbContext(this);
+    locator->setDbContext(m_dbContext);
     m_eventRegistry = new FullCppQtApp::Common::DirectAccess::EventRegistry(this);
     locator->setEventRegistry(m_eventRegistry);
     locator->setFeatureEventRegistry(new FullCppQtApp::Common::Features::FeatureEventRegistry(this));
@@ -1914,6 +1927,107 @@ void TestUndoRedo::testMoveRequiresDistinctMembersOfTheList()
     QCOMPARE(QCoro::waitFor(
                  m_projCtrl->moveRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Tasks, {second}, 0)),
              QList<int>({second, first}));
+}
+
+// ---------------------------------------------------------------------------
+// A statement that fails during a restore fails the command
+// ---------------------------------------------------------------------------
+
+void TestUndoRedo::renameTable(const QString &from, const QString &to)
+{
+    const auto name = u"tst_undo_redo_sabotage"_s;
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase(u"QSQLITE"_s, name);
+        db.setDatabaseName(m_dbContext->getDatabaseName());
+        QVERIFY(db.open());
+        QSqlQuery q(db);
+        QVERIFY2(q.exec(u"ALTER TABLE %1 RENAME TO %2"_s.arg(from, to)), qPrintable(q.lastError().text()));
+        db.close();
+    }
+    QSqlDatabase::removeDatabase(name);
+}
+
+// A task with a tag is removed, then the undo cannot write the junction row of its tag. The
+// failed INSERT was logged and the command committed: the task came back without its tag, and
+// was announced as created. The undo now fails and changes nothing, and works once the table is
+// back.
+void TestUndoRedo::testUndoRemoveFailsWhenAJunctionRowCannotBeWritten()
+{
+    using TaskEvents = FullCppQtApp::Common::DirectAccess::Task::TaskEvents;
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"T"_s);
+    int tag = createTag(s.workspaceId, u"t"_s, u"#111111"_s);
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {tag}));
+    m_manager->clearAllStacks();
+    QCoro::waitFor(m_taskCtrl->remove({task}));
+    QTest::qWait(50);
+
+    renameTable(u"task_tags_to_tag_junction"_s, u"task_tags_off"_s);
+    if (QTest::currentTestFailed())
+        return;
+    auto taskEvents = m_eventRegistry->taskEvents();
+    QSignalSpy created(taskEvents.data(), &TaskEvents::created);
+    undoExpectingFailure();
+    QTest::qWait(50);
+    renameTable(u"task_tags_off"_s, u"task_tags_to_tag_junction"_s);
+
+    QCOMPARE(created.count(), 0);
+    QVERIFY2(QCoro::waitFor(m_taskCtrl->get({task})).isEmpty(), "the failed undo left no row behind");
+    QCOMPARE(projectTasks(s.projectId), QList<int>());
+    QVERIFY(m_manager->canUndo(0));
+
+    doUndo();
+    QCOMPARE(projectTasks(s.projectId), QList<int>({task}));
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->get({task})).first().tags, QList<int>({tag}));
+}
+
+// The settings of a project are removed, then the undo cannot read whether their place is taken.
+// The failed probe read as "the place is free" and the restore went on, its writes failing in
+// turn: the settings came back unlinked. The undo now fails and changes nothing.
+void TestUndoRedo::testUndoRemoveFailsWhenThePlaceCannotBeRead()
+{
+    auto s = createScaffold();
+    DA::ProjectSettings::ProjectSettingsController settingsCtrl(this);
+    int settings =
+        QCoro::waitFor(settingsCtrl.create({DA::ProjectSettings::CreateProjectSettingsDto{}}, s.projectId)).first().id;
+    m_manager->clearAllStacks();
+    QCoro::waitFor(settingsCtrl.remove({settings}));
+    QTest::qWait(50);
+
+    renameTable(u"project_settings_to_project_settings_junction"_s, u"project_settings_off"_s);
+    if (QTest::currentTestFailed())
+        return;
+    undoExpectingFailure();
+    QTest::qWait(50);
+    renameTable(u"project_settings_off"_s, u"project_settings_to_project_settings_junction"_s);
+
+    QVERIFY2(QCoro::waitFor(settingsCtrl.get({settings})).isEmpty(), "the failed undo left no row behind");
+    QVERIFY(m_manager->canUndo(0));
+    doUndo();
+    QCOMPARE(QCoro::waitFor(m_projCtrl->getRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Settings)),
+             QList<int>({settings}));
+}
+
+// The same for an ordinary write of an ordered list: its statements failed, were logged, and the
+// command reported success and took its place on the undo stack. It now fails and is dropped.
+void TestUndoRedo::testOrderedListWriteFailsWhenItsTableCannotBeWritten()
+{
+    auto s = createScaffold();
+    int a = createTask(s.projectId, u"A"_s);
+    int b = createTask(s.projectId, u"B"_s);
+    m_manager->clearAllStacks();
+    QSignalSpy errors(m_eventRegistry, &FullCppQtApp::Common::DirectAccess::EventRegistry::errorOccurred);
+
+    renameTable(u"project_tasks_to_task_junction"_s, u"project_tasks_off"_s);
+    if (QTest::currentTestFailed())
+        return;
+    QCoro::waitFor(m_projCtrl->setRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Tasks, {b, a}));
+    QTest::qWait(50);
+    renameTable(u"project_tasks_off"_s, u"project_tasks_to_task_junction"_s);
+
+    QVERIFY(errors.count() >= 1);
+    QVERIFY(!m_manager->canUndo(0));
+    QCOMPARE(projectTasks(s.projectId), QList<int>({a, b}));
 }
 
 QTEST_MAIN(TestUndoRedo)
