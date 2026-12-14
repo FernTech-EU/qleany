@@ -199,7 +199,7 @@ impl<'a> UserInterfaceRepository<'a> {
     /// Writes the row and its relationships, and announces what changed.
     ///
     /// A row of which only relationships changed is announced as
-    /// `set_relationship` announces it: one `Updated` per changed field, with
+    /// `set_relationship` announces it: an `Updated` per changed field, with
     /// `"<Field>:<ids>"` in `data`. So a listener can tell which relationship
     /// it was, and a change to one that points at rows the application does
     /// not save is not taken for a change to saved data. Any other row gets a
@@ -222,7 +222,11 @@ impl<'a> UserInterfaceRepository<'a> {
     }
 
     /// See [`update_with_relationships`](Self::update_with_relationships).
-    /// The rows announced without `data` share one event, as before.
+    /// The call sends at most one event without `data`, for all the rows
+    /// announced that way, and one per relationship field, for all the rows of
+    /// which that field changed: their ids in `ids`, and each one's new ids in
+    /// `data`, in the same order
+    /// (`crate::event::relationship_update_data` writes it).
     pub fn update_with_relationships_multi(
         &mut self,
         event_buffer: &mut EventBuffer,
@@ -242,8 +246,6 @@ impl<'a> UserInterfaceRepository<'a> {
         updated: &[UserInterface],
     ) {
         let mut plain: Vec<EntityId> = Vec::new();
-        let mut by_field: Vec<(EntityId, UserInterfaceRelationshipField, Vec<EntityId>)> =
-            Vec::new();
         let before: std::collections::HashMap<EntityId, &UserInterface> =
             before.iter().flatten().map(|row| (row.id, row)).collect();
         for row in updated {
@@ -253,12 +255,6 @@ impl<'a> UserInterfaceRepository<'a> {
                 .unwrap_or_default();
             if changed.is_empty() {
                 plain.push(row.id);
-            } else {
-                by_field.extend(
-                    changed
-                        .into_iter()
-                        .map(|(field, right_ids)| (row.id, field, right_ids)),
-                );
             }
         }
         if !plain.is_empty() {
@@ -268,23 +264,6 @@ impl<'a> UserInterfaceRepository<'a> {
                 )),
                 ids: plain,
                 data: None,
-            });
-        }
-        for (id, field, right_ids) in by_field {
-            event_buffer.push(Event {
-                origin: Origin::DirectAccess(DirectAccessEntity::UserInterface(
-                    EntityEvent::Updated,
-                )),
-                ids: vec![id],
-                data: Some(format!(
-                    "{}:{}",
-                    field,
-                    right_ids
-                        .iter()
-                        .map(|id| id.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )),
             });
         }
     }

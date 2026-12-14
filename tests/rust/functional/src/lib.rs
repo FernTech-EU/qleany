@@ -60,3 +60,6 @@ mod test_relationship_index;
 
 #[cfg(test)]
 mod test_relationship_scaling;
+
+#[cfg(test)]
+mod test_relationship_events;

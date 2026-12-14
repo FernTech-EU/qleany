@@ -91,6 +91,7 @@ class TestTaskController : public QObject
     void testUpdateEmitsUpdatedEvent();
     void testRemoveEmitsRemovedEvent();
     void testRelationshipChangeEmitsEvent();
+    void testMultiRowUpdateWithRelationshipsEmitsOneUpdated();
 
     // SingleTask model
     void testSingleTaskLoadsOnSetId();
@@ -830,6 +831,36 @@ void TestTaskController::testRelationshipChangeEmitsEvent()
         taskId, DA::Task::TaskRelationshipField::Tags, {tag.first().id}));
 
     QTRY_VERIFY(spy.count() >= 1);
+}
+
+// Five tasks, four given a tag and one a new title, in one call: one `updated`
+// naming the five.
+void TestTaskController::testMultiRowUpdateWithRelationshipsEmitsOneUpdated()
+{
+    auto scaffold = createProjectScaffold();
+    QList<int> ids;
+    for (int i = 0; i < 5; ++i)
+        ids.append(
+            QCoro::waitFor(m_taskCtrl->create({makeTaskDto(u"T%1"_s.arg(i))}, scaffold.projectId)).first().id);
+    DA::Tag::CreateTagDto tagDto;
+    tagDto.name = u"Tag"_s;
+    tagDto.color = u"#000"_s;
+    int tag = QCoro::waitFor(m_tagCtrl->create({tagDto}, scaffold.workspaceId)).first().id;
+
+    auto rows = QCoro::waitFor(m_taskCtrl->get(ids));
+    QCOMPARE(rows.size(), 5);
+    rows[0].title = u"renamed"_s;
+    for (int i = 1; i < 5; ++i)
+        rows[i].tags.append(tag);
+
+    auto taskEvents = m_eventRegistry->taskEvents();
+    QSignalSpy spy(taskEvents.data(), &FullCppQtApp::Common::DirectAccess::Task::TaskEvents::updated);
+    QCoro::waitFor(m_taskCtrl->updateWithRelationships(rows));
+
+    QTRY_COMPARE(spy.count(), 1);
+    QCOMPARE(spy.first().first().value<QList<int>>(), ids);
+    QTest::qWait(50);
+    QCOMPARE(spy.count(), 1);
 }
 
 // ---------------------------------------------------------------------------

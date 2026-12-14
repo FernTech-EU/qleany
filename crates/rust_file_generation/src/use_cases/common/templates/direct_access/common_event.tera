@@ -82,6 +82,21 @@ pub struct Event {
     pub data: Option<String>,
 }
 
+/// The `data` of an `Updated` event that reports a change of one relationship.
+///
+/// For one row it is `"<Field>:<ids>"`, the ids separated by commas: what
+/// `set_relationship` sends. An event that names several rows in `ids` carries
+/// one list per row, in the order of `ids`, separated by semicolons:
+/// `"Tags:4,7;;4"` gives the first row tags 4 and 7, the second none and the
+/// third tag 4. The text before the first colon is the field in every case.
+pub fn relationship_update_data(field: &dyn std::fmt::Display, rows: &[Vec<EntityId>]) -> String {
+    let lists: Vec<String> = rows
+        .iter()
+        .map(|ids| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(","))
+        .collect();
+    format!("{}:{}", field, lists.join(";"))
+}
+
 impl Event {
     pub fn origin_string(&self) -> String {
         match &self.origin {
@@ -267,5 +282,18 @@ mod tests {
         // Drop the sender to wake the loop thread and exit cleanly.
         drop(shutdown_tx);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_relationship_update_data() {
+        // One row: the form `set_relationship` sends.
+        assert_eq!(relationship_update_data(&"Tags", &[vec![4, 7]]), "Tags:4,7");
+        assert_eq!(relationship_update_data(&"Tags", &[vec![]]), "Tags:");
+        // Several rows: one list per row, an empty one included.
+        assert_eq!(
+            relationship_update_data(&"Tags", &[vec![4, 7], vec![], vec![4]]),
+            "Tags:4,7;;4"
+        );
+        assert_eq!(relationship_update_data(&"Tags", &[vec![], vec![]]), "Tags:;");
     }
 }

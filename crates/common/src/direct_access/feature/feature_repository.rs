@@ -13,6 +13,7 @@ use crate::{
     database::transactions::Transaction,
     direct_access::repository_factory,
     entities::Feature,
+    event::relationship_update_data,
     event::{DirectAccessEntity, EntityEvent, Event, EventBuffer, Origin},
     snapshot::EntityTreeSnapshot,
     types::EntityId,
@@ -261,7 +262,7 @@ impl<'a> FeatureRepository<'a> {
     /// Writes the row and its relationships, and announces what changed.
     ///
     /// A row of which only relationships changed is announced as
-    /// `set_relationship` announces it: one `Updated` per changed field, with
+    /// `set_relationship` announces it: an `Updated` per changed field, with
     /// `"<Field>:<ids>"` in `data`. So a listener can tell which relationship
     /// it was, and a change to one that points at rows the application does
     /// not save is not taken for a change to saved data. Any other row gets a
@@ -284,7 +285,11 @@ impl<'a> FeatureRepository<'a> {
     }
 
     /// See [`update_with_relationships`](Self::update_with_relationships).
-    /// The rows announced without `data` share one event, as before.
+    /// The call sends at most one event without `data`, for all the rows
+    /// announced that way, and one per relationship field, for all the rows of
+    /// which that field changed: their ids in `ids`, and each one's new ids in
+    /// `data`, in the same order
+    /// (`crate::event::relationship_update_data` writes it).
     pub fn update_with_relationships_multi(
         &mut self,
         event_buffer: &mut EventBuffer,
@@ -329,20 +334,21 @@ impl<'a> FeatureRepository<'a> {
                 data: None,
             });
         }
-        for (id, field, right_ids) in by_field {
-            event_buffer.push(Event {
-                origin: Origin::DirectAccess(DirectAccessEntity::Feature(EntityEvent::Updated)),
-                ids: vec![id],
-                data: Some(format!(
-                    "{}:{}",
-                    field,
-                    right_ids
-                        .iter()
-                        .map(|id| id.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )),
-            });
+        // One event per field, in the order the entity declares them.
+        let fields = [FeatureRelationshipField::UseCases];
+        for field in fields {
+            let (ids, rows): (Vec<EntityId>, Vec<Vec<EntityId>>) = by_field
+                .iter()
+                .filter(|(_, changed, _)| *changed == field)
+                .map(|(id, _, right_ids)| (*id, right_ids.clone()))
+                .unzip();
+            if !ids.is_empty() {
+                event_buffer.push(Event {
+                    origin: Origin::DirectAccess(DirectAccessEntity::Feature(EntityEvent::Updated)),
+                    ids,
+                    data: Some(relationship_update_data(&field, &rows)),
+                });
+            }
         }
     }
 

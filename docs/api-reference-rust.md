@@ -176,7 +176,7 @@ pub fn update_with_relationships_multi(
 ) -> Result<Vec<CarDto>>
 ```
 
-Batch version of `update_with_relationships`. The entities announced without `data` share one event; those of which only relationships changed get their own, per relationship.
+Batch version of `update_with_relationships`. The call sends at most one `CarUpdated` without `data`, for all the entities announced that way, and one per relationship field, for all the entities of which only relationships changed and that field among them. Such an event lists those entities in `ids` and carries one list per entity in `data`, in the same order, separated by semicolons: `"Wheels:4,7;;4"` gives the first entity wheels 4 and 7, the second none and the third wheel 4. `common::event::relationship_update_data` builds that text. With a single entity it is the `"<Field>:<ids>"` of `set_relationship`.
 
 #### remove
 

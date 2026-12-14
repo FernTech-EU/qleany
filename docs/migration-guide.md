@@ -45,6 +45,27 @@ Regenerate `common/src/direct_access/use_cases/move_relationship.rs` (Rust), or
 `common/direct_access/use_case_helpers/move_relationship_ids_uc.h` and
 `common/database/junction_table_ops/ordered_one_to_many.cpp` (C++/Qt).
 
+### Changed: a multi-row update sends one event per changed relationship
+
+Rust. Since `update_with_relationships_multi` names the relationships it
+changed (see [transient](#new-entity-option-transient-for-rows-the-application-does-not-save)),
+it sent one event per row and per field: giving one tag to four rows was four
+events, where 2.1.0 sent one. It now sends one event per relationship field,
+for all the rows of which that field changed: the rows in `ids`, and in `data`
+one list per row in the same order, separated by semicolons.
+`"Tags:4,7;;4"` gives the first row tags 4 and 7, the second none, the third
+tag 4. With one row it is `"Tags:4,7"`, the form `set_relationship` sends, so
+`update_with_relationships` and the relationship setters are unchanged. The
+text before the first colon is the field in every case, which is all
+`is_mutation_event` and the mobile bridge's listener read.
+`common::event::relationship_update_data(field, rows)` builds the text. The
+events a removal sends for the rows that pointed at a removed entity have the
+same form.
+
+A listener that reads the ids out of `data` has to split on `;` before `,`
+when `ids` holds more than one row. C++/Qt always sent one `updated` for the
+whole call and still does.
+
 ### Fixed: trailing whitespace left in generated Rust
 
 A template's conditional lines render as indentation with nothing after it.
@@ -518,11 +539,13 @@ the decision is taken on the whole event:
 - `update_with_relationships` and `update_with_relationships_multi` emitted one
   `Updated` without `data` whatever had changed, so pointing a saved row at a
   transient one through them asked for a save. They now compare the row with
-  what was stored. A row of which only relationships changed gets one `Updated`
-  per changed relationship, with `"<Field>:<ids>"` in `data`, as
-  `set_relationship` emits; so does the undo of such an update. A row of which
+  what was stored. A row of which only relationships changed is announced per
+  changed relationship, with `"<Field>:<ids>"` in `data`, as
+  `set_relationship` emits; so is the undo of such an update. A row of which
   a scalar field changed, or nothing at all, gets the `Updated` without `data`
-  as before, and in a `_multi` call those rows still share one event. This is
+  as before, and in a `_multi` call those rows still share one event. The rows
+  of a `_multi` call of which the same relationship changed share one event
+  too: see [one event per changed relationship](#changed-a-multi-row-update-sends-one-event-per-changed-relationship). This is
   in the regenerated repositories too, and it applies with or without a
   transient entity: a listener that took every `Updated` of these calls to have
   no `data` now sees the relationship form for a relationship-only change.
