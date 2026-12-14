@@ -43,13 +43,44 @@ impl<RF, F: WriteRelUoWFactory<RF>> MoveRelationshipUseCase<RF, F> {
 // Undoable move-relationship
 // ---------------------------------------------------------------------------
 
+/// One move, as its undo and its redo need it.
+struct MoveRecord<RF> {
+    id: EntityId,
+    field: RF,
+    /// The order the move found.
+    before: Vec<EntityId>,
+    ids_to_move: Vec<EntityId>,
+    new_index: i32,
+}
+
+/// `current` with the items that `before` also holds put back in the order `before` has them.
+/// An item `before` does not hold (added since) keeps its place, and one `current` no longer
+/// holds (removed since) stays out: the result holds exactly what `current` holds.
+fn restore_order(current: &[EntityId], before: &[EntityId]) -> Vec<EntityId> {
+    let known: std::collections::HashSet<EntityId> = before.iter().copied().collect();
+    let present: std::collections::HashSet<EntityId> = current.iter().copied().collect();
+    let mut in_order = before.iter().copied().filter(|id| present.contains(id));
+    current
+        .iter()
+        .map(|id| {
+            if known.contains(id) {
+                in_order.next().unwrap_or(*id)
+            } else {
+                *id
+            }
+        })
+        .collect()
+}
+
 pub struct UndoableMoveRelationshipUseCase<RF: Clone, F: WriteRelUoWFactory<RF>> {
     uow_factory: F,
-    // Scoped inverse: (id, field, before_order) restored on undo. A move is a pure reorder of one
-    // junction row, so restoring its prior order is the exact inverse — and touches nothing else.
-    // Redo puts back the order undo found, (id, field, after_order), the same way.
-    undo_stack: VecDeque<(EntityId, RF, Vec<EntityId>)>,
-    redo_stack: VecDeque<(EntityId, RF, Vec<EntityId>)>,
+    // A move is a reorder of one junction row, and its undo and redo are reorders too. Both act
+    // on the row as it is when they run, never on a copy of it taken earlier: an item added to
+    // the row or removed from it meanwhile, on another stack or on none, is neither dropped nor
+    // brought back. Undo puts the items it knew back in the order they had; redo moves the same
+    // items again.
+    undo_stack: VecDeque<MoveRecord<RF>>,
+    redo_stack: VecDeque<MoveRecord<RF>>,
 }
 
 impl<RF: Clone, F: WriteRelUoWFactory<RF>> UndoableMoveRelationshipUseCase<RF, F> {
@@ -73,8 +104,13 @@ impl<RF: Clone, F: WriteRelUoWFactory<RF>> UndoableMoveRelationshipUseCase<RF, F
         let before = uow.get_relationship(id, field)?;
         let result = uow.move_relationship(id, field, ids_to_move, new_index)?;
         uow.commit()?;
-        self.undo_stack.push_back((*id, field.clone(), before));
-        // Redo re-applies what undo found, so nothing is kept for it here.
+        self.undo_stack.push_back(MoveRecord {
+            id: *id,
+            field: field.clone(),
+            before,
+            ids_to_move: ids_to_move.to_vec(),
+            new_index,
+        });
         self.redo_stack.clear();
         Ok(result)
     }
@@ -84,27 +120,44 @@ impl<RF: Clone + Send + 'static, F: WriteRelUoWFactory<RF> + Send + 'static> Und
     for UndoableMoveRelationshipUseCase<RF, F>
 {
     fn undo(&mut self) -> Result<()> {
-        if let Some((id, field, before)) = self.undo_stack.pop_back() {
+        if let Some(record) = self.undo_stack.back() {
             let mut uow = self.uow_factory.create();
             uow.begin_transaction()?;
-            // Capture the current order before restoring, for redo: `redo` pops what it
-            // re-applies, so an undo that pushed nothing back made the second redo a no-op.
-            let current = uow.get_relationship(&id, &field)?;
-            uow.set_relationship(&id, &field, &before)?;
+            let current = uow.get_relationship(&record.id, &record.field)?;
+            let restored = restore_order(&current, &record.before);
+            if restored != current {
+                uow.set_relationship(&record.id, &record.field, &restored)?;
+            }
             uow.commit()?;
-            self.redo_stack.push_back((id, field, current));
+        }
+        // Moved across only once the undo is done: a failed one is asked again.
+        if let Some(record) = self.undo_stack.pop_back() {
+            self.redo_stack.push_back(record);
         }
         Ok(())
     }
 
     fn redo(&mut self) -> Result<()> {
-        if let Some((id, field, after)) = self.redo_stack.pop_back() {
+        if let Some(record) = self.redo_stack.back_mut() {
             let mut uow = self.uow_factory.create();
             uow.begin_transaction()?;
-            let before = uow.get_relationship(&id, &field)?;
-            uow.set_relationship(&id, &field, &after)?;
+            let current = uow.get_relationship(&record.id, &record.field)?;
+            // Move the items again, those the row still holds.
+            let still_there: Vec<EntityId> = record
+                .ids_to_move
+                .iter()
+                .copied()
+                .filter(|id| current.contains(id))
+                .collect();
+            if !still_there.is_empty() {
+                uow.move_relationship(&record.id, &record.field, &still_there, record.new_index)?;
+            }
             uow.commit()?;
-            self.undo_stack.push_back((id, field, before));
+            // The order this redo found is the one its undo returns to.
+            record.before = current;
+        }
+        if let Some(record) = self.redo_stack.pop_back() {
+            self.undo_stack.push_back(record);
         }
         Ok(())
     }

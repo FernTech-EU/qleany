@@ -28,6 +28,23 @@ it, and goes when the level it belongs to is cancelled. A name whose level
 ended inside a level that is not cancelled stays, as before. Regenerate
 `common/src/undo_redo.rs`. The C++/Qt undo system has no nested groups.
 
+### Fixed: the undo and the redo of a move wrote a whole list back
+
+Rust and C++/Qt. `move_relationship` records a reorder, but its undo wrote back
+the list the move had found, and in Rust its redo wrote back the list the undo
+had found (since 2.0.2; before that it redid the move). An item added to the list between
+the two, on another stack or untracked, was dropped from the list and stayed in
+the store without an owner; one removed in between made the undo fail in Rust
+(`child entities do not exist`), and in C++/Qt came back as a dangling id.
+
+Both now reorder the list as they find it. The undo puts the items the move
+found back in the order they had; the redo moves the same items again. An item
+added since keeps its place and one removed since stays out. In C++/Qt
+`OrderedOneToMany::moveRightIds` also ignores an id the list does not hold.
+Regenerate `common/src/direct_access/use_cases/move_relationship.rs` (Rust), or
+`common/direct_access/use_case_helpers/move_relationship_ids_uc.h` and
+`common/database/junction_table_ops/ordered_one_to_many.cpp` (C++/Qt).
+
 ### Fixed: trailing whitespace left in generated Rust
 
 A template's conditional lines render as indentation with nothing after it.

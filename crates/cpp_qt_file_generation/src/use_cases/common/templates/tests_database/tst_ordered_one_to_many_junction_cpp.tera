@@ -75,6 +75,8 @@ class TestOrderedOneToManyJunction : public QObject
     // Test edge cases specific to ordered one-to-many
     void testOneToManyConstraint();
     void testOrderingPreservation();
+    void testMoveRightIds();
+    void testMoveRightIdsMovesOnlyWhatTheListHolds();
     void testCacheInvalidation();
 
   private:
@@ -472,6 +474,30 @@ void TestOrderedOneToManyJunction::testOrderingPreservation()
     // Test with getRightIdsInRange
     QList<int> partial = JUNCTIONOPS::OrderedOneToMany::getRightIdsInRange(m_db, 1, m_junctionTableName, 1, 3);
     QCOMPARE(partial, QList<int>({50, 200, 25}));
+}
+
+void TestOrderedOneToManyJunction::testMoveRightIds()
+{
+    JUNCTIONOPS::OrderedOneToMany::upsertRightIds(m_db, 1, m_junctionTableName, {10, 20, 30, 40});
+
+    QCOMPARE(JUNCTIONOPS::OrderedOneToMany::moveRightIds(m_db, 1, m_junctionTableName, {30, 40}, 0),
+             QList<int>({30, 40, 10, 20}));
+    QCOMPARE(JUNCTIONOPS::OrderedOneToMany::moveRightIds(m_db, 1, m_junctionTableName, {30}, -1),
+             QList<int>({40, 10, 20, 30}));
+    QCOMPARE(JUNCTIONOPS::OrderedOneToMany::getRightIds(m_db, 1, m_junctionTableName), QList<int>({40, 10, 20, 30}));
+}
+
+// A move reorders the list: an id the list does not hold is not added to it,
+// and an id named twice is placed once.
+void TestOrderedOneToManyJunction::testMoveRightIdsMovesOnlyWhatTheListHolds()
+{
+    JUNCTIONOPS::OrderedOneToMany::upsertRightIds(m_db, 1, m_junctionTableName, {10, 20, 30});
+
+    QCOMPARE(JUNCTIONOPS::OrderedOneToMany::moveRightIds(m_db, 1, m_junctionTableName, {99, 30, 30}, 0),
+             QList<int>({30, 10, 20}));
+    QCOMPARE(JUNCTIONOPS::OrderedOneToMany::moveRightIds(m_db, 1, m_junctionTableName, {99}, 0),
+             QList<int>({30, 10, 20}));
+    QCOMPARE(JUNCTIONOPS::OrderedOneToMany::getRightIds(m_db, 1, m_junctionTableName), QList<int>({30, 10, 20}));
 }
 
 void TestOrderedOneToManyJunction::testCacheInvalidation()

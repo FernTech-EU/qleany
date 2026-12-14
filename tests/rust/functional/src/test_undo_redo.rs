@@ -935,3 +935,120 @@ fn test_undo_remove_deep_subtree_restored() {
         "child re-linked to parent"
     );
 }
+
+const UNTRACKED: Option<u64> = Some(common::undo_redo::UNTRACKED_STACK_ID);
+
+// ---------------------------------------------------------------------------
+// A move's undo and redo act on the list as it is
+// ---------------------------------------------------------------------------
+
+fn project_tasks(ctx: &TestContext, project: u64) -> Vec<u64> {
+    project_controller::get_relationship(&ctx.db, &project, &ProjectRelationshipField::Tasks)
+        .unwrap()
+}
+
+fn move_task_first(ctx: &mut TestContext, project: u64, task: u64) {
+    project_controller::move_relationship(
+        &ctx.db,
+        &ctx.hub,
+        &mut ctx.undo,
+        None,
+        &project,
+        &ProjectRelationshipField::Tasks,
+        &[task],
+        0,
+    )
+    .unwrap();
+}
+
+/// Redo wrote back the list the undo had found: a task added off the stack
+/// between the two left its project's list, and stayed in the store.
+#[test]
+fn test_redo_move_keeps_an_item_added_since_the_undo() {
+    let (mut ctx, s) = setup();
+    let a = helpers::create_task(&mut ctx, s.project_id, "A");
+    let b = helpers::create_task(&mut ctx, s.project_id, "B");
+    let c = helpers::create_task(&mut ctx, s.project_id, "C");
+
+    move_task_first(&mut ctx, s.project_id, c);
+    ctx.undo.undo(None).unwrap();
+    assert_eq!(project_tasks(&ctx, s.project_id), vec![a, b, c]);
+    let d = helpers::create_task_on_stack(&mut ctx, s.project_id, "D", UNTRACKED);
+
+    ctx.undo.redo(None).unwrap();
+    assert_eq!(project_tasks(&ctx, s.project_id), vec![c, a, b, d]);
+
+    // And the undo of that redo puts the moved task back without dropping D.
+    ctx.undo.undo(None).unwrap();
+    assert_eq!(project_tasks(&ctx, s.project_id), vec![a, b, c, d]);
+}
+
+/// The undo has the same duty: it restores the order of the items it knew
+/// and leaves one added since in the list.
+#[test]
+fn test_undo_move_keeps_an_item_added_since_the_move() {
+    let (mut ctx, s) = setup();
+    let a = helpers::create_task(&mut ctx, s.project_id, "A");
+    let b = helpers::create_task(&mut ctx, s.project_id, "B");
+    let c = helpers::create_task(&mut ctx, s.project_id, "C");
+
+    move_task_first(&mut ctx, s.project_id, c);
+    let d = helpers::create_task_on_stack(&mut ctx, s.project_id, "D", UNTRACKED);
+    assert_eq!(project_tasks(&ctx, s.project_id), vec![c, a, b, d]);
+
+    ctx.undo.undo(None).unwrap();
+    assert_eq!(project_tasks(&ctx, s.project_id), vec![a, b, c, d]);
+    assert!(task_controller::get(&ctx.db, &d).unwrap().is_some());
+}
+
+/// An item removed off the stack is not brought back by the undo of a move,
+/// nor asked for by its redo.
+#[test]
+fn test_undo_and_redo_move_skip_an_item_removed_since() {
+    let (mut ctx, s) = setup();
+    let a = helpers::create_task(&mut ctx, s.project_id, "A");
+    let b = helpers::create_task(&mut ctx, s.project_id, "B");
+    let c = helpers::create_task(&mut ctx, s.project_id, "C");
+
+    move_task_first(&mut ctx, s.project_id, c);
+    task_controller::remove(&ctx.db, &ctx.hub, &mut ctx.undo, UNTRACKED, &b).unwrap();
+    ctx.undo.undo(None).unwrap();
+    assert_eq!(project_tasks(&ctx, s.project_id), vec![a, c]);
+
+    task_controller::remove(&ctx.db, &ctx.hub, &mut ctx.undo, UNTRACKED, &c).unwrap();
+    ctx.undo.redo(None).unwrap();
+    assert_eq!(project_tasks(&ctx, s.project_id), vec![a]);
+    ctx.undo.undo(None).unwrap();
+    assert_eq!(project_tasks(&ctx, s.project_id), vec![a]);
+}
+
+/// The undo of a redone move returns to the order the redo found, not to the
+/// one the first run of the move had found.
+#[test]
+fn test_undo_of_a_redone_move_returns_to_the_order_the_redo_found() {
+    let (mut ctx, s) = setup();
+    let a = helpers::create_task(&mut ctx, s.project_id, "A");
+    let b = helpers::create_task(&mut ctx, s.project_id, "B");
+    let c = helpers::create_task(&mut ctx, s.project_id, "C");
+
+    move_task_first(&mut ctx, s.project_id, c);
+    ctx.undo.undo(None).unwrap();
+    assert_eq!(project_tasks(&ctx, s.project_id), vec![a, b, c]);
+
+    project_controller::set_relationship(
+        &ctx.db,
+        &ctx.hub,
+        &mut ctx.undo,
+        UNTRACKED,
+        &ProjectRelationshipDto {
+            id: s.project_id,
+            field: ProjectRelationshipField::Tasks,
+            right_ids: vec![b, a, c],
+        },
+    )
+    .unwrap();
+    ctx.undo.redo(None).unwrap();
+    assert_eq!(project_tasks(&ctx, s.project_id), vec![c, b, a]);
+    ctx.undo.undo(None).unwrap();
+    assert_eq!(project_tasks(&ctx, s.project_id), vec![b, a, c]);
+}

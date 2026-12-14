@@ -27,6 +27,10 @@
 #include "tag/tag_controller.h"
 #include "comment/dtos.h"
 #include "comment/comment_controller.h"
+#include "category/dtos.h"
+#include "category/category_controller.h"
+#include "team_member/dtos.h"
+#include "team_member/team_member_controller.h"
 
 using namespace Qt::StringLiterals;
 namespace DA = FullCppQtApp::DirectAccess;
@@ -67,6 +71,12 @@ class TestUndoRedo : public QObject
     // Full tree snapshot/restore
     void testFullTreeSnapshotRestore();
 
+    // A move's undo and redo act on the list as it is
+    void testRedoMoveKeepsItemAddedSinceTheUndo();
+    void testUndoMoveKeepsItemAddedSinceTheMove();
+    void testUndoAndRedoMoveSkipItemRemovedSince();
+    void testUndoOfRedoneMoveReturnsToTheOrderTheRedoFound();
+
   private:
     // Scaffold: Root → Workspace → Project (ready for tasks/tags)
     struct Scaffold
@@ -79,8 +89,13 @@ class TestUndoRedo : public QObject
     Scaffold createScaffold();
     int createTask(int projectId, const QString &title);
     int createTag(int workspaceId, const QString &name, const QString &color);
+    int createCategory(int workspaceId, const QString &name);
+    int createTeamMember(int workspaceId, const QString &name);
     void doUndo();
     void doRedo();
+    QList<int> projectTasks(int projectId);
+    QList<int> taskCategory(int taskId);
+    QList<int> projectLead(int projectId);
 
     DA::Root::RootController *m_rootCtrl = nullptr;
     DA::Workspace::WorkspaceController *m_wsCtrl = nullptr;
@@ -88,6 +103,13 @@ class TestUndoRedo : public QObject
     DA::Task::TaskController *m_taskCtrl = nullptr;
     DA::Tag::TagController *m_tagCtrl = nullptr;
     DA::Comment::CommentController *m_commentCtrl = nullptr;
+    DA::Category::CategoryController *m_categoryCtrl = nullptr;
+    DA::TeamMember::TeamMemberController *m_memberCtrl = nullptr;
+    // The same controllers on another undo stack: what they write is not on
+    // the stack the tests undo and redo.
+    DA::Task::TaskController *m_otherTaskCtrl = nullptr;
+    DA::Project::ProjectController *m_otherProjCtrl = nullptr;
+    FullCppQtApp::Common::DirectAccess::EventRegistry *m_eventRegistry = nullptr;
 
     FullCppQtApp::Common::UndoRedo::UndoRedoSystem *m_undoRedoSystem = nullptr;
     FullCppQtApp::Common::UndoRedo::UndoRedoManager *m_manager = nullptr;
@@ -99,7 +121,8 @@ void TestUndoRedo::initTestCase()
 
     auto *locator = new FullCppQtApp::Common::ServiceLocator(this);
     locator->setDbContext(new FullCppQtApp::Common::Database::DbContext(this));
-    locator->setEventRegistry(new FullCppQtApp::Common::DirectAccess::EventRegistry(this));
+    m_eventRegistry = new FullCppQtApp::Common::DirectAccess::EventRegistry(this);
+    locator->setEventRegistry(m_eventRegistry);
     locator->setFeatureEventRegistry(new FullCppQtApp::Common::Features::FeatureEventRegistry(this));
     m_undoRedoSystem = new FullCppQtApp::Common::UndoRedo::UndoRedoSystem(this);
     locator->setUndoRedoSystem(m_undoRedoSystem);
@@ -122,6 +145,10 @@ void TestUndoRedo::init()
     m_taskCtrl = new DA::Task::TaskController(this);
     m_tagCtrl = new DA::Tag::TagController(this);
     m_commentCtrl = new DA::Comment::CommentController(this);
+    m_categoryCtrl = new DA::Category::CategoryController(this);
+    m_memberCtrl = new DA::TeamMember::TeamMemberController(this);
+    m_otherTaskCtrl = new DA::Task::TaskController(this, 1);
+    m_otherProjCtrl = new DA::Project::ProjectController(this, 1);
 
     // Clear all undo/redo stacks between tests
     m_manager->clearAllStacks();
@@ -141,6 +168,14 @@ void TestUndoRedo::cleanup()
     m_tagCtrl = nullptr;
     delete m_commentCtrl;
     m_commentCtrl = nullptr;
+    delete m_categoryCtrl;
+    m_categoryCtrl = nullptr;
+    delete m_memberCtrl;
+    m_memberCtrl = nullptr;
+    delete m_otherTaskCtrl;
+    m_otherTaskCtrl = nullptr;
+    delete m_otherProjCtrl;
+    m_otherProjCtrl = nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -726,6 +761,127 @@ void TestUndoRedo::testFullTreeSnapshotRestore()
         m_taskCtrl->getRelationshipIds(task2, DA::Task::TaskRelationshipField::Comments));
     QCOMPARE(task2CommentRels.size(), 1);
     QVERIFY(task2CommentRels.contains(commentId));
+}
+
+int TestUndoRedo::createCategory(int workspaceId, const QString &name)
+{
+    DA::Category::CreateCategoryDto dto;
+    dto.name = name;
+    return QCoro::waitFor(m_categoryCtrl->create({dto}, workspaceId)).first().id;
+}
+
+int TestUndoRedo::createTeamMember(int workspaceId, const QString &name)
+{
+    DA::TeamMember::CreateTeamMemberDto dto;
+    dto.name = name;
+    dto.email = name + u"@example.org"_s;
+    return QCoro::waitFor(m_memberCtrl->create({dto}, workspaceId)).first().id;
+}
+
+QList<int> TestUndoRedo::projectTasks(int projectId)
+{
+    return QCoro::waitFor(m_projCtrl->getRelationshipIds(projectId, DA::Project::ProjectRelationshipField::Tasks));
+}
+
+QList<int> TestUndoRedo::taskCategory(int taskId)
+{
+    return QCoro::waitFor(m_taskCtrl->getRelationshipIds(taskId, DA::Task::TaskRelationshipField::Category));
+}
+
+QList<int> TestUndoRedo::projectLead(int projectId)
+{
+    return QCoro::waitFor(m_projCtrl->getRelationshipIds(projectId, DA::Project::ProjectRelationshipField::Lead));
+}
+
+// ---------------------------------------------------------------------------
+// A move's undo and redo act on the list as it is
+// ---------------------------------------------------------------------------
+
+// Redo moves the items again in the list it finds: a task added on another
+// stack between the undo and the redo stays in its project's list.
+void TestUndoRedo::testRedoMoveKeepsItemAddedSinceTheUndo()
+{
+    auto s = createScaffold();
+    int a = createTask(s.projectId, u"A"_s);
+    int b = createTask(s.projectId, u"B"_s);
+    int c = createTask(s.projectId, u"C"_s);
+
+    QCoro::waitFor(m_projCtrl->moveRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Tasks, {c}, 0));
+    doUndo();
+    QCOMPARE(projectTasks(s.projectId), QList<int>({a, b, c}));
+    DA::Task::CreateTaskDto dto;
+    dto.title = u"D"_s;
+    dto.dueDate = QDateTime::currentDateTimeUtc();
+    int d = QCoro::waitFor(m_otherTaskCtrl->create({dto}, s.projectId)).first().id;
+
+    doRedo();
+    QCOMPARE(projectTasks(s.projectId), QList<int>({c, a, b, d}));
+
+    // And the undo of that redo puts the moved task back without dropping D.
+    doUndo();
+    QCOMPARE(projectTasks(s.projectId), QList<int>({a, b, c, d}));
+}
+
+// The undo wrote back the list the move had found: a task added since left
+// its project's list, and stayed in the store.
+void TestUndoRedo::testUndoMoveKeepsItemAddedSinceTheMove()
+{
+    auto s = createScaffold();
+    int a = createTask(s.projectId, u"A"_s);
+    int b = createTask(s.projectId, u"B"_s);
+    int c = createTask(s.projectId, u"C"_s);
+
+    QCoro::waitFor(m_projCtrl->moveRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Tasks, {c}, 0));
+    DA::Task::CreateTaskDto dto;
+    dto.title = u"D"_s;
+    dto.dueDate = QDateTime::currentDateTimeUtc();
+    int d = QCoro::waitFor(m_otherTaskCtrl->create({dto}, s.projectId)).first().id;
+    QCOMPARE(projectTasks(s.projectId), QList<int>({c, a, b, d}));
+
+    doUndo();
+    QCOMPARE(projectTasks(s.projectId), QList<int>({a, b, c, d}));
+}
+
+// An item removed on another stack is not brought back by the undo of a
+// move, nor by its redo.
+void TestUndoRedo::testUndoAndRedoMoveSkipItemRemovedSince()
+{
+    auto s = createScaffold();
+    int a = createTask(s.projectId, u"A"_s);
+    int b = createTask(s.projectId, u"B"_s);
+    int c = createTask(s.projectId, u"C"_s);
+
+    QCoro::waitFor(m_projCtrl->moveRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Tasks, {c}, 0));
+    QCoro::waitFor(m_otherTaskCtrl->remove({b}));
+    doUndo();
+    QCOMPARE(projectTasks(s.projectId), QList<int>({a, c}));
+
+    QCoro::waitFor(m_otherTaskCtrl->remove({c}));
+    doRedo();
+    QCOMPARE(projectTasks(s.projectId), QList<int>({a}));
+    doUndo();
+    QCOMPARE(projectTasks(s.projectId), QList<int>({a}));
+}
+
+// The undo of a redone move returns to the order the redo found, not to the
+// one the first run of the move had found.
+void TestUndoRedo::testUndoOfRedoneMoveReturnsToTheOrderTheRedoFound()
+{
+    auto s = createScaffold();
+    int a = createTask(s.projectId, u"A"_s);
+    int b = createTask(s.projectId, u"B"_s);
+    int c = createTask(s.projectId, u"C"_s);
+
+    QCoro::waitFor(m_projCtrl->moveRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Tasks, {c}, 0));
+    doUndo();
+    QCOMPARE(projectTasks(s.projectId), QList<int>({a, b, c}));
+
+    QCoro::waitFor(
+        m_otherProjCtrl->setRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Tasks, {b, a, c}));
+    doRedo();
+    QCOMPARE(projectTasks(s.projectId), QList<int>({c, b, a}));
+    doUndo();
+    QCOMPARE(projectTasks(s.projectId), QList<int>({b, a, c}));
 }
 
 QTEST_MAIN(TestUndoRedo)

@@ -427,9 +427,18 @@ QList<int> OrderedOneToMany::moveRightIds(QSqlDatabase &db, int leftId, const QS
     if (newIndex < 0 || newIndex > remaining.size())
         newIndex = remaining.size();
 
-    // Insert at new position
-    for (int i = 0; i < idsToMove.size(); ++i)
-        remaining.insert(newIndex + i, idsToMove.at(i));
+    // Insert at new position the ids the list holds: a move reorders, it adds nothing
+    const QSet<int> currentSet(currentIds.begin(), currentIds.end());
+    QSet<int> placed;
+    int offset = 0;
+    for (int id : idsToMove)
+    {
+        if (!currentSet.contains(id) || placed.contains(id))
+            continue;
+        placed.insert(id);
+        remaining.insert(newIndex + offset, id);
+        ++offset;
+    }
 
     // Write back the reordered list
     upsertRightIds(db, leftId, junctionTableName, remaining);

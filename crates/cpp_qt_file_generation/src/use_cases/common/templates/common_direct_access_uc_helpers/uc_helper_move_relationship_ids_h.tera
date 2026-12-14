@@ -20,6 +20,7 @@
 
 #include <QDateTime>
 #include <QList>
+#include <QSet>
 #include <memory>
 #include <stdexcept>
 #include <type_traits>
@@ -100,7 +101,12 @@ class MoveRelationshipIdsUseCase
             const auto commonRel = DtoMapperT::toCommonRelationshipField(m_relationship);
             if (!m_uow->beginTransaction())
                 throw std::runtime_error("Failed to begin transaction");
-            m_uow->setRelationship(m_entityId, commonRel, m_undoState.originalRelatedIds);
+            // Put the items the move found back in the order they had, in the list as it is
+            // now: an item added since keeps its place, and one removed since stays out.
+            const auto current = m_uow->getRelationship(m_entityId, commonRel);
+            const auto restored = restoreOrder(current, m_undoState.originalRelatedIds);
+            if (restored != current)
+                m_uow->setRelationship(m_entityId, commonRel, restored);
             if (!m_uow->commit())
                 throw std::runtime_error("Failed to commit transaction");
             return SCU::Result<void>();
@@ -123,9 +129,13 @@ class MoveRelationshipIdsUseCase
             const auto commonRel = DtoMapperT::toCommonRelationshipField(m_relationship);
             if (!m_uow->beginTransaction())
                 throw std::runtime_error("Failed to begin transaction");
+            // Move the items again in the list as it is now. The order found here is the one
+            // the undo of this redo returns to.
+            const auto current = m_uow->getRelationship(m_entityId, commonRel);
             m_uow->moveRelationship(m_entityId, commonRel, m_idsToMove, m_newIndex);
             if (!m_uow->commit())
                 throw std::runtime_error("Failed to commit transaction");
+            m_undoState.originalRelatedIds = current;
             return SCU::Result<void>();
         }
         catch (...)
@@ -136,6 +146,26 @@ class MoveRelationshipIdsUseCase
     }
 
   private:
+    // `current` with the items that `before` also holds put back in the order `before` has
+    // them. The result holds exactly what `current` holds.
+    static QList<int> restoreOrder(const QList<int> &current, const QList<int> &before)
+    {
+        const QSet<int> known(before.begin(), before.end());
+        const QSet<int> present(current.begin(), current.end());
+        QList<int> inOrder;
+        for (int id : before)
+        {
+            if (present.contains(id))
+                inOrder.append(id);
+        }
+        QList<int> restored;
+        restored.reserve(current.size());
+        qsizetype next = 0;
+        for (int id : current)
+            restored.append(known.contains(id) && next < inOrder.size() ? inOrder.at(next++) : id);
+        return restored;
+    }
+
     std::unique_ptr<UoWInterfaceT> m_uow;
     int m_entityId = 0;
     RelFieldEnumT m_relationship{};
