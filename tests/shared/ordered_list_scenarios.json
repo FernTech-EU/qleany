@@ -19,6 +19,62 @@
   ],
   "scenarios": [
     {
+      "name": "redo of a move keeps an item added before the undo where it was",
+      "initial": ["1", "2", "3"],
+      "steps": [
+        { "op": "move", "items": ["3"], "to": 0 },
+        { "op": "expect", "list": ["3", "1", "2"] },
+        { "op": "other_add", "item": "9", "at": 1 },
+        { "op": "expect", "list": ["3", "9", "1", "2"] },
+        { "op": "undo" },
+        { "op": "expect", "list": ["1", "9", "2", "3"] },
+        { "op": "redo" },
+        { "op": "expect", "list": ["3", "9", "1", "2"] },
+        { "op": "undo" },
+        { "op": "expect", "list": ["1", "9", "2", "3"] }
+      ]
+    },
+    {
+      "name": "redo of a move keeps an item added after the undo where it was",
+      "initial": ["1", "2", "3"],
+      "steps": [
+        { "op": "move", "items": ["3"], "to": 0 },
+        { "op": "undo" },
+        { "op": "other_add", "item": "9", "at": 1 },
+        { "op": "expect", "list": ["1", "9", "2", "3"] },
+        { "op": "redo" },
+        { "op": "expect", "list": ["3", "9", "1", "2"] }
+      ]
+    },
+    {
+      "name": "undo and redo of a move skip an item removed since",
+      "initial": ["1", "2", "3"],
+      "steps": [
+        { "op": "move", "items": ["3"], "to": 0 },
+        { "op": "other_remove", "items": ["2"] },
+        { "op": "undo" },
+        { "op": "expect", "list": ["1", "3"] },
+        { "op": "other_remove", "items": ["3"] },
+        { "op": "redo" },
+        { "op": "expect", "list": ["1"] },
+        { "op": "undo" },
+        { "op": "expect", "list": ["1"] }
+      ]
+    },
+    {
+      "name": "redo of a move returns its items to the order the undo found",
+      "initial": ["1", "2", "3"],
+      "steps": [
+        { "op": "move", "items": ["3"], "to": 0 },
+        { "op": "undo" },
+        { "op": "other_set", "list": ["2", "1", "3"] },
+        { "op": "redo" },
+        { "op": "expect", "list": ["3", "1", "2"] },
+        { "op": "undo" },
+        { "op": "expect", "list": ["2", "1", "3"] }
+      ]
+    },
+    {
       "name": "undo remove of the middle child",
       "initial": ["1", "2", "3"],
       "steps": [

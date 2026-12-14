@@ -3,6 +3,7 @@
 // and verifies that undo/redo correctly restores entities and relationships.
 #include <QCoreApplication>
 #include <QFile>
+#include <QRandomGenerator>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -119,6 +120,9 @@ class TestUndoRedo : public QObject
     // functional suite runs too: both must give the same list at every step
     void testSharedOrderedListScenarios_data();
     void testSharedOrderedListScenarios();
+
+    // Undo and redo of a move are inverses, whatever another stack does
+    void testMoveUndoRedoAreInverses();
 
   private:
     // Scaffold: Root → Workspace → Project (ready for tasks/tags)
@@ -1068,7 +1072,9 @@ void TestUndoRedo::testUndoAndRedoMoveSkipItemRemovedSince()
 }
 
 // The undo of a redone move returns to the order the redo found, not to the
-// one the first run of the move had found.
+// one the first run of the move had found. The redo itself returns the moved
+// items to the order the undo found them in, over a reorder made since on
+// another stack: undo and redo are each other's inverse.
 void TestUndoRedo::testUndoOfRedoneMoveReturnsToTheOrderTheRedoFound()
 {
     auto s = createScaffold();
@@ -1083,7 +1089,7 @@ void TestUndoRedo::testUndoOfRedoneMoveReturnsToTheOrderTheRedoFound()
     QCoro::waitFor(
         m_otherProjCtrl->setRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Tasks, {b, a, c}));
     doRedo();
-    QCOMPARE(projectTasks(s.projectId), QList<int>({c, b, a}));
+    QCOMPARE(projectTasks(s.projectId), QList<int>({c, a, b}));
     doUndo();
     QCOMPARE(projectTasks(s.projectId), QList<int>({b, a, c}));
 }
@@ -1630,6 +1636,105 @@ void TestUndoRedo::testSharedOrderedListScenarios()
             QFAIL(qPrintable(u"unknown op "_s + op));
         if (QTest::currentTestFailed())
             QFAIL(where.constData());
+    }
+}
+
+// The invariant: on the list as it is, an undo followed at once by a redo of the same entry gives
+// back the list they started from, and so does a redo followed at once by an undo; neither drops
+// an id nor writes one twice. In between, another stack adds, removes and moves items at random.
+// The Rust suite checks the same
+// (test_move_undo_and_redo_are_inverses_whatever_another_stack_does).
+void TestUndoRedo::testMoveUndoRedoAreInverses()
+{
+    using Field = DA::Project::ProjectRelationshipField;
+    for (quint32 seed = 1; seed <= 25; ++seed)
+    {
+        QRandomGenerator rng(seed);
+        auto s = createScaffold();
+        QList<int> alive;
+        const int initial = 3 + rng.bounded(4);
+        for (int i = 0; i < initial; ++i)
+            alive.append(createTask(s.projectId, u"t%1"_s.arg(i)));
+        m_manager->clearAllStacks();
+
+        // Between one and three distinct items of `list`, in a random order
+        auto someOf = [&rng](QList<int> pool) {
+            QList<int> picked;
+            const int count = 1 + std::min<int>(rng.bounded(3), pool.size() - 1);
+            for (int i = 0; i < count; ++i)
+                picked.append(pool.takeAt(rng.bounded(int(pool.size()))));
+            return picked;
+        };
+
+        for (int step = 0; step < 15; ++step)
+        {
+            const auto list = projectTasks(s.projectId);
+            const QByteArray context = "seed " + QByteArray::number(seed) + ", step " + QByteArray::number(step);
+            switch (rng.bounded(7))
+            {
+            case 0:
+            case 1:
+                if (!list.isEmpty())
+                    QCoro::waitFor(m_projCtrl->moveRelationshipIds(s.projectId, Field::Tasks, someOf(list),
+                                                                   rng.bounded(int(list.size()) + 1)));
+                break;
+            case 2:
+                if (m_manager->canUndo(0))
+                    doUndo();
+                break;
+            case 3:
+                if (m_manager->canRedo(0))
+                    doRedo();
+                break;
+            case 4: {
+                DA::Task::CreateTaskDto dto;
+                dto.title = u"added"_s;
+                dto.dueDate = QDateTime::currentDateTimeUtc();
+                alive.append(QCoro::waitFor(m_otherTaskCtrl->create({dto}, s.projectId,
+                                                                    rng.bounded(int(list.size()) + 1)))
+                                 .first()
+                                 .id);
+                break;
+            }
+            case 5:
+                if (!list.isEmpty())
+                {
+                    const int gone = list.at(rng.bounded(int(list.size())));
+                    QCoro::waitFor(m_otherTaskCtrl->remove({gone}));
+                    alive.removeAll(gone);
+                }
+                break;
+            default:
+                if (!list.isEmpty())
+                    QCoro::waitFor(m_otherProjCtrl->moveRelationshipIds(s.projectId, Field::Tasks, someOf(list),
+                                                                        rng.bounded(int(list.size()) + 1)));
+                break;
+            }
+            if (QTest::currentTestFailed())
+                QFAIL(context.constData());
+
+            const auto start = projectTasks(s.projectId);
+            auto sorted = start;
+            std::sort(sorted.begin(), sorted.end());
+            auto expected = alive;
+            std::sort(expected.begin(), expected.end());
+            QVERIFY2(sorted == expected, (context + ": the list holds each task once").constData());
+
+            if (m_manager->canUndo(0))
+            {
+                doUndo();
+                doRedo();
+                QVERIFY2(projectTasks(s.projectId) == start, (context + ": undo then redo").constData());
+            }
+            if (m_manager->canRedo(0))
+            {
+                doRedo();
+                doUndo();
+                QVERIFY2(projectTasks(s.projectId) == start, (context + ": redo then undo").constData());
+            }
+            if (QTest::currentTestFailed())
+                QFAIL(context.constData());
+        }
     }
 }
 

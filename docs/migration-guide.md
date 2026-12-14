@@ -266,9 +266,24 @@ the two, on another stack or untracked, was dropped from the list and stayed in
 the store without an owner; one removed in between made the undo fail in Rust
 (`child entities do not exist`), and in C++/Qt came back as a dangling id.
 
-Both now reorder the list as they find it. The undo puts the items the move
-found back in the order they had; the redo moves the same items again. An item
-added since keeps its place and one removed since stays out. In C++/Qt
+Both now reorder the list as they find it, and only the items the move found
+in it, among the places those items fill: an item added since keeps its place
+and one removed since stays out. The undo puts the move's items back in the
+order the move found them; the redo puts them back in the order the undo found
+them, which is the order the move produced unless they were reordered since.
+The two are inverses: an undo followed at once by a redo, or a redo followed
+at once by an undo, gives back the list it started from, whatever another stack
+added, removed or moved before.
+
+A first version of this fix made the redo move the items again to the index
+the move was given. With an item added in between that was not the list the
+move had produced: tasks 1, 2, 3; move 3 to the top (3, 1, 2); another stack
+puts 9 second (3, 9, 1, 2); undo (1, 9, 2, 3); the redo gave 3, 1, 9, 2, where
+the move had left 3, 9, 1, 2. It gives 3, 9, 1, 2 now. One consequence is
+deliberate: when another stack reorders the moved items between the undo and
+the redo, the redo puts them back in the order the undo found, as the undo puts
+them back in the order the move found whatever was done between the move and
+the undo. In C++/Qt
 `OrderedOneToMany::moveRightIds` also ignores an id the list does not hold.
 Regenerate `common/src/direct_access/use_cases/move_relationship.rs` (Rust), or
 `common/direct_access/use_case_helpers/move_relationship_ids_uc.h` and

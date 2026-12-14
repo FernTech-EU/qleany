@@ -301,7 +301,7 @@ pub fn move_relationship(
 
 Reorders specific related IDs within an ordered relationship. Takes the entity ID, the relationship field, the IDs to move, and the new index (`-1` means append at end). Returns the reordered list of related IDs. Only `ordered_one_to_many` is supported. Every moved ID must already belong to this source and occur only once in the request; missing IDs and other relationship types return an error without mutation. Use `set_relationship` to attach or detach targets.
 
-The undo and the redo of a move reorder the list as they find it. The undo puts the items the move found back in the order they had; the redo moves the same items again. A target attached since, on another stack or on none, stays in the list at its place, and one detached since is not brought back.
+The undo and the redo of a move reorder the list as they find it, and only the items the move found in it, among the places those items fill. The undo puts them back in the order the move found them; the redo puts them back in the order the undo found them, which is the order the move produced unless they were reordered since. A target attached since, on another stack or on none, stays in the list at its place, and one detached since is not brought back. An undo followed at once by a redo, or a redo followed at once by an undo, gives back the list it started from.
 
 A move that leaves the list as it was (the items are already there) sends no event and leaves no entry on the undo stack.
 

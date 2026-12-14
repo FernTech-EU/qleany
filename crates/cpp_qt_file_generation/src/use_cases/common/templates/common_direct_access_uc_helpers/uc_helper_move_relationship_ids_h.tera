@@ -53,8 +53,6 @@ class MoveRelationshipIdsUseCase
 
         m_entityId = entityId;
         m_relationship = entityRelationship;
-        m_idsToMove = idsToMove;
-        m_newIndex = newIndex;
 
         const auto commonRel = DtoMapperT::toCommonRelationshipField(entityRelationship);
 
@@ -64,12 +62,12 @@ class MoveRelationshipIdsUseCase
                 throw std::runtime_error("Failed to begin transaction");
 
             const QList<int> before = m_uow->getRelationship(entityId, commonRel);
+            auto reordered = m_uow->moveRelationship(entityId, commonRel, idsToMove, newIndex);
             if constexpr (IsUndoable)
             {
-                m_undoState.originalRelatedIds = before;
+                m_undoState.before = before;
+                m_undoState.after = reordered;
             }
-
-            auto reordered = m_uow->moveRelationship(entityId, commonRel, idsToMove, newIndex);
 
             // A move that left the list as it was did not change the entity
             if constexpr (HasUpdatedAt<EntityT>)
@@ -95,32 +93,23 @@ class MoveRelationshipIdsUseCase
         }
     }
 
+    // The undo puts the items the move found back in the order the move found them; the redo
+    // puts them back in the order the undo found them, which is the order the move produced
+    // unless they were reordered since. Both act on the list as it is when they run: an item
+    // added since, on another stack, keeps its place, and one removed since stays out. Each
+    // permutes only the move's items, among the places they fill, so the two are inverses: an
+    // undo followed at once by a redo, or a redo followed at once by an undo, gives back the list
+    // it started from.
     SCU::Result<void> undo()
         requires(IsUndoable)
     {
         if (!m_hasExecuted)
             return SCU::Result<void>("Cannot undo: no relationship was moved"_L1);
 
-        try
-        {
-            const auto commonRel = DtoMapperT::toCommonRelationshipField(m_relationship);
-            if (!m_uow->beginTransaction())
-                throw std::runtime_error("Failed to begin transaction");
-            // Put the items the move found back in the order they had, in the list as it is
-            // now: an item added since keeps its place, and one removed since stays out.
-            const auto current = m_uow->getRelationship(m_entityId, commonRel);
-            const auto restored = restoreOrder(current, m_undoState.originalRelatedIds);
-            if (restored != current)
-                m_uow->setRelationship(m_entityId, commonRel, restored);
-            if (!m_uow->commit())
-                throw std::runtime_error("Failed to commit transaction");
-            return SCU::Result<void>();
-        }
-        catch (...)
-        {
-            m_uow->rollback();
-            throw;
-        }
+        // The order this undo found is the one its redo returns to
+        const auto found = reorder(m_undoState.before);
+        m_undoState.after = orderOfKnown(found, m_undoState.before);
+        return SCU::Result<void>();
     }
 
     SCU::Result<void> redo()
@@ -129,19 +118,29 @@ class MoveRelationshipIdsUseCase
         if (!m_hasExecuted)
             return SCU::Result<void>("Cannot redo: execute() must be called first"_L1);
 
+        // The order this redo found is the one its undo returns to
+        const auto found = reorder(m_undoState.after);
+        m_undoState.before = orderOfKnown(found, m_undoState.after);
+        return SCU::Result<void>();
+    }
+
+  private:
+    // Put the moved items of the list in `order`, as restoreOrder does, in one transaction, and
+    // return the list as it was. Throws, after a rollback, when a step fails.
+    QList<int> reorder(const QList<int> &order)
+    {
         try
         {
             const auto commonRel = DtoMapperT::toCommonRelationshipField(m_relationship);
             if (!m_uow->beginTransaction())
                 throw std::runtime_error("Failed to begin transaction");
-            // Move the items again in the list as it is now. The order found here is the one
-            // the undo of this redo returns to.
             const auto current = m_uow->getRelationship(m_entityId, commonRel);
-            m_uow->moveRelationship(m_entityId, commonRel, m_idsToMove, m_newIndex);
+            const auto restored = restoreOrder(current, order);
+            if (restored != current)
+                m_uow->setRelationship(m_entityId, commonRel, restored);
             if (!m_uow->commit())
                 throw std::runtime_error("Failed to commit transaction");
-            m_undoState.originalRelatedIds = current;
-            return SCU::Result<void>();
+            return current;
         }
         catch (...)
         {
@@ -150,15 +149,15 @@ class MoveRelationshipIdsUseCase
         }
     }
 
-  private:
-    // `current` with the items that `before` also holds put back in the order `before` has
-    // them. The result holds exactly what `current` holds.
-    static QList<int> restoreOrder(const QList<int> &current, const QList<int> &before)
+    // `current` with the items that `order` also holds put back in the order `order` has them,
+    // each in one of the places those items fill in `current`. The result holds exactly what
+    // `current` holds.
+    static QList<int> restoreOrder(const QList<int> &current, const QList<int> &order)
     {
-        const QSet<int> known(before.begin(), before.end());
+        const QSet<int> known(order.begin(), order.end());
         const QSet<int> present(current.begin(), current.end());
         QList<int> inOrder;
-        for (int id : before)
+        for (int id : order)
         {
             if (present.contains(id))
                 inOrder.append(id);
@@ -171,16 +170,30 @@ class MoveRelationshipIdsUseCase
         return restored;
     }
 
+    // The items of `current` that `order` holds, in the order `current` has them
+    static QList<int> orderOfKnown(const QList<int> &current, const QList<int> &order)
+    {
+        const QSet<int> known(order.begin(), order.end());
+        QList<int> kept;
+        for (int id : current)
+        {
+            if (known.contains(id))
+                kept.append(id);
+        }
+        return kept;
+    }
+
     std::unique_ptr<UoWInterfaceT> m_uow;
     int m_entityId = 0;
     RelFieldEnumT m_relationship{};
-    QList<int> m_idsToMove;
-    int m_newIndex = -1;
     bool m_hasExecuted = false;
 
     struct UndoState
     {
-        QList<int> originalRelatedIds;
+        // The order the undo returns to: the one the move (or the last redo) found
+        QList<int> before;
+        // The order the redo returns to: the one the move produced (or the last undo found)
+        QList<int> after;
     };
     struct NoState
     {

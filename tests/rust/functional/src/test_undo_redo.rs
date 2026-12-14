@@ -1218,7 +1218,9 @@ fn test_undo_and_redo_move_skip_an_item_removed_since() {
 }
 
 /// The undo of a redone move returns to the order the redo found, not to the
-/// one the first run of the move had found.
+/// one the first run of the move had found. The redo itself returns the moved
+/// items to the order the undo found them in, over a reorder made since on
+/// another stack: undo and redo are each other's inverse.
 #[test]
 fn test_undo_of_a_redone_move_returns_to_the_order_the_redo_found() {
     let (mut ctx, s) = setup();
@@ -1243,7 +1245,7 @@ fn test_undo_of_a_redone_move_returns_to_the_order_the_redo_found() {
     )
     .unwrap();
     ctx.undo.redo(None).unwrap();
-    assert_eq!(project_tasks(&ctx, s.project_id), vec![c, b, a]);
+    assert_eq!(project_tasks(&ctx, s.project_id), vec![c, a, b]);
     ctx.undo.undo(None).unwrap();
     assert_eq!(project_tasks(&ctx, s.project_id), vec![b, a, c]);
 }
