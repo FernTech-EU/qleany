@@ -144,9 +144,20 @@ needs one transaction for a whole group, which the generated units of work do
 not have.
 
 If taking a step back fails as well, the group stops at that step and reports
-it: in Rust the error says the group is left partly undone (or partly redone)
-and why; in C++/Qt `GroupCommand::takeBackFailed()` answers true and
+it: in Rust the error says the group is left partly undone (or partly redone),
+how many of its commands are applied (*"partly undone, 1 of its 3 commands
+applied"*) and why; in C++/Qt `GroupCommand::takeBackFailed()` answers true and
 `finishedWithResult` carries an error of severity `Critical` saying the same.
+That result now reaches the application: `UndoRedoSystem::commandErrorOccurred`
+and `commandExecutedWithResult` were declared but never emitted, the stack
+forwarding only `finished(bool)`. The stack and the manager now forward every
+command's `finishedWithResult` (new signals
+`UndoRedoStack::commandFinishedWithResult(result)` and
+`UndoRedoManager::commandFinishedWithResult(stackId, result)`), so a listener
+of the system can tell a group put back as it was (severity `Error`, *"…; the
+group is as it was"*) from a group left partly undone (severity `Critical`).
+Every command kind reports this way, an ordinary failing command included, and
+`Result<void>` is registered as a meta type for the queued connections.
 C++/Qt used to ignore the failure of a step back and go on to the next one,
 then report a plain failure. In both languages the group is then left with its
 oldest commands applied, up to the one whose step back failed, and the others
@@ -172,9 +183,12 @@ Regenerate `common/src/undo_redo.rs` and `common/tests/undo_redo_tests.rs`
 `tests/undo_redo/tst_enhanced_undo_redo.cpp` and
 `tests/undo_redo/tst_undo_redo.cpp` (C++/Qt). `GroupCommand` gains two public
 methods, `appliedCount()` and `takeBackFailed()`, and now emits
-`finishedWithResult` as well as `finished`. A group asked to undo with none of
-its commands applied, or to redo with none undone, does nothing and reports
-success (it used to run every command again).
+`finishedWithResult` as well as `finished`, on every path (an undo or redo
+asked of a group already running, or of an empty one, included). A group asked
+to undo with none of its commands applied, or to redo with none undone, does
+nothing and reports success (it used to run every command again). Regenerate
+also `common/undo_redo/undo_redo_command.{h,cpp}`,
+`undo_redo_manager.{h,cpp}` and `undo_redo_system.cpp`.
 
 ### What a failed undo or redo leaves
 
@@ -255,6 +269,9 @@ of the call is written. An undo or redo refused this way stays at the head of
 its stack, as in [What a failed undo or redo leaves](#what-a-failed-undo-or-redo-leaves).
 A required to-one field that holds 0 has not been given a row yet: 0 names no
 row and is not checked, so a project is still created before its settings.
+Any other 0 is checked and refused, a self-referential list included (C++/Qt
+left the ids of the batch out of the check, and a new row's id is 0, so a list
+holding 0 was let through).
 A Rust update of a row that does not exist returns
 `RepositoryError::ConstraintViolation("update: Task 5 does not exist")`; C++/Qt
 already left such a row out.
@@ -272,11 +289,32 @@ unchanged list, as did the redo of a move already in place; in C++/Qt it also
 set `updatedAt`. It now sends nothing and writes nothing. In Rust it leaves no entry on the undo stack
 either (`MoveRelationshipUseCase::moved()` tells the controller). In C++/Qt
 the entry is still recorded, because the command is given to the undo system
-before it runs: undoing it does nothing. Regenerate
+before it runs; its undo and redo now do nothing. In a first version of this
+change they reordered the list toward the order the move had found, which put
+back the list as it was before a later move on another stack (tasks 1, 2, 3;
+move 2 to where it is; another stack moves 3 to the top; undo gave 1, 2, 3).
+
+The same holds for the other writes whose undo writes values back. A
+`set_relationship` (`setRelationshipIds`) of the list a row already holds, and
+in Rust an `update`, `update_multi`, `update_with_relationships` or
+`update_with_relationships_multi` that leaves rows as they were, recorded an
+undo that wrote the old values back over whatever another stack wrote since.
+The write itself is unchanged (checked and announced as before). In Rust it
+now leaves no entry when it changed nothing
+(`UndoableSetRelationshipUseCase::changed()`, `UndoableUpdateUseCase::changed()`,
+`UndoableUpdateWithRelationshipsUseCase::changed()` tell the controller), and
+an update of several rows records only the rows it changed; those use cases now
+need `PartialEq` on the entity, which every generated entity derives. In C++/Qt
+the entry of such a `setRelationshipIds` undoes and redoes nothing. A C++/Qt
+`update` is never such a write: it sets `updatedAt`. An empty `create` or a
+`remove` of rows that do not exist records an undo that does nothing, in both
+languages. Regenerate
 `common/src/direct_access/use_cases/move_relationship.rs`,
 `common/src/direct_access/*/*_repository.rs` and `direct_access/src/*/*_controller.rs`
 (Rust), or `common/direct_access/*/*_repository.cpp` and
-`common/direct_access/use_case_helpers/move_relationship_ids_uc.h` (C++/Qt).
+`common/direct_access/use_case_helpers/move_relationship_ids_uc.h` and
+`set_relationship_ids_uc.h` (C++/Qt); in Rust also
+`common/src/direct_access/use_cases/set_relationship.rs` and `update.rs`.
 
 ### Fixed: removing an entity said nothing about the entities that pointed at it
 
@@ -400,7 +438,12 @@ inside its command (`createSavepoint`, `rollbackToSavepoint`,
 logged and the work it was meant to take back was committed. A savepoint name
 is also forgotten when it is released and when the transaction ends, so a
 second `createSavepoint` in a later command opens one instead of logging
-*"savepoint already exists"* and doing nothing.
+*"savepoint already exists"* and doing nothing. Asked for what they cannot do
+(no valid connection, a savepoint already open, none open), the three helpers
+logged and returned, and the command went on without the savepoint it counted
+on; they now throw (`std::runtime_error` for the connection,
+`std::logic_error` for the others). No generated code calls them; a
+hand-written use case that relied on the silent return has to check first.
 
 What still only logs, on purpose: a failed `ROLLBACK` (it runs when the command
 has already failed, and throwing would replace that error with a worse one);

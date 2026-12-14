@@ -283,6 +283,8 @@ pub fn set_relationship(
 
 Replaces the relationship. The `CarRelationshipDto` contains the entity ID, the relationship field, and the new list of related IDs. The source and targets must exist and target IDs must be distinct. One-to-many targets cannot already belong to another source in the same relationship, even when the relationship is weak. Many-to-many permits sharing. Invalid writes return an error without changing the relationship. The repository-level `set_relationship_multi` validates the whole replacement batch before applying it, allowing atomic transfers between sources.
 
+A write of the list the row already holds is checked and announced like any other, but leaves no entry on the undo stack: an undo of it would write that list back over a later write. The same goes for `update`, `update_multi`, `update_with_relationships` and `update_with_relationships_multi` that leave every row as it was; one that changes some rows records those alone.
+
 #### move_relationship
 
 ```rust
