@@ -197,6 +197,8 @@ Every other entity that pointed at a removed one loses it from its relationship,
 
 Undoing a removal puts the entity back where it was: in its owner's list, and in the relationships that pointed at it. A to-one field (`one_to_one`, `many_to_one`) holds one id, so a referrer that was given another target since the removal keeps it. For the same reason an entity that comes back does not take a `one_to_one` or `one_to_many` target that another entity holds now. When the place of a strong `one_to_one` child is taken by another child, the undo fails with a `ConstraintViolation`, changes nothing, and stays on the stack: it works once the place is free.
 
+A restore writes only what an ordinary write could, and announces only what it changed. A target removed since the removal is left out of the restored row; a referrer removed since gets nothing; a child of an ordered list comes back after the nearest item that preceded it and is still there. When the owner of the removed entity no longer exists, the undo fails like the taken place above, and works again if the owner comes back. The redo of a `create` restores the created rows by the same rule and can fail the same way. An entry that fails stays at the head of its stack and fails again until its cause is gone; `clear_stack` gives the history up.
+
 #### remove_multi
 
 ```rust
@@ -300,6 +302,8 @@ pub fn move_relationship(
 Reorders specific related IDs within an ordered relationship. Takes the entity ID, the relationship field, the IDs to move, and the new index (`-1` means append at end). Returns the reordered list of related IDs. Only `ordered_one_to_many` is supported. Every moved ID must already belong to this source and occur only once in the request; missing IDs and other relationship types return an error without mutation. Use `set_relationship` to attach or detach targets.
 
 The undo and the redo of a move reorder the list as they find it. The undo puts the items the move found back in the order they had; the redo moves the same items again. A target attached since, on another stack or on none, stays in the list at its place, and one detached since is not brought back.
+
+A move that leaves the list as it was (the items are already there) sends no event and leaves no entry on the undo stack.
 
 ### Usage Examples
 

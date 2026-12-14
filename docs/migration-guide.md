@@ -48,13 +48,165 @@ given to another child since. Keeping the newer child would leave the restored
 one without an owner. That undo now fails and changes nothing (Rust:
 `RepositoryError::ConstraintViolation`, the entry stays on the undo stack;
 C++/Qt: the command reports failure and its transaction is rolled back). It
-works once the place is free.
+works once the place is free. The redo of a `create` restores the created rows
+the same way, so it fails the same way when the place was taken between the
+undo and the redo, and its entry stays on the redo stack.
+[What a failed undo or redo leaves](#what-a-failed-undo-or-redo-leaves) says
+what the application is told and what it can do.
 
 Regenerate `common/src/database/hashmap_store.rs` and
 `common/src/direct_access/*/*_repository.rs` (Rust), or
 `common/database/snapshot_types.h` and `common/direct_access/*/*_table.cpp`
 (C++/Qt). `hashmap_store::reconcile_backref_list` is `pub(crate)` and takes a
 fourth argument; nothing outside the generated repositories calls it.
+
+### Fixed: an undo could write what no ordinary write can
+
+Rust and C++/Qt. The fix above is one case of a rule the restore of removed
+rows (the undo of a removal, the redo of a creation) did not follow: **a
+restore writes only what an ordinary write could, and announces only what it
+changed.** Between a removal and its undo, another undo stack or an untracked
+write can remove other rows. The restore then wrote the store as it had been:
+
+- *A target removed since.* A task removed with a tag, whose tag was removed
+  before the undo, came back holding the id of a tag that does not exist. The
+  restored row now leaves such a target out, for every kind of relationship.
+- *A referrer removed since.* A category removed while a task pointed at it,
+  then the task removed: the undo wrote a row for the task that no longer
+  exists, and in Rust announced it. Nothing is written or said for it now.
+- *An owner removed since.* A task removed, then its project: the undo brought
+  the task back under no project, a row nothing leads to and nothing removes.
+  That undo now fails and changes nothing, like the taken place above (Rust:
+  `ConstraintViolation("cannot restore Task [..]: Project .. no longer
+  exists")`; C++/Qt: the command fails with *"cannot restore Task: its Project
+  no longer exists"*). It works again if the owner comes back.
+- *An exclusive target held since* (C++/Qt had it for `one_to_one`, Rust for
+  all): a restored row does not take a `one_to_many` or `ordered_one_to_many`
+  target either that another row holds now.
+- *A referrer that did not change* (C++/Qt). The undo sent `relationshipChanged`
+  and `updated` for every row that had pointed at the restored ones, including
+  a row that kept the newer target it was given since. Only the rows the
+  restore changed are announced.
+- *The place in an ordered list* (Rust). A child came back at the index it had,
+  counted among the items that were still there: after the list was reordered
+  that was an arbitrary place. It now comes back after the nearest item that
+  preceded it at the removal and is still in the list, else before the nearest
+  that followed it, else at the end. C++/Qt puts back the stored positions.
+
+Rust: regenerate `common/src/database/hashmap_store.rs` and
+`common/src/direct_access/*/*_repository.rs`.
+`hashmap_store::restore_junction_rows` takes a fourth argument, the set of
+targets that exist, which the new `hashmap_store::targets_present` reads; both
+are `pub(crate)`, like `backref_place_is_taken`.
+
+C++/Qt: regenerate `common/database/snapshot_types.h`,
+`common/direct_access/*/*_table.cpp` and `*_repository.{h,cpp}`. In
+`SnapshotUtil`, `restoreJunctionRowsByLeft` and `restoreJunctionRowsByRight`
+take the names of the two entity tables after their flag (which is no longer
+defaulted); `insertValidJunctionRows` replaces `restoreRowsUnlessHeld`;
+`junctionLeftIsGone`, `junctionPlaceIsTaken` and `extractLeftIds` are new, as
+is `TableLevelSnapshot::ownerInSnapshot`. Repositories gain two public
+methods: `announceRelationshipChanged(field, ids, before = nullptr)`, which the
+repository of a removed or restored entity calls on the repositories of the
+entities that point at it, and `readRelationshipIds(field, ids)`, which reads
+past the cache what to give it as `before`. Only a hand-written repository or
+table that restores snapshots itself has to follow.
+
+### Fixed: a group whose undo or redo failed was left half applied
+
+Rust and C++/Qt. A group (Rust: a composite; C++/Qt: a `GroupCommand`) undoes
+its commands newest first. When one of them failed, as the undo of a removal
+can since the fixes above, the commands already undone stayed undone, the
+entry stayed on the undo stack, and no later undo could finish it: the store
+was left between two states of the application.
+
+A group that fails to undo now redoes what it had undone, in the order of the
+first run, and a group that fails to redo undoes what it had redone. The error
+is the one of the command that failed. The store, both stacks and the entry
+are as before the call.
+
+The events are not: each command of a group has its own transaction and sends
+its events when it commits, so the steps taken back were announced when they
+were undone and are announced again when they are redone. A listener sees the
+change and then its reverse; what it has read at the end is right. Doing better
+needs one transaction for a whole group, which the generated units of work do
+not have. If taking a step back fails as well, the group is left where it
+stopped and reports the failure (in Rust the error says the group is left
+partly undone, or partly redone, and why): what is left then is `clear_stack`.
+
+In C++/Qt the `FailureStrategy` of a group still decides what a failed *first
+run* does. A failed undo or redo is always taken back, whatever the strategy.
+
+Regenerate `common/src/undo_redo.rs` and `common/tests/undo_redo_tests.rs`
+(Rust), or `common/undo_redo/group_command.{h,cpp}` and
+`tests/undo_redo/tst_enhanced_undo_redo.cpp` (C++/Qt).
+
+### What a failed undo or redo leaves
+
+Rust and C++/Qt. Four steps can fail because of what was written since, on
+another stack or untracked:
+
+| Step | Fails while |
+|---|---|
+| undo of a removal, redo of a creation | the place of a strong `one_to_one` child is held by another child |
+| undo of a removal, redo of a creation | the owner of the rows to restore no longer exists |
+| undo or redo of `set_relationship`, of `update_with_relationships` | a target to write back no longer exists, or the row itself |
+| any group holding one of these | that command fails |
+
+In every case the store is unchanged, no event is sent (but see groups, above),
+and the entry stays at the head of its stack. The application is told by the
+call: `undo()` and `redo()` return the `Err` in Rust; in C++/Qt the manager
+emits `commandFinished(false)`.
+
+The entry then stays in the way: the entries under it were recorded on a store
+that had its effect, so they are not offered past it, and each new `undo()`
+fails the same way until the cause is gone. That is deliberate. The
+application has two ways on: remove what holds the place or put the owner
+back, then undo again; or give up that history with `clear_stack` (Rust) or
+`clearStack` / `clearAllStacks` (C++/Qt). There is no call that drops the head
+entry alone, because the entries beneath would then be applied to a state they
+were not recorded on.
+
+### Fixed: the undo of an update brought back a row removed since
+
+Rust. `update` and `update_with_relationships` refuse a row that does not
+exist, but their undo and redo wrote the old values back without looking: a
+task renamed, then removed on another stack, existed again after the undo of
+the rename, under no project. They now write the rows that still exist and
+leave the others out. C++/Qt already did.
+
+The undo and the redo of `set_relationship`, `update` and
+`update_with_relationships` also took their record off before writing: when
+the write failed (a target removed since), the entry stayed on the undo stack
+but had nothing left to do, and the next `undo()` did nothing and answered
+`Ok`. The record now stays until the write is done, so the entry fails each
+time until it can work.
+
+C++/Qt: `setRelationshipIds` checked that the targets exist, not the row it
+writes to. Written for an id that does not exist, as by the undo of a
+relationship write on a row removed since, the list was stored under that id
+and announced. It is refused now (*"setRelationshipIds: Task 5 does not
+exist"*), as the Rust store already did (*"relationship source does not
+exist"*).
+
+Regenerate `common/src/direct_access/use_cases/update.rs` and
+`set_relationship.rs` (Rust), or `common/direct_access/*/*_repository.cpp`
+(C++/Qt).
+
+### Changed: a move that changes nothing is not a change
+
+Rust and C++/Qt. `move_relationship` (`moveRelationshipIds`) of an item to the
+place it has, or of ids the list does not hold, sent an `Updated`
+(`relationshipChanged` and `updated`) with the unchanged list, as did the redo
+of a move already in place; in C++/Qt it also set `updatedAt`. It now sends
+nothing and writes nothing. In Rust it leaves no entry on the undo stack
+either (`MoveRelationshipUseCase::moved()` tells the controller). In C++/Qt
+the entry is still recorded, because the command is given to the undo system
+before it runs: undoing it does nothing. Regenerate
+`common/src/direct_access/use_cases/move_relationship.rs`,
+`common/src/direct_access/*/*_repository.rs` and `direct_access/src/*/*_controller.rs`
+(Rust), or `common/direct_access/*/*_repository.cpp` and
+`common/direct_access/use_case_helpers/move_relationship_ids_uc.h` (C++/Qt).
 
 ### Fixed: removing an entity said nothing about the entities that pointed at it
 

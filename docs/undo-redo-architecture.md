@@ -520,6 +520,8 @@ undo_redo_manager.end_composite();
 
 If something goes wrong mid-composite, call `cancel_composite()` instead of `end_composite()`. This will undo any sub-commands that were already executed within the composite (in reverse order), then discard the composite entirely. The undo stacks remain clean.
 
+A composite is undone or redone whole or not at all. When the undo of one of its commands fails (the undo of a removal whose owner was removed since on another stack, for example), the commands already undone are redone, the error is returned and the entry stays on the undo stack; a failed redo is taken back the same way. Each command commits and announces its own step, so the steps taken back are announced twice, once undone and once redone.
+
 The `begin_composite` / `end_composite` pattern works because Rust controller calls are blocking — each completes before the next starts. The `UndoRedoManager` routes commands to the in-progress composite instead of the main stack.
 
 ### C++/Qt: `executeDeferredCommand` + `GroupCommand`
@@ -638,7 +640,9 @@ After `pushCommand(group, stackId)`, the `GroupCommand` sits on the undo stack. 
 
 Redo is the mirror image: children are re-executed in forward order via `asyncRedo()`.
 
-If any child's undo fails, `GroupCommand`'s failure strategy kicks in. The default is `StopOnFailure` — it stops and reports failure. You can set `RollbackAll` (undo all successfully undone children back to their pre-undo state) or `ContinueOnFailure` via `GroupCommandBuilder`:
+If any child's undo fails, the group redoes the children it had already undone, in forward order, and reports failure: the store and the stacks are as before the undo. A failed redo is taken back the same way, by undoing the children already redone. Each child commits and announces its own step, so the steps taken back are announced twice.
+
+The failure strategy is about the first run (`asyncExecute`) of a group that executes its children itself. The default is `StopOnFailure` — it stops and reports failure. You can set `RollbackAll` (undo the children that had run) or `ContinueOnFailure` via `GroupCommandBuilder`:
 
 ```cpp
 auto group = GroupCommandBuilder(u"Import inventory"_s)

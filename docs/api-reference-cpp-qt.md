@@ -95,6 +95,8 @@ Every other entity that pointed at a removed one loses it from its relationship,
 
 Undoing a removal puts the entity back where it was. A to-one field (`one_to_one`, `many_to_one`) holds one id, so a referrer that was given another target since the removal keeps it; an entity that comes back does not take a `one_to_one` or `one_to_many` target that another entity holds now. When the place of a strong `one_to_one` child is taken by another child, the undo fails (`commandFinished(false)`), and its transaction is rolled back.
 
+A restore writes only what an ordinary write could, and announces only what it changed. A target removed since the removal is left out of the restored row; a referrer removed since gets no row; a referrer that holds the same ids after the restore is not announced. When the owner of the removed entity no longer exists, the undo fails like the taken place above, and works again if the owner comes back. The redo of a `create` restores the created rows by the same rule and can fail the same way. An entry that fails stays at the head of its stack and fails again until its cause is gone; `clearStack` gives the history up.
+
 #### getCreateDto (static)
 
 ```cpp
@@ -209,6 +211,8 @@ QCoro::Task<QList<int>> moveRelationshipIds(
 Moves specific related IDs to a new position within an ordered relationship. Returns the reordered list of IDs. Supports undo/redo. An ID the relationship does not hold is ignored: a move adds nothing.
 
 The undo and the redo of a move reorder the list as they find it. The undo puts the items the move found back in the order they had; the redo moves the same items again. A target attached since, on another stack, stays in the list at its place, and one detached since is not brought back.
+
+A move that leaves the list as it was emits nothing and does not touch `updatedAt`. Its entry is still recorded: undoing it does nothing.
 
 ### Usage Examples
 
