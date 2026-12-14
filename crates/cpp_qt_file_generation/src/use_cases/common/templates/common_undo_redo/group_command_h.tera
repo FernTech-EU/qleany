@@ -46,9 +46,24 @@ class GroupCommand : public UndoRedoCommand
     // redone, oldest first (those it had redone are undone, newest first), and the group reports
     // failure. Each command announces its own step, so the ones taken back are announced twice,
     // once each way.
+    //
+    // When one of those steps back fails too, the group stops there: it is left with its oldest
+    // appliedCount() commands applied and the others undone, takeBackFailed() is true, and
+    // finishedWithResult carries an error of severity Critical saying the group is left partly
+    // undone (or partly redone). An undo always starts at the newest applied command and a redo
+    // at the oldest undone one, so a later undo of a partly undone group undoes only what is
+    // still applied, and a later redo of a partly redone one redoes only what is still undone:
+    // no command is undone or redone twice in a row.
     void asyncExecute() override;
     void asyncUndo() override;
     void asyncRedo() override;
+
+    // How many of the commands, oldest first, are applied: all of them after an execute or a
+    // redo, none after an undo, fewer after a step back that failed.
+    int appliedCount() const;
+
+    // Whether the last undo or redo failed and taking it back failed as well.
+    bool takeBackFailed() const;
 
   private Q_SLOTS:
     void onChildCommandFinished(bool success);
@@ -60,7 +75,8 @@ class GroupCommand : public UndoRedoCommand
         Executing,
         Undoing,
         Redoing,
-        RollingBack
+        RollingBack, // after a failed execute, as the failure strategy says
+        TakingBack   // after a failed undo or redo
     };
 
     void executeNextExecuteCommand();
@@ -68,6 +84,7 @@ class GroupCommand : public UndoRedoCommand
     void executeNextUndoCommand();
     void executeNextRollbackCommand();
     void finishExecution(bool success);
+    void finishStep(bool success);
     void handleFailureCleanup();
     void startRollback(int fromIndex);
     void takeBackFailedUndoOrRedo();
@@ -79,6 +96,10 @@ class GroupCommand : public UndoRedoCommand
     int m_rollbackTargetIndex = -1; // Target index to rollback to (-1 = rollback all successful, else specific index)
     bool m_hadFailure = false;      // Track if we had a failure that triggered rollback
     bool m_rollbackRedoes = false;  // The rollback redoes commands, oldest first: it follows a failed undo
+    int m_applied = 0;              // How many commands, oldest first, are applied
+    int m_callStart = 0;            // m_applied when the current undo or redo started
+    int m_failedCommandIndex = -1;  // The command whose undo or redo failed
+    bool m_takeBackFailed = false;  // The last undo or redo could not be taken back
     ExecutionState m_executionState = ExecutionState::Idle;
     FailureStrategy m_failureStrategy = FailureStrategy::StopOnFailure;
 };

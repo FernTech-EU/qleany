@@ -56,6 +56,14 @@ class UndoRedoStack : public QObject
     QStack<std::shared_ptr<UndoRedoCommand>> m_undoStack;
     QStack<std::shared_ptr<UndoRedoCommand>> m_redoStack;
     std::shared_ptr<UndoRedoCommand> m_currentCommand;
+    // What m_currentCommand is doing, which says where a failed one goes back to
+    enum class Step
+    {
+        Execute,
+        Undo,
+        Redo
+    };
+    Step m_currentStep = Step::Execute;
     int m_maxStackSize = -1; // -1 means unlimited
     bool m_autoCleanupEnabled = false;
     friend class UndoRedoManager;

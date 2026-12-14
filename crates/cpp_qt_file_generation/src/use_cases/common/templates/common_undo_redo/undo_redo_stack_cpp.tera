@@ -76,6 +76,7 @@ void UndoRedoStack::execute()
 
     auto command = m_undoStack.top();
     m_currentCommand = command;
+    m_currentStep = Step::Execute;
 
     // Connect to command finished signal
     connect(command.get(), &UndoRedoCommand::finished, this, &UndoRedoStack::onCommandFinished, Qt::UniqueConnection);
@@ -98,6 +99,7 @@ void UndoRedoStack::undo()
     auto command = m_undoStack.pop();
     m_redoStack.push(command);
     m_currentCommand = command;
+    m_currentStep = Step::Undo;
 
     // Connect to command finished signal
     connect(command.get(), &UndoRedoCommand::finished, this, &UndoRedoStack::onCommandFinished, Qt::UniqueConnection);
@@ -120,6 +122,7 @@ void UndoRedoStack::redo()
     auto command = m_redoStack.pop();
     m_undoStack.push(command);
     m_currentCommand = command;
+    m_currentStep = Step::Redo;
 
     // Connect to command finished signal
     connect(command.get(), &UndoRedoCommand::finished, this, &UndoRedoStack::onCommandFinished, Qt::UniqueConnection);
@@ -251,15 +254,21 @@ void UndoRedoStack::onCommandFinished(bool success)
 {
     if (!success)
     {
-        if (!m_redoStack.isEmpty() && m_redoStack.top() == m_currentCommand)
+        if (m_currentStep == Step::Undo && !m_redoStack.isEmpty() && m_redoStack.top() == m_currentCommand)
         {
             // Undo failed: move command back from redo to undo stack
             auto cmd = m_redoStack.pop();
             m_undoStack.push(cmd);
         }
-        else if (!m_undoStack.isEmpty() && m_undoStack.top() == m_currentCommand)
+        else if (m_currentStep == Step::Redo && !m_undoStack.isEmpty() && m_undoStack.top() == m_currentCommand)
         {
-            // Execute or redo failed: drop command from undo stack
+            // Redo failed: move command back from undo to redo stack, where a later redo finds it
+            auto cmd = m_undoStack.pop();
+            m_redoStack.push(cmd);
+        }
+        else if (m_currentStep == Step::Execute && !m_undoStack.isEmpty() && m_undoStack.top() == m_currentCommand)
+        {
+            // Execute failed: drop command from undo stack
             m_undoStack.pop();
         }
     }

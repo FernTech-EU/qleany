@@ -62,6 +62,9 @@ class TestEnhancedUndoRedo : public QObject
     // A group's undo and redo are applied whole or not at all
     void testFailedGroupUndoRedoesWhatItUndid();
     void testFailedGroupRedoUndoesWhatItRedid();
+    void testGroupUndoThatCannotBeTakenBackStops();
+    void testGroupRedoThatCannotBeTakenBackStops();
+    void testFailedGroupRedoStaysOnTheRedoStack();
 
     // Test 13: MaxStackSize via Manager API
     void testMaxStackSizeViaManager();
@@ -641,6 +644,154 @@ void TestEnhancedUndoRedo::testFailedGroupRedoUndoesWhatItRedid()
             QCOMPARE(total.load(), 111);
         }
     }
+}
+
+namespace
+{
+// Three commands worth 1, 10 and 100, as in gatedGroup, with a switch for the undo and one for
+// the redo of each, oldest first.
+struct Switches
+{
+    std::atomic<bool> refuseUndo[3] = {false, false, false};
+    std::atomic<bool> refuseRedo[3] = {false, false, false};
+};
+
+std::shared_ptr<GroupCommand> switchedGroup(std::atomic<int> &total, Switches &switches)
+{
+    GroupCommandBuilder builder("Switched group"_L1);
+    const int values[3] = {1, 10, 100};
+    for (int i = 0; i < 3; ++i)
+    {
+        const int value = values[i];
+        auto command = std::make_shared<UndoRedoCommand>(QStringLiteral("Add %1").arg(value));
+        command->setExecuteFunction([&total, value](QPromise<Result<void>> &promise) {
+            Q_UNUSED(promise)
+            total += value;
+        });
+        command->setUndoFunction([&total, &switches, value, i]() {
+            if (switches.refuseUndo[i])
+                throw std::runtime_error("undo refused");
+            total -= value;
+            return Result<void>();
+        });
+        command->setRedoFunction([&total, &switches, value, i]() {
+            if (switches.refuseRedo[i])
+                throw std::runtime_error("redo refused");
+            total += value;
+            return Result<void>();
+        });
+        builder.addCommand(command);
+    }
+    return builder.build();
+}
+
+// Run one step and return what finishedWithResult said
+Result<void> runStepWithResult(GroupCommand &group, void (GroupCommand::*step)())
+{
+    Result<void> result("no result"_L1);
+    bool done = false;
+    auto connection = QObject::connect(&group, &GroupCommand::finishedWithResult, [&](const Result<void> &r) {
+        result = r;
+        done = true;
+    });
+    (group.*step)();
+    QTest::qWaitFor([&done] { return done; }, 5000);
+    QObject::disconnect(connection);
+    return result;
+}
+} // namespace
+
+// The step back fails too: the undo of the oldest command is refused, and so is the redo of the
+// middle one, which the group runs to take back its undo. The group kept going: it redid the
+// newest command anyway, said nothing of the step back that failed, and a later undo undid every
+// command again, the ones already undone included.
+void TestEnhancedUndoRedo::testGroupUndoThatCannotBeTakenBackStops()
+{
+    std::atomic<int> total{0};
+    Switches switches;
+    auto group = switchedGroup(total, switches);
+    QVERIFY(runStep(*group, &GroupCommand::asyncExecute));
+    QCOMPARE(total.load(), 111);
+    QCOMPARE(group->appliedCount(), 3);
+
+    switches.refuseUndo[0] = true;
+    switches.refuseRedo[1] = true;
+    const auto result = runStepWithResult(*group, &GroupCommand::asyncUndo);
+    QVERIFY(!result.isSuccess());
+    QVERIFY2(result.error().contains("partly undone"_L1), qPrintable(result.error()));
+    QCOMPARE(result.severity(), ErrorSeverity::Critical);
+    QVERIFY(group->takeBackFailed());
+    QCOMPARE(total.load(), 1); // 10 could not be redone, so 100 was not redone either
+    QCOMPARE(group->appliedCount(), 1);
+
+    switches.refuseUndo[0] = false;
+    switches.refuseRedo[1] = false;
+    QVERIFY(runStep(*group, &GroupCommand::asyncUndo));
+    QCOMPARE(total.load(), 0); // 1 alone, not 10 and 100 a second time
+    QVERIFY(!group->takeBackFailed());
+    QCOMPARE(group->appliedCount(), 0);
+    QVERIFY(runStep(*group, &GroupCommand::asyncRedo));
+    QCOMPARE(total.load(), 111);
+}
+
+// The mirror: the redo of the newest command is refused, and so is the undo of the middle one,
+// which the group runs to take back its redo. A later redo redoes only the commands still undone.
+void TestEnhancedUndoRedo::testGroupRedoThatCannotBeTakenBackStops()
+{
+    std::atomic<int> total{0};
+    Switches switches;
+    auto group = switchedGroup(total, switches);
+    QVERIFY(runStep(*group, &GroupCommand::asyncExecute));
+    QVERIFY(runStep(*group, &GroupCommand::asyncUndo));
+    QCOMPARE(total.load(), 0);
+
+    switches.refuseRedo[2] = true;
+    switches.refuseUndo[1] = true;
+    const auto result = runStepWithResult(*group, &GroupCommand::asyncRedo);
+    QVERIFY(!result.isSuccess());
+    QVERIFY2(result.error().contains("partly redone"_L1), qPrintable(result.error()));
+    QVERIFY(group->takeBackFailed());
+    QCOMPARE(total.load(), 11); // 10 could not be undone, so 1 was not undone either
+    QCOMPARE(group->appliedCount(), 2);
+
+    switches.refuseRedo[2] = false;
+    switches.refuseUndo[1] = false;
+    QVERIFY(runStep(*group, &GroupCommand::asyncRedo));
+    QCOMPARE(total.load(), 111); // 100 alone, not 1 and 10 a second time
+    QVERIFY(runStep(*group, &GroupCommand::asyncUndo));
+    QCOMPARE(total.load(), 0);
+}
+
+// A redo that fails leaves its entry at the head of the redo stack, as a failed undo leaves its
+// entry at the head of the undo stack: a later redo can apply it when what refused it is gone.
+void TestEnhancedUndoRedo::testFailedGroupRedoStaysOnTheRedoStack()
+{
+    std::atomic<int> total{0};
+    Switches switches;
+    auto group = switchedGroup(total, switches);
+    QSignalSpy finished(m_stack.get(), &UndoRedoStack::commandFinished);
+    m_stack->push(group);
+    m_stack->execute();
+    QTRY_COMPARE(finished.count(), 1);
+    QCOMPARE(total.load(), 111);
+    m_stack->undo();
+    QTRY_COMPARE(finished.count(), 2);
+    QCOMPARE(total.load(), 0);
+
+    switches.refuseRedo[1] = true;
+    m_stack->redo();
+    QTRY_COMPARE(finished.count(), 3);
+    QVERIFY(!finished.at(2).first().toBool());
+    QCOMPARE(total.load(), 0);
+    QVERIFY(m_stack->canRedo());
+    QVERIFY(!m_stack->canUndo());
+
+    switches.refuseRedo[1] = false;
+    m_stack->redo();
+    QTRY_COMPARE(finished.count(), 4);
+    QVERIFY(finished.at(3).first().toBool());
+    QCOMPARE(total.load(), 111);
+    QVERIFY(m_stack->canUndo());
 }
 
 QTEST_MAIN(TestEnhancedUndoRedo)

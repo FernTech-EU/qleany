@@ -141,16 +141,40 @@ its events when it commits, so the steps taken back were announced when they
 were undone and are announced again when they are redone. A listener sees the
 change and then its reverse; what it has read at the end is right. Doing better
 needs one transaction for a whole group, which the generated units of work do
-not have. If taking a step back fails as well, the group is left where it
-stopped and reports the failure (in Rust the error says the group is left
-partly undone, or partly redone, and why): what is left then is `clear_stack`.
+not have.
+
+If taking a step back fails as well, the group stops at that step and reports
+it: in Rust the error says the group is left partly undone (or partly redone)
+and why; in C++/Qt `GroupCommand::takeBackFailed()` answers true and
+`finishedWithResult` carries an error of severity `Critical` saying the same.
+C++/Qt used to ignore the failure of a step back and go on to the next one,
+then report a plain failure. In both languages the group is then left with its
+oldest commands applied, up to the one whose step back failed, and the others
+undone (`GroupCommand::appliedCount()` in C++/Qt says how many are applied),
+and the entry stays at the head of its stack. A group now remembers where it
+stopped: a later undo undoes only the commands still applied, and a later redo
+only those still undone. Before, a later undo of such a group undid every
+command again, the ones already undone included; in C++/Qt the undo of a
+removal undone twice restored with `INSERT OR REPLACE` a row that was still
+there and announced it as created. When the later step succeeds, the group is
+whole again; `clear_stack` (`clearStack`) gives it up instead.
+
+C++/Qt: a failed redo dropped its entry; the stack now puts it back on the redo
+stack, as a failed undo is put back on the undo stack, so the table below holds
+for both languages.
 
 In C++/Qt the `FailureStrategy` of a group still decides what a failed *first
 run* does. A failed undo or redo is always taken back, whatever the strategy.
 
 Regenerate `common/src/undo_redo.rs` and `common/tests/undo_redo_tests.rs`
-(Rust), or `common/undo_redo/group_command.{h,cpp}` and
-`tests/undo_redo/tst_enhanced_undo_redo.cpp` (C++/Qt).
+(Rust), or `common/undo_redo/group_command.{h,cpp}`,
+`common/undo_redo/undo_redo_stack.{h,cpp}`,
+`tests/undo_redo/tst_enhanced_undo_redo.cpp` and
+`tests/undo_redo/tst_undo_redo.cpp` (C++/Qt). `GroupCommand` gains two public
+methods, `appliedCount()` and `takeBackFailed()`, and now emits
+`finishedWithResult` as well as `finished`. A group asked to undo with none of
+its commands applied, or to redo with none undone, does nothing and reports
+success (it used to run every command again).
 
 ### What a failed undo or redo leaves
 

@@ -163,6 +163,11 @@ pub trait UndoRedoCommand: Send {
 pub struct CompositeCommand {
     label: Option<UndoLabel>,
     commands: Vec<Box<dyn UndoRedoCommand>>,
+    /// How many of the newest commands are undone. A group is applied, undone, or, after a step
+    /// back that failed, applied up to a point: its oldest `commands.len() - undone` commands are
+    /// applied and the others undone. An undo starts at the newest applied command, a redo at
+    /// the oldest undone one, so neither ever runs a command twice the same way.
+    undone: usize,
     pub stack_id: u64,
 }
 
@@ -191,6 +196,7 @@ impl CompositeCommand {
         CompositeCommand {
             label,
             commands: Vec::new(),
+            undone: 0,
             stack_id: stack_id.unwrap_or(0),
         }
     }
@@ -237,51 +243,70 @@ impl CompositeCommand {
 }
 
 impl UndoRedoCommand for CompositeCommand {
-    /// Undoes the commands, newest first. A group is undone whole or not at
-    /// all: when one of them fails, the ones already undone are redone, oldest
-    /// first, and the failure is returned. The group is then as it was before
-    /// the call, and can be undone again once what refused it is gone.
+    /// Undoes the applied commands, newest first. A group is undone whole or
+    /// not at all: when one of them fails, the ones this call undid are
+    /// redone, oldest first, and the failure is returned. The group is then as
+    /// it was before the call, and can be undone again once what refused it is
+    /// gone.
+    ///
+    /// If one of those redos fails as well, the group stops there and returns
+    /// an error saying it is left partly undone: its commands older than the
+    /// one that could not be redone are applied, that one and the newer ones
+    /// are undone. The entry stays on the undo stack. A later undo undoes only
+    /// the commands still applied, newest first, and so finishes the undo; it
+    /// never undoes a command a second time.
     ///
     /// Each command commits and announces its own step, so the steps taken
     /// back are announced twice, once undone and once redone; a listener ends
     /// where it was.
     fn undo(&mut self) -> Result<()> {
-        for index in (0..self.commands.len()).rev() {
+        let applied = self.commands.len() - self.undone;
+        for index in (0..applied).rev() {
             if let Err(e) = self.commands[index].undo() {
-                for command in self.commands[index + 1..].iter_mut() {
-                    if let Err(back) = command.redo() {
+                for back in index + 1..applied {
+                    if let Err(back_error) = self.commands[back].redo() {
+                        self.undone = self.commands.len() - back;
                         log::error!(
-                            "A group's undo failed ({e}) and a command it had undone could not be redone: {back}"
+                            "A group's undo failed ({e}) and a command it had undone could not be redone: {back_error}"
                         );
                         return Err(e.context(format!(
-                            "the group is left partly undone: a command already undone could not be redone ({back})"
+                            "the group is left partly undone: a command already undone could not be redone ({back_error})"
                         )));
                     }
                 }
+                self.undone = self.commands.len() - applied;
                 return Err(e);
             }
         }
+        self.undone = self.commands.len();
         Ok(())
     }
 
-    /// Redoes the commands, oldest first, whole or not at all: see
-    /// [`undo`](Self::undo), of which this is the mirror.
+    /// Redoes the undone commands, oldest first, whole or not at all: see
+    /// [`undo`](Self::undo), of which this is the mirror. When taking back a
+    /// failed redo fails as well, the group is left partly redone and the
+    /// entry stays on the redo stack; a later redo redoes only the commands
+    /// still undone.
     fn redo(&mut self) -> Result<()> {
-        for index in 0..self.commands.len() {
+        let first_undone = self.commands.len() - self.undone;
+        for index in first_undone..self.commands.len() {
             if let Err(e) = self.commands[index].redo() {
-                for command in self.commands[..index].iter_mut().rev() {
-                    if let Err(back) = command.undo() {
+                for back in (first_undone..index).rev() {
+                    if let Err(back_error) = self.commands[back].undo() {
+                        self.undone = self.commands.len() - (back + 1);
                         log::error!(
-                            "A group's redo failed ({e}) and a command it had redone could not be undone: {back}"
+                            "A group's redo failed ({e}) and a command it had redone could not be undone: {back_error}"
                         );
                         return Err(e.context(format!(
-                            "the group is left partly redone: a command already redone could not be undone ({back})"
+                            "the group is left partly redone: a command already redone could not be undone ({back_error})"
                         )));
                     }
                 }
+                self.undone = self.commands.len() - first_undone;
                 return Err(e);
             }
         }
+        self.undone = 0;
         Ok(())
     }
 

@@ -535,7 +535,24 @@ void TestUndoRedo::testCommandGrouping()
     QCOMPARE(value2, 10);
     QCOMPARE(value3, 100);
 
-    // Test with stack
+    // A group knows which of its commands are applied: undoing it again, with all of them
+    // undone, undoes none a second time
+    finishedSpy.clear();
+    groupCommand->asyncUndo();
+    QTRY_COMPARE(finishedSpy.count(), 1);
+    QVERIFY(finishedSpy.first().first().toBool());
+    QCOMPARE(value1, 0);
+    QCOMPARE(value2, 10);
+    QCOMPARE(value3, 100);
+
+    // Test with stack: redo the group, then undo it through a stack
+    finishedSpy.clear();
+    groupCommand->asyncRedo();
+    QVERIFY(finishedSpy.wait(2000));
+    QCOMPARE(value1, 1);
+    QCOMPARE(value2, 11);
+    QCOMPARE(value3, 101);
+
     SCU::UndoRedoStack stack;
     stack.push(groupCommand);
 
@@ -545,9 +562,9 @@ void TestUndoRedo::testCommandGrouping()
     QVERIFY(stackFinishedSpy.wait(2000));
 
     // Values should be modified again (group undo executed)
-    QCOMPARE(value1, -1);
-    QCOMPARE(value2, 9);
-    QCOMPARE(value3, 99);
+    QCOMPARE(value1, 0);
+    QCOMPARE(value2, 10);
+    QCOMPARE(value3, 100);
 }
 
 void TestUndoRedo::testCommandMerging()

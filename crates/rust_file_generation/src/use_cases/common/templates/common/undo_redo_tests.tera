@@ -1475,3 +1475,115 @@ fn test_a_group_failing_in_the_middle_steps_back_only_what_it_stepped() {
     assert!(manager.redo(Some(stack)).is_err());
     assert_eq!(*counter.lock().unwrap(), 0);
 }
+
+/// The same group as [`gated_group`], with a switch for the undo and one for
+/// the redo of each command, oldest first.
+#[allow(clippy::type_complexity)]
+fn switched_group(
+    manager: &mut UndoRedoManager,
+    stack: u64,
+    counter: &Arc<Mutex<i32>>,
+) -> Vec<(Arc<Mutex<bool>>, Arc<Mutex<bool>>)> {
+    let mut switches = Vec::new();
+    manager.begin_composite(Some(stack)).unwrap();
+    for value in [1, 10, 100] {
+        let refuse_undo = Arc::new(Mutex::new(false));
+        let refuse_redo = Arc::new(Mutex::new(false));
+        let mut command = GatedCommand {
+            counter: counter.clone(),
+            value,
+            refuse_undo: refuse_undo.clone(),
+            refuse_redo: refuse_redo.clone(),
+        };
+        command.redo().unwrap();
+        manager
+            .add_command_to_stack(Box::new(command), Some(stack))
+            .unwrap();
+        switches.push((refuse_undo, refuse_redo));
+    }
+    manager.end_composite();
+    switches
+}
+
+fn set(switch: &Arc<Mutex<bool>>, on: bool) {
+    *switch.lock().unwrap() = on;
+}
+
+/// The step back fails too: the undo of the oldest command is refused, and
+/// so is the redo of the middle one, which the group runs to take back its
+/// undo. The group stops there, says so, and remembers which of its commands
+/// are applied: a later undo undoes only those, never one already undone.
+#[test]
+fn test_a_group_whose_undo_cannot_be_taken_back_is_left_partly_undone() {
+    let counter = Arc::new(Mutex::new(0));
+    let mut manager = UndoRedoManager::new();
+    let stack = manager.create_new_stack();
+    let switches = switched_group(&mut manager, stack, &counter);
+    let (undo_of_1, redo_of_10) = (&switches[0].0, &switches[1].1);
+
+    set(undo_of_1, true);
+    set(redo_of_10, true);
+    let error = manager.undo(Some(stack)).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("partly undone"),
+        "the error says the group is left partly undone: {error:#}"
+    );
+    assert_eq!(
+        *counter.lock().unwrap(),
+        1,
+        "10 could not be redone, so 100 was not redone either"
+    );
+    assert_eq!(manager.get_stack_size(stack), 1, "the entry stays where it was");
+    assert_eq!(manager.get_redo_stack_size(stack), 0);
+
+    set(undo_of_1, false);
+    set(redo_of_10, false);
+    manager.undo(Some(stack)).unwrap();
+    assert_eq!(
+        *counter.lock().unwrap(),
+        0,
+        "the undo finishes the job: 1 alone, not 10 and 100 a second time"
+    );
+    manager.redo(Some(stack)).unwrap();
+    assert_eq!(*counter.lock().unwrap(), 111);
+}
+
+/// The mirror: the redo of the newest command is refused, and so is the undo
+/// of the middle one, which the group runs to take back its redo. A later
+/// redo redoes only the commands still undone.
+#[test]
+fn test_a_group_whose_redo_cannot_be_taken_back_is_left_partly_redone() {
+    let counter = Arc::new(Mutex::new(0));
+    let mut manager = UndoRedoManager::new();
+    let stack = manager.create_new_stack();
+    let switches = switched_group(&mut manager, stack, &counter);
+    let (undo_of_10, redo_of_100) = (&switches[1].0, &switches[2].1);
+    manager.undo(Some(stack)).unwrap();
+    assert_eq!(*counter.lock().unwrap(), 0);
+
+    set(redo_of_100, true);
+    set(undo_of_10, true);
+    let error = manager.redo(Some(stack)).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("partly redone"),
+        "the error says the group is left partly redone: {error:#}"
+    );
+    assert_eq!(
+        *counter.lock().unwrap(),
+        11,
+        "10 could not be undone, so 1 was not undone either"
+    );
+    assert_eq!(manager.get_stack_size(stack), 0);
+    assert_eq!(manager.get_redo_stack_size(stack), 1, "the entry stays where it was");
+
+    set(redo_of_100, false);
+    set(undo_of_10, false);
+    manager.redo(Some(stack)).unwrap();
+    assert_eq!(
+        *counter.lock().unwrap(),
+        111,
+        "the redo finishes the job: 100 alone, not 1 and 10 a second time"
+    );
+    manager.undo(Some(stack)).unwrap();
+    assert_eq!(*counter.lock().unwrap(), 0);
+}
