@@ -1525,8 +1525,8 @@ fn test_a_group_whose_undo_cannot_be_taken_back_is_left_partly_undone() {
     set(redo_of_10, true);
     let error = manager.undo(Some(stack)).unwrap_err();
     assert!(
-        format!("{error:#}").contains("partly undone"),
-        "the error says the group is left partly undone: {error:#}"
+        format!("{error:#}").contains("partly undone, 1 of its 3 commands applied"),
+        "the error says the group is left partly undone, and where: {error:#}"
     );
     assert_eq!(
         *counter.lock().unwrap(),
@@ -1565,8 +1565,8 @@ fn test_a_group_whose_redo_cannot_be_taken_back_is_left_partly_redone() {
     set(undo_of_10, true);
     let error = manager.redo(Some(stack)).unwrap_err();
     assert!(
-        format!("{error:#}").contains("partly redone"),
-        "the error says the group is left partly redone: {error:#}"
+        format!("{error:#}").contains("partly redone, 2 of its 3 commands applied"),
+        "the error says the group is left partly redone, and where: {error:#}"
     );
     assert_eq!(
         *counter.lock().unwrap(),

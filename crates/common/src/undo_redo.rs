@@ -261,9 +261,10 @@ impl UndoRedoCommand for CompositeCommand {
     /// If one of those redos fails as well, the group stops there and returns
     /// an error saying it is left partly undone: its commands older than the
     /// one that could not be redone are applied, that one and the newer ones
-    /// are undone. The entry stays on the undo stack. A later undo undoes only
-    /// the commands still applied, newest first, and so finishes the undo; it
-    /// never undoes a command a second time.
+    /// are undone, and the error says how many are applied ("partly undone,
+    /// 1 of its 3 commands applied"). The entry stays on the undo stack. A
+    /// later undo undoes only the commands still applied, newest first, and so
+    /// finishes the undo; it never undoes a command a second time.
     ///
     /// Each command commits and announces its own step, so the steps taken
     /// back are announced twice, once undone and once redone; a listener ends
@@ -279,7 +280,9 @@ impl UndoRedoCommand for CompositeCommand {
                             "A group's undo failed ({e}) and a command it had undone could not be redone: {back_error}"
                         );
                         return Err(e.context(format!(
-                            "the group is left partly undone: a command already undone could not be redone ({back_error})"
+                            "the group is left partly undone, {back} of its {} commands applied: a \
+                             command already undone could not be redone ({back_error})",
+                            self.commands.len()
                         )));
                     }
                 }
@@ -307,7 +310,10 @@ impl UndoRedoCommand for CompositeCommand {
                             "A group's redo failed ({e}) and a command it had redone could not be undone: {back_error}"
                         );
                         return Err(e.context(format!(
-                            "the group is left partly redone: a command already redone could not be undone ({back_error})"
+                            "the group is left partly redone, {} of its {} commands applied: a \
+                             command already redone could not be undone ({back_error})",
+                            back + 1,
+                            self.commands.len()
                         )));
                     }
                 }
