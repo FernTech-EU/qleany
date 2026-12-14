@@ -156,6 +156,9 @@ class TestUndoRedo : public QObject
     // 0 names no row, in a self-referential list too
     void testCreateRefusesZeroInSelfReferentialList();
 
+    // The savepoint helpers refuse what they cannot do
+    void testSavepointHelpersRefuseWhatTheyCannotDo();
+
   private:
     // Scaffold: Root → Workspace → Project (ready for tasks/tags)
     struct Scaffold
@@ -2240,6 +2243,23 @@ void TestUndoRedo::testCreateRefusesZeroInSelfReferentialList()
     const auto created = QCoro::waitFor(m_taskCtrl->create({real}, s.projectId));
     QCOMPARE(created.size(), 1);
     QCOMPARE(created.first().blockedBy, QList<int>({first}));
+}
+
+// Asked for what they cannot do, the savepoint helpers logged and returned, and the command went
+// on as if its savepoint were there. They throw now.
+void TestUndoRedo::testSavepointHelpersRefuseWhatTheyCannotDo()
+{
+    FullCppQtApp::Common::Database::DbSubContext sub(*m_dbContext);
+    QVERIFY(sub.beginTransaction());
+    QVERIFY_THROWS_EXCEPTION(std::logic_error, sub.rollbackToSavepoint());
+    QVERIFY_THROWS_EXCEPTION(std::logic_error, sub.releaseSavepoint());
+    sub.createSavepoint();
+    QVERIFY_THROWS_EXCEPTION(std::logic_error, sub.createSavepoint());
+    sub.releaseSavepoint();
+    sub.createSavepoint(); // released: another may open
+    sub.rollbackToSavepoint();
+    sub.releaseSavepoint();
+    QVERIFY(sub.commit());
 }
 
 QTEST_MAIN(TestUndoRedo)

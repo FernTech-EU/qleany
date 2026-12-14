@@ -339,17 +339,20 @@ struct DbSubContext
         return ok;
     }
 
+    // The savepoint helpers run inside a command. Asked for what they cannot do (no connection,
+    // a savepoint already open, none open) they throw, as when their statement fails: the
+    // command fails and its transaction is rolled back rather than committed without the
+    // savepoint it counted on.
     void createSavepoint()
     {
         if (!m_savepointName.isEmpty())
         {
-            qCritical() << "RootUnitOfWork::createSavepoint - savepoint already exists";
-            return;
+            throw std::logic_error("createSavepoint: a savepoint is already open");
         }
 
         QSqlDatabase db = getConnection();
         if (!db.isValid())
-            return;
+            throw std::runtime_error("createSavepoint: invalid database connection");
         QSqlQuery q(db);
         const QString name =
             QStringLiteral("sp_%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces).remove("-"_L1));
@@ -367,13 +370,12 @@ struct DbSubContext
     {
         if (m_savepointName.isEmpty())
         {
-            qCritical() << "RootUnitOfWork::rollbackToSavepoint - no savepoint";
-            return;
+            throw std::logic_error("rollbackToSavepoint: no savepoint is open");
         }
 
         QSqlDatabase db = getConnection();
         if (!db.isValid())
-            return;
+            throw std::runtime_error("rollbackToSavepoint: invalid database connection");
         QSqlQuery q(db);
         // Inside a command: a savepoint statement that fails fails the command, whose
         // transaction is then rolled back, rather than letting it commit what the savepoint
@@ -390,13 +392,12 @@ struct DbSubContext
     {
         if (m_savepointName.isEmpty())
         {
-            qCritical() << "RootUnitOfWork::releaseSavepoint - no savepoint";
-            return;
+            throw std::logic_error("releaseSavepoint: no savepoint is open");
         }
 
         QSqlDatabase db = getConnection();
         if (!db.isValid())
-            return;
+            throw std::runtime_error("releaseSavepoint: invalid database connection");
         QSqlQuery q(db);
         // Inside a command: a savepoint statement that fails fails the command, whose
         // transaction is then rolled back, rather than letting it commit what the savepoint
