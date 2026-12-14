@@ -5,8 +5,22 @@ use frontend::AppContext;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+/// What `--version` prints after the name: the version, and the commit the
+/// binary was built from when the build knew it (see `build.rs`), as in
+/// `2.1.0 (fee85fb4)`. `-V` prints the version alone.
+const LONG_VERSION: &str = if env!("QLEANY_BUILD_COMMIT").is_empty() {
+    env!("CARGO_PKG_VERSION")
+} else {
+    concat!(
+        env!("CARGO_PKG_VERSION"),
+        " (",
+        env!("QLEANY_BUILD_COMMIT"),
+        ")"
+    )
+};
+
 #[derive(Parser)]
-#[command(author, version)]
+#[command(author, version, long_version = LONG_VERSION)]
 #[command(about = "Architecture generator for C++/Qt6 and Rust applications")]
 #[command(before_help = concat!("Qleany v", env!("CARGO_PKG_VERSION"), " - made by FernTech"))]
 #[command(propagate_version = true)]
@@ -657,6 +671,35 @@ impl OutputContext {
     pub fn warn(&self, msg: &str) {
         if !self.quiet {
             eprintln!("⚠ {}", msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// `-V` keeps the bare version. `--version` adds the commit when the build
+    /// knew it, and is the same line when it did not.
+    #[test]
+    fn the_long_version_names_the_commit_the_build_knew() {
+        let command = Cli::command();
+        let short = command.render_version();
+        assert_eq!(short, format!("qleany {}\n", env!("CARGO_PKG_VERSION")));
+
+        let long = command.render_long_version();
+        match env!("QLEANY_BUILD_COMMIT") {
+            "" => assert_eq!(long, short),
+            commit => {
+                assert_eq!(
+                    long,
+                    format!("qleany {} ({commit})\n", env!("CARGO_PKG_VERSION"))
+                );
+                let hash = commit.strip_suffix("-dirty").unwrap_or(commit);
+                assert_eq!(hash.len(), 8);
+                assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+            }
         }
     }
 }
