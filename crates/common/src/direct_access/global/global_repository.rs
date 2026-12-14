@@ -454,6 +454,20 @@ impl<'a> GlobalRepository<'a> {
     /// into strong children. Touches only the subtree: in-scope rows and the forward junctions they
     /// own are restored wholesale; external referrers are reconciled surgically; everything else
     /// (other trunks, non-undoable data) is left untouched. `visited` guards against cycles.
+    ///
+    /// The store may have changed since the snapshot, on another undo stack or outside any. One
+    /// rule decides what the snapshot may put back: **a restore writes only what an ordinary write
+    /// could, and announces only what it changed.** So:
+    ///
+    /// - a relationship row is written only for a row that exists now, and names only rows that
+    ///   exist now: a target or a referrer removed since is left out, silently;
+    /// - a field that holds one id never gets a second: the id written since stays;
+    /// - an exclusive target stays with the row that holds it now;
+    /// - a strong child comes back only into an owner that exists and has room for it. Where the
+    ///   owner is gone, or its one-to-one place is taken, the child has nowhere to be, and
+    ///   [`restore`](Self::restore) fails with [`RepositoryError::ConstraintViolation`]; the
+    ///   transaction then puts back what the restore had written, and nothing is announced;
+    /// - a row is announced only when what is stored for it changed.
     pub(crate) fn restore_subtree(
         &self,
         event_buffer: &mut EventBuffer,
@@ -509,6 +523,7 @@ impl<'a> GlobalRepository<'a> {
         // 3. This entity's own forward junctions (strong + weak): restored wholesale because the
         //    junction key is in-scope (owned exclusively by this trunk). The rows created after
         //    the snapshot go, having no row in it.
+        //    A row names only targets that exist now: one removed since the snapshot is left out.
 
         // 4. External weak referrers of these ids: reconcile surgically (membership only).
 
@@ -575,6 +590,23 @@ impl<'a> GlobalRepository<'a> {
                 .get(&left)
                 .cloned()
                 .unwrap_or_default();
+            // A row is written, and announced, only for a Workspace that exists now.
+            if !read_or_recover(&store.workspaces).contains_key(&left) {
+                // It is the owner: what it held cannot come back without it. The restore
+                // fails, and its transaction puts back what it had written.
+                let orphans: Vec<EntityId> = snap_list
+                    .iter()
+                    .copied()
+                    .filter(|x| scope.contains(x))
+                    .collect();
+                if !orphans.is_empty() {
+                    return Err(RepositoryError::ConstraintViolation(format!(
+                        "cannot restore Global {:?}: Workspace {} no longer exists",
+                        orphans, left
+                    )));
+                }
+                continue;
+            }
             let new_list = {
                 let live_jn = read_or_recover(&store.jn_global_from_workspace_global);
                 let live_list: Vec<EntityId> = live_jn.get(&left).cloned().unwrap_or_default();

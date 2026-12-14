@@ -229,19 +229,42 @@ QList<int> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::remove(con
 
 {%- if ent.forward_relationships %}
 
-void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::announceRelationshipChanged({{ ent.pascal_name }}RelationshipField relationship, const QList<int> &{{ ent.camel_name }}Ids)
+QHash<int, QList<int>> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::readRelationshipIds({{ ent.pascal_name }}RelationshipField relationship, const QList<int> &{{ ent.camel_name }}Ids)
 {
+    QHash<int, QList<int>> held;
     if ({{ ent.camel_name }}Ids.isEmpty())
-        return;
+        return held;
     m_table->invalidateCache({{ ent.camel_name }}Ids);
     const auto relatedIds = m_table->getRelationshipIdsMany({{ ent.camel_name }}Ids, relationship);
     for (int id : {{ ent.camel_name }}Ids)
-        emitRelationshipChanged(id, relationship, relatedIds.value(id));
-    emitUpdated({{ ent.camel_name }}Ids);
+        held.insert(id, relatedIds.value(id));
+    return held;
+}
+
+void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::announceRelationshipChanged({{ ent.pascal_name }}RelationshipField relationship, const QList<int> &{{ ent.camel_name }}Ids, const QHash<int, QList<int>> *before)
+{
+    if ({{ ent.camel_name }}Ids.isEmpty())
+        return;
+    const auto held = readRelationshipIds(relationship, {{ ent.camel_name }}Ids);
+    QList<int> changed;
+    for (int id : {{ ent.camel_name }}Ids)
+    {
+        if (before && before->value(id) == held.value(id))
+            continue;
+        changed.append(id);
+        emitRelationshipChanged(id, relationship, held.value(id));
+    }
+    emitUpdated(changed);
 }
 
 void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::setRelationshipIds(int {{ ent.camel_name }}Id, {{ ent.pascal_name }}RelationshipField relationship, QList<int> relatedIds)
 {
+    // A row that does not exist holds nothing: a list written under its id would be rows of
+    // the junction table that belong to nobody.
+    if (m_table->findMany(QList<int>{ {{ ent.camel_name }}Id }).isEmpty())
+        throw std::runtime_error(
+            QStringLiteral("setRelationshipIds: {{ ent.pascal_name }} %1 does not exist").arg({{ ent.camel_name }}Id).toStdString());
+
     // Validate that all related IDs exist in the child entity table
     if (!relatedIds.isEmpty())
     {
@@ -299,9 +322,14 @@ QList<int> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::getRelatio
 QList<int> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::moveRelationshipIds(int {{ ent.camel_name }}Id, {{ ent.pascal_name }}RelationshipField relationship,
                                                           const QList<int> &idsToMove, int newIndex)
 {
+    // A move that leaves the list as it was is not announced
+    const auto before = m_table->getRelationshipIdsMany(QList<int>{ {{ ent.camel_name }}Id }, relationship).value({{ ent.camel_name }}Id);
     auto reordered = m_table->moveRelationshipIds({{ ent.camel_name }}Id, relationship, idsToMove, newIndex);
-    emitRelationshipChanged({{ ent.camel_name }}Id, relationship, reordered);
-    emitUpdated(QList<int>{ {{ ent.camel_name }}Id });
+    if (reordered != before)
+    {
+        emitRelationshipChanged({{ ent.camel_name }}Id, relationship, reordered);
+        emitUpdated(QList<int>{ {{ ent.camel_name }}Id });
+    }
     return reordered;
 }
 
@@ -320,7 +348,9 @@ SCDatabase::EntityTreeSnapshot SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Re
         if (!childIds.isEmpty())
         {
             auto childRepo = RepositoryFactory::create{{ s.entities[r.inner.right_entity].pascal_name }}Repository(m_dbSubContext, m_eventRegistry, m_signalBuffer);
-            snap.children.append(childRepo->snapshot(childIds));
+            auto childSnap = childRepo->snapshot(childIds);
+            childSnap.tableData.ownerInSnapshot = true;
+            snap.children.append(childSnap);
         }
     }
     {%- endif %}
@@ -344,6 +374,17 @@ void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::restore(const SC
         {%- endfor %}
     }
 
+    {%- if s.entities[e].backward_relationships %}
+
+    // What the rows that pointed at the restored ones hold now, their owner included: read
+    // before the restore, to tell afterwards which of them it changed
+    {%- for rid, r in s.entities[e].backward_relationships %}
+    auto referrerRepo{{ loop.index0 }} = RepositoryFactory::create{{ s.entities[r.inner.left_entity].pascal_name }}Repository(m_dbSubContext, m_eventRegistry, m_signalBuffer);
+    const auto referrerIds{{ loop.index0 }} = SCDatabase::SnapshotUtil::extractLeftIds(snap.tableData.backwardJunctions.at({{ loop.index0 }}));
+    const auto referrersBefore{{ loop.index0 }} = referrerRepo{{ loop.index0 }}->readRelationshipIds({{ s.entities[r.inner.left_entity].pascal_name }}::{{ s.entities[r.inner.left_entity].pascal_name }}RelationshipField::{{ r.field_pascal_name }}, referrerIds{{ loop.index0 }});
+    {%- endfor %}
+    {%- endif %}
+
     // Restore this entity's table data
     m_table->restoreRows(snap.tableData);
 
@@ -366,14 +407,11 @@ void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::restore(const SC
 
     {%- if s.entities[e].backward_relationships %}
 
-    // Tell the rows that point at the restored ones, their owner included: the restore gave
-    // them back to their lists, and what is cached of those rows is stale
+    // Tell the rows the restore gave the restored ones back to, and no other: a row that was
+    // removed since, or that holds another id now, did not change. What is cached of the ones
+    // that did is stale.
     {%- for rid, r in s.entities[e].backward_relationships %}
-    if (const auto leftIds = SCDatabase::SnapshotUtil::extractLeftIds(snap.tableData.backwardJunctions.at({{ loop.index0 }})); !leftIds.isEmpty())
-    {
-        auto repo = RepositoryFactory::create{{ s.entities[r.inner.left_entity].pascal_name }}Repository(m_dbSubContext, m_eventRegistry, m_signalBuffer);
-        repo->announceRelationshipChanged({{ s.entities[r.inner.left_entity].pascal_name }}::{{ s.entities[r.inner.left_entity].pascal_name }}RelationshipField::{{ r.field_pascal_name }}, leftIds);
-    }
+    referrerRepo{{ loop.index0 }}->announceRelationshipChanged({{ s.entities[r.inner.left_entity].pascal_name }}::{{ s.entities[r.inner.left_entity].pascal_name }}RelationshipField::{{ r.field_pascal_name }}, referrerIds{{ loop.index0 }}, &referrersBefore{{ loop.index0 }});
     {%- endfor %}
     {%- endif %}
 }

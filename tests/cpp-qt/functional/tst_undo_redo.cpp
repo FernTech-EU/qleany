@@ -31,6 +31,8 @@
 #include "category/category_controller.h"
 #include "team_member/dtos.h"
 #include "team_member/team_member_controller.h"
+#include "system/dtos.h"
+#include "system/system_controller.h"
 #include "project_settings/dtos.h"
 #include "project_settings/project_settings_controller.h"
 
@@ -90,6 +92,24 @@ class TestUndoRedo : public QObject
     // Removing a target tells the rows that pointed at it
     void testRemovingTargetAnnouncesReferrers();
     void testRemovingTargetAnnouncesListReferrers();
+    void testRemovingTargetAnnouncesOneToOneReferrer();
+    void testRemovingTargetAnnouncesOneToManyReferrer();
+
+    // A restore writes only what an ordinary write could
+    void testUndoRemoveDropsTargetsRemovedSince();
+    void testUndoRemoveLeavesReferrerRemovedSinceAlone();
+    void testUndoRemoveLeavesExclusiveReferrerRemovedSinceAlone();
+    void testUndoRemoveFailsWhileTheOwnerIsGone();
+    void testUndoRemoveAnnouncesOnlyTheReferrersItChanged();
+
+    // Lists
+    void testUndoRemovePutsChildBackWhereItWas();
+    void testMoveThatChangesNothingAnnouncesNothing();
+
+    // The undo of an update and of a relationship write
+    void testUndoUpdateDoesNotBringBackRowRemovedSince();
+    void testUndoRelationshipWriteNamesNoTargetRemovedSince();
+    void testUndoRelationshipWriteOfRowRemovedSinceWritesNothing();
 
   private:
     // Scaffold: Root → Workspace → Project (ready for tasks/tags)
@@ -105,6 +125,8 @@ class TestUndoRedo : public QObject
     int createTag(int workspaceId, const QString &name, const QString &color);
     int createCategory(int workspaceId, const QString &name);
     int createTeamMember(int workspaceId, const QString &name);
+    int createProject(int workspaceId, const QString &title);
+    void undoExpectingFailure();
     void doUndo();
     void doRedo();
     QList<int> projectTasks(int projectId);
@@ -1136,6 +1158,372 @@ void TestUndoRedo::testRemovingTargetAnnouncesListReferrers()
     std::sort(ids.begin(), ids.end());
     QCOMPARE(ids, QList<int>({t1, t2}));
     QCOMPARE(QCoro::waitFor(m_taskCtrl->get({t1})).first().tags, QList<int>({kept}));
+}
+
+int TestUndoRedo::createProject(int workspaceId, const QString &title)
+{
+    DA::Project::CreateProjectDto dto;
+    dto.title = title;
+    dto.uuid = QUuid::createUuid();
+    dto.deadline = QDateTime::currentDateTimeUtc();
+    return QCoro::waitFor(m_projCtrl->create({dto}, workspaceId)).first().id;
+}
+
+void TestUndoRedo::undoExpectingFailure()
+{
+    QVERIFY(m_manager->canUndo(0));
+    QSignalSpy spy(m_manager, &FullCppQtApp::Common::UndoRedo::UndoRedoManager::commandFinished);
+    m_manager->undo(0);
+    QTRY_VERIFY_WITH_TIMEOUT(spy.count() >= 1, 5000);
+    QVERIFY(!spy.first().first().toBool());
+}
+
+// Removing a member tells the project it led (a weak one-to-one field).
+void TestUndoRedo::testRemovingTargetAnnouncesOneToOneReferrer()
+{
+    using ProjectEvents = FullCppQtApp::Common::DirectAccess::Project::ProjectEvents;
+    using CommonField = FullCppQtApp::Common::DirectAccess::Project::ProjectRelationshipField;
+    auto s = createScaffold();
+    int member = createTeamMember(s.workspaceId, u"m"_s);
+    QCoro::waitFor(m_projCtrl->setRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Lead, {member}));
+    QCOMPARE(QCoro::waitFor(m_projCtrl->get({s.projectId})).first().lead, std::optional<int>(member));
+
+    auto projectEvents = m_eventRegistry->projectEvents();
+    QSignalSpy changed(projectEvents.data(), &ProjectEvents::relationshipChanged);
+    auto expectLead = [&](const QList<int> &expected) {
+        QTRY_COMPARE(changed.count(), 1);
+        QCOMPARE(changed.first().at(0).toInt(), s.projectId);
+        QCOMPARE(changed.first().at(1).value<CommonField>(), CommonField::Lead);
+        QCOMPARE(changed.first().at(2).value<QList<int>>(), expected);
+        changed.clear();
+    };
+
+    QCoro::waitFor(m_memberCtrl->remove({member}));
+    expectLead({});
+    QCOMPARE(QCoro::waitFor(m_projCtrl->get({s.projectId})).first().lead, std::optional<int>());
+    doUndo();
+    expectLead({member});
+    QCOMPARE(QCoro::waitFor(m_projCtrl->get({s.projectId})).first().lead, std::optional<int>(member));
+}
+
+// Removing a tag tells the system that pinned it (a weak one-to-many list).
+void TestUndoRedo::testRemovingTargetAnnouncesOneToManyReferrer()
+{
+    using SystemEvents = FullCppQtApp::Common::DirectAccess::System::SystemEvents;
+    using CommonField = FullCppQtApp::Common::DirectAccess::System::SystemRelationshipField;
+    auto s = createScaffold();
+    DA::System::SystemController systemCtrl(this);
+    int system = QCoro::waitFor(systemCtrl.create({DA::System::CreateSystemDto{}}, s.rootId)).first().id;
+    int pinned = createTag(s.workspaceId, u"pinned"_s, u"#111111"_s);
+    int other = createTag(s.workspaceId, u"other"_s, u"#222222"_s);
+    QCoro::waitFor(
+        systemCtrl.setRelationshipIds(system, DA::System::SystemRelationshipField::PinnedTags, {pinned, other}));
+    // Read it once, as a view showing the system would have (the list has no order of its own).
+    QCOMPARE(QCoro::waitFor(systemCtrl.get({system})).first().pinnedTags.size(), 2);
+
+    auto systemEvents = m_eventRegistry->systemEvents();
+    QSignalSpy changed(systemEvents.data(), &SystemEvents::relationshipChanged);
+    QCoro::waitFor(m_tagCtrl->remove({pinned}));
+
+    QTRY_COMPARE(changed.count(), 1);
+    QCOMPARE(changed.first().at(0).toInt(), system);
+    QCOMPARE(changed.first().at(1).value<CommonField>(), CommonField::PinnedTags);
+    QCOMPARE(changed.first().at(2).value<QList<int>>(), QList<int>({other}));
+    QCOMPARE(QCoro::waitFor(systemCtrl.get({system})).first().pinnedTags, QList<int>({other}));
+}
+
+// ---------------------------------------------------------------------------
+// A restore writes only what an ordinary write could
+// ---------------------------------------------------------------------------
+
+// A project is removed, then the rows its fields and its task's fields pointed
+// at. Undoing the project's removal brings it back without them.
+void TestUndoRedo::testUndoRemoveDropsTargetsRemovedSince()
+{
+    auto s = createScaffold();
+    int project = createProject(s.workspaceId, u"P2"_s);
+    int member = createTeamMember(s.workspaceId, u"m"_s);
+    int goneTag = createTag(s.workspaceId, u"gone"_s, u"#111111"_s);
+    int keptTag = createTag(s.workspaceId, u"kept"_s, u"#222222"_s);
+    int category = createCategory(s.workspaceId, u"C"_s);
+    int task = createTask(project, u"K"_s);
+    QCoro::waitFor(m_projCtrl->setRelationshipIds(project, DA::Project::ProjectRelationshipField::Lead, {member}));
+    QCoro::waitFor(
+        m_projCtrl->setRelationshipIds(project, DA::Project::ProjectRelationshipField::Tags, {goneTag, keptTag}));
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Category, {category}));
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {keptTag, goneTag}));
+    m_manager->clearAllStacks();
+
+    QCoro::waitFor(m_projCtrl->remove({project}));
+    DA::TeamMember::TeamMemberController otherMemberCtrl(this, 1);
+    DA::Tag::TagController otherTagCtrl(this, 1);
+    DA::Category::CategoryController otherCategoryCtrl(this, 1);
+    QCoro::waitFor(otherMemberCtrl.remove({member}));
+    QCoro::waitFor(otherTagCtrl.remove({goneTag}));
+    QCoro::waitFor(otherCategoryCtrl.remove({category}));
+    doUndo();
+
+    const auto restored = QCoro::waitFor(m_projCtrl->get({project}));
+    QCOMPARE(restored.size(), 1);
+    QCOMPARE(restored.first().lead, std::optional<int>());
+    QCOMPARE(restored.first().tags, QList<int>({keptTag}));
+    QCOMPARE(projectTasks(project), QList<int>({task}));
+    const auto restoredTask = QCoro::waitFor(m_taskCtrl->get({task}));
+    QCOMPARE(restoredTask.size(), 1);
+    QCOMPARE(restoredTask.first().category, std::optional<int>());
+    QCOMPARE(restoredTask.first().tags, QList<int>({keptTag}));
+}
+
+// A category is removed, then the task that had it. Undoing the category's
+// removal says nothing about the task and writes no row for it.
+void TestUndoRedo::testUndoRemoveLeavesReferrerRemovedSinceAlone()
+{
+    using TaskEvents = FullCppQtApp::Common::DirectAccess::Task::TaskEvents;
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"K"_s);
+    int category = createCategory(s.workspaceId, u"C"_s);
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Category, {category}));
+    m_manager->clearAllStacks();
+
+    QCoro::waitFor(m_categoryCtrl->remove({category}));
+    QCoro::waitFor(m_otherTaskCtrl->remove({task}));
+    QTest::qWait(50);
+    auto taskEvents = m_eventRegistry->taskEvents();
+    QSignalSpy changed(taskEvents.data(), &TaskEvents::relationshipChanged);
+    QSignalSpy updated(taskEvents.data(), &TaskEvents::updated);
+    doUndo();
+    QTest::qWait(50);
+
+    QCOMPARE(changed.count(), 0);
+    QCOMPARE(updated.count(), 0);
+    QCOMPARE(taskCategory(task), QList<int>());
+    QCOMPARE(QCoro::waitFor(m_categoryCtrl->get({category})).size(), 1);
+}
+
+// The same for an exclusive field: a member led a project, the member is
+// removed, then the project. The restored member is free to lead another.
+void TestUndoRedo::testUndoRemoveLeavesExclusiveReferrerRemovedSinceAlone()
+{
+    using ProjectEvents = FullCppQtApp::Common::DirectAccess::Project::ProjectEvents;
+    auto s = createScaffold();
+    int project = createProject(s.workspaceId, u"P2"_s);
+    int member = createTeamMember(s.workspaceId, u"m"_s);
+    QCoro::waitFor(m_projCtrl->setRelationshipIds(project, DA::Project::ProjectRelationshipField::Lead, {member}));
+    m_manager->clearAllStacks();
+
+    QCoro::waitFor(m_memberCtrl->remove({member}));
+    QCoro::waitFor(m_otherProjCtrl->remove({project}));
+    QTest::qWait(50);
+    auto projectEvents = m_eventRegistry->projectEvents();
+    QSignalSpy changed(projectEvents.data(), &ProjectEvents::relationshipChanged);
+    doUndo();
+    QTest::qWait(50);
+
+    QCOMPARE(changed.count(), 0);
+    QCOMPARE(projectLead(project), QList<int>());
+    QCoro::waitFor(
+        m_otherProjCtrl->setRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Lead, {member}));
+    QCOMPARE(projectLead(s.projectId), QList<int>({member}));
+}
+
+// A task is removed, then its project. The task cannot come back under a
+// project that does not exist: the undo fails and changes nothing.
+void TestUndoRedo::testUndoRemoveFailsWhileTheOwnerIsGone()
+{
+    using TaskEvents = FullCppQtApp::Common::DirectAccess::Task::TaskEvents;
+    auto s = createScaffold();
+    int project = createProject(s.workspaceId, u"P2"_s);
+    int task = createTask(project, u"K"_s);
+    m_manager->clearAllStacks();
+
+    QCoro::waitFor(m_taskCtrl->remove({task}));
+    QCoro::waitFor(m_otherProjCtrl->remove({project}));
+    QTest::qWait(50);
+    auto taskEvents = m_eventRegistry->taskEvents();
+    QSignalSpy created(taskEvents.data(), &TaskEvents::created);
+    undoExpectingFailure();
+    QTest::qWait(50);
+
+    QCOMPARE(created.count(), 0);
+    QVERIFY(QCoro::waitFor(m_taskCtrl->get({task})).isEmpty());
+    QCOMPARE(projectTasks(project), QList<int>());
+    QVERIFY(m_manager->canUndo(0));
+    QVERIFY(!m_manager->canRedo(0));
+}
+
+// A task whose category was removed is given another on another stack. The
+// undo of the removal leaves the task with the newer one, and so has nothing
+// to say about the task.
+void TestUndoRedo::testUndoRemoveAnnouncesOnlyTheReferrersItChanged()
+{
+    using TaskEvents = FullCppQtApp::Common::DirectAccess::Task::TaskEvents;
+    auto s = createScaffold();
+    int kept = createTask(s.projectId, u"kept"_s);
+    int moved = createTask(s.projectId, u"moved"_s);
+    int c1 = createCategory(s.workspaceId, u"C1"_s);
+    int c2 = createCategory(s.workspaceId, u"C2"_s);
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(kept, DA::Task::TaskRelationshipField::Category, {c1}));
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(moved, DA::Task::TaskRelationshipField::Category, {c1}));
+    m_manager->clearAllStacks();
+
+    QCoro::waitFor(m_categoryCtrl->remove({c1}));
+    QCoro::waitFor(m_otherTaskCtrl->setRelationshipIds(moved, DA::Task::TaskRelationshipField::Category, {c2}));
+    QTest::qWait(50);
+    auto taskEvents = m_eventRegistry->taskEvents();
+    QSignalSpy changed(taskEvents.data(), &TaskEvents::relationshipChanged);
+    QSignalSpy updated(taskEvents.data(), &TaskEvents::updated);
+    doUndo();
+
+    QTRY_COMPARE(changed.count(), 1);
+    QTest::qWait(50);
+    QCOMPARE(changed.count(), 1);
+    QCOMPARE(changed.first().at(0).toInt(), kept);
+    QCOMPARE(updated.count(), 1);
+    QCOMPARE(updated.first().first().value<QList<int>>(), QList<int>({kept}));
+    QCOMPARE(taskCategory(moved), QList<int>({c2}));
+    QCOMPARE(taskCategory(kept), QList<int>({c1}));
+}
+
+// A task removed from an ordered list comes back to the place it had among
+// the tasks that are still there.
+void TestUndoRedo::testUndoRemovePutsChildBackWhereItWas()
+{
+    auto s = createScaffold();
+    int a = createTask(s.projectId, u"A"_s);
+    int b = createTask(s.projectId, u"B"_s);
+    int c = createTask(s.projectId, u"C"_s);
+    m_manager->clearAllStacks();
+
+    QCoro::waitFor(m_taskCtrl->remove({b}));
+    int d = QCoro::waitFor(m_otherTaskCtrl->create({[] {
+                                                       DA::Task::CreateTaskDto dto;
+                                                       dto.title = u"D"_s;
+                                                       dto.dueDate = QDateTime::currentDateTimeUtc();
+                                                       return dto;
+                                                   }()},
+                                                   s.projectId))
+                .first()
+                .id;
+    doUndo();
+
+    QCOMPARE(projectTasks(s.projectId), QList<int>({a, b, c, d}));
+}
+
+// A move that leaves the list as it was says nothing about the project, when
+// it is run and when it is redone over a list already in the moved order.
+void TestUndoRedo::testMoveThatChangesNothingAnnouncesNothing()
+{
+    using ProjectEvents = FullCppQtApp::Common::DirectAccess::Project::ProjectEvents;
+    auto s = createScaffold();
+    int a = createTask(s.projectId, u"A"_s);
+    int b = createTask(s.projectId, u"B"_s);
+    m_manager->clearAllStacks();
+    QTest::qWait(50);
+    auto projectEvents = m_eventRegistry->projectEvents();
+    QSignalSpy changed(projectEvents.data(), &ProjectEvents::relationshipChanged);
+    QSignalSpy updated(projectEvents.data(), &ProjectEvents::updated);
+    const auto before = QCoro::waitFor(m_projCtrl->get({s.projectId})).first().updatedAt;
+
+    QCoro::waitFor(m_projCtrl->moveRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Tasks, {}, 0));
+    QCoro::waitFor(m_projCtrl->moveRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Tasks, {a}, 0));
+    QTest::qWait(50);
+    QCOMPARE(changed.count(), 0);
+    QCOMPARE(updated.count(), 0);
+    QCOMPARE(QCoro::waitFor(m_projCtrl->get({s.projectId})).first().updatedAt, before);
+
+    m_manager->clearAllStacks();
+    QCoro::waitFor(m_projCtrl->moveRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Tasks, {b}, 0));
+    QTRY_COMPARE(changed.count(), 1);
+    doUndo();
+    QCoro::waitFor(
+        m_otherProjCtrl->setRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Tasks, {b, a}));
+    QTest::qWait(50);
+    changed.clear();
+    doRedo();
+    QTest::qWait(50);
+    QCOMPARE(changed.count(), 0);
+    QCOMPARE(projectTasks(s.projectId), QList<int>({b, a}));
+}
+
+// ---------------------------------------------------------------------------
+// The undo of an update and of a relationship write
+// ---------------------------------------------------------------------------
+
+// A task is renamed, then removed off the stack. The undo of the rename has
+// no row to write: the task stays removed and nothing is announced.
+void TestUndoRedo::testUndoUpdateDoesNotBringBackRowRemovedSince()
+{
+    using TaskEvents = FullCppQtApp::Common::DirectAccess::Task::TaskEvents;
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"Old"_s);
+    m_manager->clearAllStacks();
+
+    DA::Task::UpdateTaskDto renamed(QCoro::waitFor(m_taskCtrl->get({task})).first());
+    renamed.title = u"New"_s;
+    QCoro::waitFor(m_taskCtrl->update({renamed}));
+    QCoro::waitFor(m_otherTaskCtrl->remove({task}));
+    QTest::qWait(50);
+
+    auto taskEvents = m_eventRegistry->taskEvents();
+    QSignalSpy updated(taskEvents.data(), &TaskEvents::updated);
+    QSignalSpy created(taskEvents.data(), &TaskEvents::created);
+    doUndo();
+    QTest::qWait(50);
+    QVERIFY(QCoro::waitFor(m_taskCtrl->get({task})).isEmpty());
+    QCOMPARE(projectTasks(s.projectId), QList<int>());
+    doRedo();
+    QTest::qWait(50);
+    QVERIFY(QCoro::waitFor(m_taskCtrl->get({task})).isEmpty());
+    QCOMPARE(updated.count(), 0);
+    QCOMPARE(created.count(), 0);
+}
+
+// A task's tags are cleared, then one of the tags is removed off the stack.
+// The undo of the clearing cannot write the old list, which names a tag that
+// does not exist: it fails and changes nothing, each time it is asked.
+void TestUndoRedo::testUndoRelationshipWriteNamesNoTargetRemovedSince()
+{
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"K"_s);
+    int gone = createTag(s.workspaceId, u"gone"_s, u"#111111"_s);
+    int kept = createTag(s.workspaceId, u"kept"_s, u"#222222"_s);
+    auto tags = [&] {
+        return QCoro::waitFor(m_taskCtrl->getRelationshipIds(task, DA::Task::TaskRelationshipField::Tags));
+    };
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {gone, kept}));
+    m_manager->clearAllStacks();
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {}));
+    DA::Tag::TagController otherTagCtrl(nullptr, 1);
+    QCoro::waitFor(otherTagCtrl.remove({gone}));
+    QTest::qWait(50);
+
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        undoExpectingFailure();
+        QCOMPARE(tags(), QList<int>());
+        QVERIFY(m_manager->canUndo(0));
+        QVERIFY(!m_manager->canRedo(0));
+    }
+}
+
+// A task's tags are cleared, then the task is removed off the stack. The undo
+// of the clearing has no row to give the tags back to: it fails, and no row of
+// the junction table is written under the id of a task that does not exist.
+void TestUndoRedo::testUndoRelationshipWriteOfRowRemovedSinceWritesNothing()
+{
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"K"_s);
+    int tag = createTag(s.workspaceId, u"t"_s, u"#111111"_s);
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {tag}));
+    m_manager->clearAllStacks();
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {}));
+    QCoro::waitFor(m_otherTaskCtrl->remove({task}));
+    QTest::qWait(50);
+
+    undoExpectingFailure();
+    QVERIFY(QCoro::waitFor(m_taskCtrl->get({task})).isEmpty());
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->getRelationshipIds(task, DA::Task::TaskRelationshipField::Tags)), QList<int>());
+    QVERIFY(m_manager->canUndo(0));
 }
 
 QTEST_MAIN(TestUndoRedo)

@@ -1286,18 +1286,27 @@ pub(crate) fn reconcile_backref_list(
         return work;
     }
 
-    // Re-insert missing scope ids at their snapshot-relative position (count of snapshot
-    // predecessors that survive in `work`), so they return next to their original neighbours.
+    // Re-insert missing scope ids next to the neighbours they had: after the nearest id that
+    // preceded them in the snapshot and is still in the list, else before the nearest that
+    // followed them, else at the end. The list may have been reordered since, so a count of
+    // surviving predecessors would not find the place.
     for id in &snap_members {
         if work.contains(id) {
             continue;
         }
         let snap_idx = snap_list.iter().position(|x| x == id).unwrap_or(0);
-        let pos = snap_list[..snap_idx]
+        let after = snap_list[..snap_idx]
             .iter()
-            .filter(|x| work.contains(x))
-            .count()
-            .min(work.len());
+            .rev()
+            .find_map(|x| work.iter().position(|w| w == x));
+        let before = snap_list[snap_idx + 1..]
+            .iter()
+            .find_map(|x| work.iter().position(|w| w == x));
+        let pos = match (after, before) {
+            (Some(after), _) => after + 1,
+            (None, Some(before)) => before,
+            (None, None) => work.len(),
+        };
         work.insert(pos, *id);
     }
     work
@@ -1321,12 +1330,19 @@ pub(crate) fn backref_place_is_taken(
 /// Restore the rows of `ids` in one junction from a snapshot of it, during a scoped undo restore:
 /// each row becomes what the snapshot holds, or goes when the snapshot has none.
 ///
+/// A restore writes only what an ordinary write could (see `restore_subtree` in the generated
+/// repositories), so a restored row names only targets that exist: those in `present`, which
+/// [`targets_present`] reads from the table of the target entity. A target removed since the
+/// snapshot is left out. One that the same restore brings back later puts itself back in the
+/// row, as it does in the row of any other referrer.
+///
 /// In an exclusive junction a target belongs to one source. A target that a source outside `ids`
-/// took since the snapshot stays with that source, and is left out of the restored row.
+/// took since the snapshot stays with that source, and is left out of the restored row too.
 pub(crate) fn restore_junction_rows(
     junction: &RwLock<HashMapJunction>,
     snap: &HashMapJunction,
     ids: &[EntityId],
+    present: &std::collections::HashSet<EntityId>,
 ) {
     let mut live = write_or_recover(junction);
     for id in ids {
@@ -1336,12 +1352,30 @@ pub(crate) fn restore_junction_rows(
     for id in ids {
         if let Some(targets) = snap.get(id) {
             let mut targets = targets.clone();
+            targets.retain(|target| present.contains(target));
             if exclusive {
                 targets.retain(|target| live.sources_of(target).is_empty());
             }
             live.insert(*id, targets);
         }
     }
+}
+
+/// The targets that have a row in `table` now, among those a junction snapshot gives `ids`: what
+/// [`restore_junction_rows`] may put back. Read before the junction is locked for writing, so
+/// that no table lock is taken under a junction lock.
+pub(crate) fn targets_present<V: Clone>(
+    table: &RwLock<HashMap<EntityId, V>>,
+    snap: &HashMapJunction,
+    ids: &[EntityId],
+) -> std::collections::HashSet<EntityId> {
+    let table = read_or_recover(table);
+    ids.iter()
+        .filter_map(|id| snap.get(id))
+        .flatten()
+        .copied()
+        .filter(|target| table.contains_key(target))
+        .collect()
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1823,7 +1857,7 @@ mod junction_tests {
             junction_set(&junction, 5, vec![13]);
 
             // 3 is restored with 2, so the 12 it holds goes back to 2; 4 is not, and keeps 10.
-            restore_junction_rows(&junction, &snap, &[1, 2, 3, 5]);
+            restore_junction_rows(&junction, &snap, &[1, 2, 3, 5], &scope(&[10, 11, 12, 13]));
 
             let kept: Vec<EntityId> = if exclusive { vec![11] } else { vec![10, 11] };
             assert_eq!(junction_get(&junction, &1), kept);
@@ -1833,6 +1867,66 @@ mod junction_tests {
             assert!(!live.contains_key(&3) && !live.contains_key(&5));
             assert!(live.check_index().is_ok());
         }
+    }
+
+    #[test]
+    fn a_restored_row_leaves_out_a_target_that_no_longer_exists() {
+        for exclusive in [true, false] {
+            let empty = || {
+                if exclusive {
+                    HashMapJunction::exclusive()
+                } else {
+                    HashMapJunction::shared()
+                }
+            };
+            let mut snap = empty();
+            snap.insert(1, vec![10, 11, 12]);
+            snap.insert(2, vec![13]);
+            let junction = RwLock::new(empty());
+            // Since the snapshot 1 and 2 were removed, and so were the targets 11 and 13.
+            let table: RwLock<HashMap<EntityId, ()>> =
+                RwLock::new([10, 12, 14].into_iter().map(|id| (id, ())).collect());
+
+            let present = targets_present(&table, &snap, &[1, 2]);
+            assert_eq!(
+                present,
+                scope(&[10, 12]),
+                "only targets the snapshot gives these rows"
+            );
+            restore_junction_rows(&junction, &snap, &[1, 2], &present);
+
+            assert_eq!(junction_get(&junction, &1), vec![10, 12]);
+            assert_eq!(junction_get(&junction, &2), Vec::<EntityId>::new());
+            assert!(read_or_recover(&junction).check_index().is_ok());
+        }
+    }
+
+    #[test]
+    fn a_restored_id_returns_next_to_the_neighbours_it_had() {
+        // After the nearest id that preceded it, wherever that one is now.
+        assert_eq!(
+            reconcile_backref_list(&[4, 3, 1], &[1, 2, 3, 4], &scope(&[2]), false),
+            vec![4, 3, 1, 2]
+        );
+        assert_eq!(
+            reconcile_backref_list(&[1, 9, 8], &[1, 2], &scope(&[2]), false),
+            vec![1, 2, 9, 8]
+        );
+        // It was first: before the nearest that followed it.
+        assert_eq!(
+            reconcile_backref_list(&[3, 2], &[1, 2, 3], &scope(&[1]), false),
+            vec![3, 1, 2]
+        );
+        // None of its neighbours is left: at the end.
+        assert_eq!(
+            reconcile_backref_list(&[9], &[1, 2], &scope(&[2]), false),
+            vec![9, 2]
+        );
+        // Several come back in the order they had.
+        assert_eq!(
+            reconcile_backref_list(&[4, 1], &[1, 2, 3, 4], &scope(&[2, 3]), false),
+            vec![4, 1, 2, 3]
+        );
     }
 
     #[test]

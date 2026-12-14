@@ -94,7 +94,14 @@ class {{ ent.pascal_name }}Repository : public I{{ ent.pascal_name }}Repository
     // Announce rows whose relationship was changed from outside this repository, by the removal
     // or the restore of the rows it points at: drops what is cached of them, then emits
     // relationshipChanged for each with the ids it holds now, and one updated for all.
-    void announceRelationshipChanged({{ ent.pascal_name }}RelationshipField relationship, const QList<int> &{{ ent.camel_name }}Ids);
+    // With `before` (what readRelationshipIds answered ahead of the change), a row that holds the
+    // same ids now is left out: nothing of it changed.
+    void announceRelationshipChanged({{ ent.pascal_name }}RelationshipField relationship, const QList<int> &{{ ent.camel_name }}Ids,
+                                     const QHash<int, QList<int>> *before = nullptr);
+
+    // What these rows hold in a relationship now, read past the cache; a row that does not exist
+    // holds nothing
+    [[nodiscard]] QHash<int, QList<int>> readRelationshipIds({{ ent.pascal_name }}RelationshipField relationship, const QList<int> &{{ ent.camel_name }}Ids);
 
     // Relationships
     void setRelationshipIds(int {{ ent.camel_name }}Id, {{ ent.pascal_name }}RelationshipField relationship, QList<int> relatedId) override;

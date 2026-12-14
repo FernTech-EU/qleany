@@ -104,15 +104,24 @@ impl<RF: Clone, F: WriteRelUoWFactory<RF>> UndoableMoveRelationshipUseCase<RF, F
         let before = uow.get_relationship(id, field)?;
         let result = uow.move_relationship(id, field, ids_to_move, new_index)?;
         uow.commit()?;
-        self.undo_stack.push_back(MoveRecord {
-            id: *id,
-            field: field.clone(),
-            before,
-            ids_to_move: ids_to_move.to_vec(),
-            new_index,
-        });
+        // A move that left the list as it was has nothing to undo.
+        if result != before {
+            self.undo_stack.push_back(MoveRecord {
+                id: *id,
+                field: field.clone(),
+                before,
+                ids_to_move: ids_to_move.to_vec(),
+                new_index,
+            });
+        }
         self.redo_stack.clear();
         Ok(result)
+    }
+
+    /// Whether [`execute`](Self::execute) changed the order of the list. When it did not, there
+    /// is nothing to undo, and the command need not be given to the undo manager.
+    pub fn moved(&self) -> bool {
+        !self.undo_stack.is_empty()
     }
 }
 

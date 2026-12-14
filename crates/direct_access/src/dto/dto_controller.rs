@@ -263,7 +263,10 @@ pub fn move_relationship(
     let mut uc =
         use_cases::UndoableMoveRelationshipUseCase::<DtoRelationshipField, _>::new(uow_factory);
     let result = uc.execute(id, field, ids_to_move, new_index)?;
-    undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    // A move that changed nothing leaves no entry to undo.
+    if uc.moved() {
+        undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    }
     Ok(result)
 }
 

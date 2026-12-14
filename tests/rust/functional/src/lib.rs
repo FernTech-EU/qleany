@@ -63,3 +63,6 @@ mod test_relationship_scaling;
 
 #[cfg(test)]
 mod test_relationship_events;
+
+#[cfg(test)]
+mod test_restore_validity;

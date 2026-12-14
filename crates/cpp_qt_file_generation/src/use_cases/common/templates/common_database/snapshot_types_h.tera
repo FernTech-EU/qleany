@@ -26,6 +26,10 @@ struct TableLevelSnapshot {
     TableSnapshot entityRows;
     QList<TableSnapshot> forwardJunctions;
     QList<TableSnapshot> backwardJunctions;
+    // The rows are strong children captured with their owner, which the same restore brings back
+    // after them. Unset for the rows a snapshot was asked for: their owner is outside it, and
+    // has to exist for them to come back.
+    bool ownerInSnapshot = false;
 };
 
 struct EntityTreeSnapshot {
@@ -186,9 +190,15 @@ class SnapshotUtil
         }
     }
 
-    // Insert each snapshotted row unless the table already holds a row with the same value in
-    // `uniqueColumn`: what a restore does where a value may appear once in that column.
-    static void restoreRowsUnlessHeld(QSqlDatabase &db, const TableSnapshot &snap, const QString &uniqueColumn)
+    // Insert the snapshotted rows of a junction that an ordinary write could insert now: the left
+    // row and the right row both exist. A row whose left or right row was removed since the
+    // snapshot is left out; when the same restore brings that row back later, its own junction
+    // snapshot holds the row too and inserts it then.
+    //
+    // With `uniqueColumn`, a row is also left out when the table already holds one with the same
+    // value in that column: what a restore does where a value may appear once in it.
+    static void insertValidJunctionRows(QSqlDatabase &db, const TableSnapshot &snap, const QString &leftTable,
+                                        const QString &rightTable, const QString &uniqueColumn = QString())
     {
         if (snap.rows.isEmpty())
             return;
@@ -202,8 +212,12 @@ class SnapshotUtil
         for (const QString &col : columns)
             placeholders.append(":"_L1 + col);
 
-        const QString sql = "INSERT INTO %1 (%2) SELECT %3 WHERE NOT EXISTS (SELECT 1 FROM %1 WHERE %4 = :held)"_L1
-            .arg(snap.tableName, columns.join(","_L1), placeholders.join(","_L1), uniqueColumn);
+        QString sql = "%1 INTO %2 (%3) SELECT %4 WHERE EXISTS (SELECT 1 FROM %5 WHERE id = :leftRow)"
+                      " AND EXISTS (SELECT 1 FROM %6 WHERE id = :rightRow)"_L1
+                          .arg(uniqueColumn.isEmpty() ? "INSERT OR REPLACE"_L1 : "INSERT"_L1, snap.tableName,
+                               columns.join(","_L1), placeholders.join(","_L1), leftTable, rightTable);
+        if (!uniqueColumn.isEmpty())
+            sql += " AND NOT EXISTS (SELECT 1 FROM %1 WHERE %2 = :held)"_L1.arg(snap.tableName, uniqueColumn);
 
         QSqlQuery q(db);
         for (const QVariantMap &row : snap.rows)
@@ -211,11 +225,32 @@ class SnapshotUtil
             q.prepare(sql);
             for (const QString &col : columns)
                 q.bindValue(":"_L1 + col, row.value(col));
-            q.bindValue(":held"_L1, row.value(uniqueColumn));
+            q.bindValue(":leftRow"_L1, row.value("left_id"_L1));
+            q.bindValue(":rightRow"_L1, row.value("right_id"_L1));
+            if (!uniqueColumn.isEmpty())
+                q.bindValue(":held"_L1, row.value(uniqueColumn));
 
             if (!q.exec())
-                qCritical() << "SnapshotUtil::restoreRowsUnlessHeld failed:" << q.lastError().text();
+                qCritical() << "SnapshotUtil::insertValidJunctionRows failed:" << q.lastError().text();
         }
+    }
+
+    // Whether a snapshotted junction row names a left row that no longer exists: for the junction
+    // of an owner, the owner of the rows to restore is gone.
+    static bool junctionLeftIsGone(QSqlDatabase &db, const TableSnapshot &snap, const QString &leftTable)
+    {
+        const QString sql = "SELECT 1 FROM %1 WHERE id = ? LIMIT 1"_L1.arg(leftTable);
+        QSqlQuery q(db);
+        for (const QVariantMap &row : snap.rows)
+        {
+            q.prepare(sql);
+            q.addBindValue(row.value("left_id"_L1));
+            if (!q.exec())
+                qCritical() << "SnapshotUtil::junctionLeftIsGone failed:" << q.lastError().text();
+            else if (!q.next())
+                return true;
+        }
+        return false;
     }
 
     // Whether a snapshotted row cannot go back to its place in a to-one junction: its left id
@@ -243,7 +278,11 @@ class SnapshotUtil
     // `exclusive` says a right id belongs to one left id (one-to-one, one-to-many, ordered
     // one-to-many). A right id that a left id outside the snapshot took since stays with it, and
     // the snapshotted row that held it is not restored.
-    static void restoreJunctionRowsByLeft(QSqlDatabase &db, const TableSnapshot &snap, bool exclusive = false)
+    //
+    // Only rows whose two ends exist are inserted (insertValidJunctionRows): `leftTable` and
+    // `rightTable` are the tables of the two entities.
+    static void restoreJunctionRowsByLeft(QSqlDatabase &db, const TableSnapshot &snap, bool exclusive,
+                                          const QString &leftTable, const QString &rightTable)
     {
         if (snap.rows.isEmpty())
             return;
@@ -268,17 +307,18 @@ class SnapshotUtil
             qCritical() << "SnapshotUtil::restoreJunctionRowsByLeft DELETE failed:" << dq.lastError().text();
 
         // Insert snapshotted rows
-        if (exclusive)
-            restoreRowsUnlessHeld(db, snap, "right_id"_L1);
-        else
-            restoreRows(db, snap);
+        insertValidJunctionRows(db, snap, leftTable, rightTable, exclusive ? u"right_id"_s : QString());
     }
 
     // Restore junction rows, deleting stale rows by right_id before inserting snapshotted rows.
     //
     // `single` says a left id holds one right id (one-to-one, many-to-one). A left id that was
     // given another right id since the snapshot keeps it, and never holds two.
-    static void restoreJunctionRowsByRight(QSqlDatabase &db, const TableSnapshot &snap, bool single = false)
+    //
+    // Only rows whose two ends exist are inserted, as in restoreJunctionRowsByLeft: a referrer
+    // removed since the snapshot gets no row back.
+    static void restoreJunctionRowsByRight(QSqlDatabase &db, const TableSnapshot &snap, bool single,
+                                           const QString &leftTable, const QString &rightTable)
     {
         if (snap.rows.isEmpty())
             return;
@@ -303,10 +343,7 @@ class SnapshotUtil
             qCritical() << "SnapshotUtil::restoreJunctionRowsByRight DELETE failed:" << dq.lastError().text();
 
         // Insert snapshotted rows
-        if (single)
-            restoreRowsUnlessHeld(db, snap, "left_id"_L1);
-        else
-            restoreRows(db, snap);
+        insertValidJunctionRows(db, snap, leftTable, rightTable, single ? u"left_id"_s : QString());
     }
 
     // The left ids of a junction snapshot, each once, in ascending order

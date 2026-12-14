@@ -820,6 +820,8 @@ impl<'a> WorkspaceRepository<'a> {
         Ok(())
     }
 
+    /// Moves `ids_to_move` to `new_index` in the list of `field`, and announces the row when its
+    /// order changed: a move that leaves the list as it was sends nothing.
     pub fn move_relationship_ids(
         &mut self,
         event_buffer: &mut EventBuffer,
@@ -828,22 +830,25 @@ impl<'a> WorkspaceRepository<'a> {
         ids_to_move: &[EntityId],
         new_index: i32,
     ) -> Result<Vec<EntityId>, RepositoryError> {
+        let before = self.table.get_relationship(id, field)?;
         let reordered = self
             .table
             .move_relationship_ids(id, field, ids_to_move, new_index)?;
-        event_buffer.push(Event {
-            origin: Origin::DirectAccess(DirectAccessEntity::Workspace(EntityEvent::Updated)),
-            ids: vec![*id],
-            data: Some(format!(
-                "{}:{}",
-                field,
-                reordered
-                    .iter()
-                    .map(|id| id.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )),
-        });
+        if reordered != before {
+            event_buffer.push(Event {
+                origin: Origin::DirectAccess(DirectAccessEntity::Workspace(EntityEvent::Updated)),
+                ids: vec![*id],
+                data: Some(format!(
+                    "{}:{}",
+                    field,
+                    reordered
+                        .iter()
+                        .map(|id| id.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )),
+            });
+        }
         Ok(reordered)
     }
     pub fn get_relationships_from_owner(
@@ -907,6 +912,20 @@ impl<'a> WorkspaceRepository<'a> {
     /// into strong children. Touches only the subtree: in-scope rows and the forward junctions they
     /// own are restored wholesale; external referrers are reconciled surgically; everything else
     /// (other trunks, non-undoable data) is left untouched. `visited` guards against cycles.
+    ///
+    /// The store may have changed since the snapshot, on another undo stack or outside any. One
+    /// rule decides what the snapshot may put back: **a restore writes only what an ordinary write
+    /// could, and announces only what it changed.** So:
+    ///
+    /// - a relationship row is written only for a row that exists now, and names only rows that
+    ///   exist now: a target or a referrer removed since is left out, silently;
+    /// - a field that holds one id never gets a second: the id written since stays;
+    /// - an exclusive target stays with the row that holds it now;
+    /// - a strong child comes back only into an owner that exists and has room for it. Where the
+    ///   owner is gone, or its one-to-one place is taken, the child has nowhere to be, and
+    ///   [`restore`](Self::restore) fails with [`RepositoryError::ConstraintViolation`]; the
+    ///   transaction then puts back what the restore had written, and nothing is announced;
+    /// - a row is announced only when what is stored for it changed.
     pub(crate) fn restore_subtree(
         &self,
         event_buffer: &mut EventBuffer,
@@ -1051,26 +1070,59 @@ impl<'a> WorkspaceRepository<'a> {
         // 3. This entity's own forward junctions (strong + weak): restored wholesale because the
         //    junction key is in-scope (owned exclusively by this trunk). The rows created after
         //    the snapshot go, having no row in it.
-        crate::database::hashmap_store::restore_junction_rows(
-            &store.jn_entity_from_workspace_entities,
-            &snap.jn_entity_from_workspace_entities,
-            &ids,
-        );
-        crate::database::hashmap_store::restore_junction_rows(
-            &store.jn_feature_from_workspace_features,
-            &snap.jn_feature_from_workspace_features,
-            &ids,
-        );
-        crate::database::hashmap_store::restore_junction_rows(
-            &store.jn_global_from_workspace_global,
-            &snap.jn_global_from_workspace_global,
-            &ids,
-        );
-        crate::database::hashmap_store::restore_junction_rows(
-            &store.jn_user_interface_from_workspace_user_interface,
-            &snap.jn_user_interface_from_workspace_user_interface,
-            &ids,
-        );
+        //    A row names only targets that exist now: one removed since the snapshot is left out.
+        {
+            let present = crate::database::hashmap_store::targets_present(
+                &store.entities,
+                &snap.jn_entity_from_workspace_entities,
+                &ids,
+            );
+            crate::database::hashmap_store::restore_junction_rows(
+                &store.jn_entity_from_workspace_entities,
+                &snap.jn_entity_from_workspace_entities,
+                &ids,
+                &present,
+            );
+        }
+        {
+            let present = crate::database::hashmap_store::targets_present(
+                &store.features,
+                &snap.jn_feature_from_workspace_features,
+                &ids,
+            );
+            crate::database::hashmap_store::restore_junction_rows(
+                &store.jn_feature_from_workspace_features,
+                &snap.jn_feature_from_workspace_features,
+                &ids,
+                &present,
+            );
+        }
+        {
+            let present = crate::database::hashmap_store::targets_present(
+                &store.globals,
+                &snap.jn_global_from_workspace_global,
+                &ids,
+            );
+            crate::database::hashmap_store::restore_junction_rows(
+                &store.jn_global_from_workspace_global,
+                &snap.jn_global_from_workspace_global,
+                &ids,
+                &present,
+            );
+        }
+        {
+            let present = crate::database::hashmap_store::targets_present(
+                &store.user_interfaces,
+                &snap.jn_user_interface_from_workspace_user_interface,
+                &ids,
+            );
+            crate::database::hashmap_store::restore_junction_rows(
+                &store.jn_user_interface_from_workspace_user_interface,
+                &snap.jn_user_interface_from_workspace_user_interface,
+                &ids,
+                &present,
+            );
+        }
 
         // 4. External weak referrers of these ids: reconcile surgically (membership only).
 
@@ -1142,6 +1194,23 @@ impl<'a> WorkspaceRepository<'a> {
                 .get(&left)
                 .cloned()
                 .unwrap_or_default();
+            // A row is written, and announced, only for a Root that exists now.
+            if !read_or_recover(&store.roots).contains_key(&left) {
+                // It is the owner: what it held cannot come back without it. The restore
+                // fails, and its transaction puts back what it had written.
+                let orphans: Vec<EntityId> = snap_list
+                    .iter()
+                    .copied()
+                    .filter(|x| scope.contains(x))
+                    .collect();
+                if !orphans.is_empty() {
+                    return Err(RepositoryError::ConstraintViolation(format!(
+                        "cannot restore Workspace {:?}: Root {} no longer exists",
+                        orphans, left
+                    )));
+                }
+                continue;
+            }
             let new_list = {
                 let live_jn = read_or_recover(&store.jn_workspace_from_root_workspace);
                 let live_list: Vec<EntityId> = live_jn.get(&left).cloned().unwrap_or_default();

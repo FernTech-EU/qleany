@@ -63,18 +63,23 @@ class MoveRelationshipIdsUseCase
             if (!m_uow->beginTransaction())
                 throw std::runtime_error("Failed to begin transaction");
 
+            const QList<int> before = m_uow->getRelationship(entityId, commonRel);
             if constexpr (IsUndoable)
             {
-                m_undoState.originalRelatedIds = m_uow->getRelationship(entityId, commonRel);
+                m_undoState.originalRelatedIds = before;
             }
 
             auto reordered = m_uow->moveRelationship(entityId, commonRel, idsToMove, newIndex);
 
+            // A move that left the list as it was did not change the entity
             if constexpr (HasUpdatedAt<EntityT>)
             {
-                auto entity = m_uow->get({entityId}).at(0);
-                entity.updatedAt = QDateTime::currentDateTimeUtc();
-                m_uow->update({entity});
+                if (reordered != before)
+                {
+                    auto entity = m_uow->get({entityId}).at(0);
+                    entity.updatedAt = QDateTime::currentDateTimeUtc();
+                    m_uow->update({entity});
+                }
             }
 
             if (!m_uow->commit())

@@ -1019,15 +1019,27 @@ void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Table::restoreRows(const Tab
     // Restore entity rows
     SnapshotUtil::restoreRows(db, snap.entityRows);
 
-    // Restore forward junction rows. A target of an exclusive relationship that another row
-    // took since the snapshot stays with that row.
+    // A restore writes only what an ordinary write could. The store may have changed since the
+    // snapshot, so each junction row is inserted only while both rows it joins exist; a to-one
+    // field that holds an id keeps it; an exclusive target stays with the row that holds it now;
+    // and a strong child comes back only into an owner that exists and has room for it.
+
+    // Restore forward junction rows. A target removed since the snapshot is left out, and a
+    // target of an exclusive relationship that another row took since stays with that row.
     {% for rid, r in ent.forward_relationships %}
-    SnapshotUtil::restoreJunctionRowsByLeft(db, snap.forwardJunctions.at({{ loop.index0 }}), {% if r.inner.relationship_type == "OneToOne" or r.inner.relationship_type == "OneToMany" or r.inner.relationship_type == "OrderedOneToMany" %}true{% else %}false{% endif %});
+    SnapshotUtil::restoreJunctionRowsByLeft(db, snap.forwardJunctions.at({{ loop.index0 }}), {% if r.inner.relationship_type == "OneToOne" or r.inner.relationship_type == "OneToMany" or r.inner.relationship_type == "OrderedOneToMany" %}true{% else %}false{% endif %}, "{{ ent.snake_name }}"_L1, "{{ s.entities[r.inner.right_entity].snake_name }}"_L1);
     {%- endfor %}
 
-    // Restore backward junction rows. A to-one field that was given another id since the
-    // snapshot keeps it: it never holds two.
+    // Restore backward junction rows. A referrer removed since the snapshot gets no row, and a
+    // to-one field that was given another id since keeps it: it never holds two.
     {% for rid, r in s.entities[e].backward_relationships %}
+    {%- if r.inner.strength == "Strong" %}
+    // The owner. Rows captured with their owner get this row from the owner's own restore, which
+    // comes after theirs. The rows the snapshot was asked for need their owner to exist, and
+    // the restore fails without it: its transaction is rolled back.
+    if (!snap.ownerInSnapshot && SnapshotUtil::junctionLeftIsGone(db, snap.backwardJunctions.at({{ loop.index0 }}), "{{ s.entities[r.inner.left_entity].snake_name }}"_L1))
+        throw std::runtime_error("cannot restore {{ ent.pascal_name }}: its {{ s.entities[r.inner.left_entity].pascal_name }} no longer exists");
+    {%- endif %}
     {%- if r.inner.relationship_type == "OneToOne" or r.inner.relationship_type == "ManyToOne" %}
     {%- if r.inner.strength == "Strong" %}
     // A strong to-one place holds one child, and the restored one would be left without an
@@ -1035,9 +1047,9 @@ void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Table::restoreRows(const Tab
     if (SnapshotUtil::junctionPlaceIsTaken(db, snap.backwardJunctions.at({{ loop.index0 }})))
         throw std::runtime_error("cannot restore {{ ent.pascal_name }}: its {{ s.entities[r.inner.left_entity].pascal_name }} holds another in {{ r.field_snake_name }}");
     {%- endif %}
-    SnapshotUtil::restoreJunctionRowsByRight(db, snap.backwardJunctions.at({{ loop.index0 }}), true);
+    SnapshotUtil::restoreJunctionRowsByRight(db, snap.backwardJunctions.at({{ loop.index0 }}), true, "{{ s.entities[r.inner.left_entity].snake_name }}"_L1, "{{ ent.snake_name }}"_L1);
     {%- else %}
-    SnapshotUtil::restoreJunctionRowsByRight(db, snap.backwardJunctions.at({{ loop.index0 }}));
+    SnapshotUtil::restoreJunctionRowsByRight(db, snap.backwardJunctions.at({{ loop.index0 }}), false, "{{ s.entities[r.inner.left_entity].snake_name }}"_L1, "{{ ent.snake_name }}"_L1);
     {%- endif %}
     {%- endfor %}
 
