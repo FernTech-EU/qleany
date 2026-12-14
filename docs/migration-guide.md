@@ -157,7 +157,17 @@ command's `finishedWithResult` (new signals
 of the system can tell a group put back as it was (severity `Error`, *"…; the
 group is as it was"*) from a group left partly undone (severity `Critical`).
 Every command kind reports this way, an ordinary failing command included, and
-`Result<void>` is registered as a meta type for the queued connections.
+`Result<void>` is registered as a meta type for the queued connections. On a
+command's end the application receives, in this order, `commandExecuted(stackId,
+success)`, then `commandExecutedWithResult(stackId, result)`, then, on a failure,
+`commandErrorOccurred(stackId, …)`, all naming the stack the command ran on.
+`commandExecuted` used to name the current stack, which on a failure on another
+stack named a different one than the result; it now comes from the new
+`UndoRedoManager::commandFinishedOnStack(stackId, success)`, connected to
+`UndoRedoSystem::onCommandFinished`. `UndoRedoSystem::executeCommand` of a
+command the caller does not keep no longer runs `finishedWithResult` on a
+destroyed command: the stack lets go of a command only once it has finished
+emitting.
 C++/Qt used to ignore the failure of a step back and go on to the next one,
 then report a plain failure. In both languages the group is then left with its
 oldest commands applied, up to the one whose step back failed, and the others
@@ -288,11 +298,14 @@ place it has sent an `Updated` (`relationshipChanged` and `updated`) with the
 unchanged list, as did the redo of a move already in place; in C++/Qt it also
 set `updatedAt`. It now sends nothing and writes nothing. In Rust it leaves no entry on the undo stack
 either (`MoveRelationshipUseCase::moved()` tells the controller). In C++/Qt
-the entry is still recorded, because the command is given to the undo system
-before it runs; its undo and redo now do nothing. In a first version of this
-change they reordered the list toward the order the move had found, which put
-back the list as it was before a later move on another stack (tasks 1, 2, 3;
-move 2 to where it is; another stack moves 3 to the top; undo gave 1, 2, 3).
+the command is given to the undo system before it runs; once it has run and
+changed nothing, the stack drops it again and gives back the redo branch its
+push had set aside, so C++/Qt leaves no entry either (see below). In a first
+version of this change the entry stayed, and its undo reordered the list toward
+the order the move had found, which put back the list as it was before a later
+move on another stack (tasks 1, 2, 3; move 2 to where it is; another stack
+moves 3 to the top; undo gave 1, 2, 3); in a second, it stayed and did
+nothing, but its push had discarded the redo branch.
 
 The same holds for the other writes whose undo writes values back. A
 `set_relationship` (`setRelationshipIds`) of the list a row already holds, and
@@ -303,12 +316,39 @@ The write itself is unchanged (checked and announced as before). In Rust it
 now leaves no entry when it changed nothing
 (`UndoableSetRelationshipUseCase::changed()`, `UndoableUpdateUseCase::changed()`,
 `UndoableUpdateWithRelationshipsUseCase::changed()` tell the controller), and
-an update of several rows records only the rows it changed; those use cases now
-need `PartialEq` on the entity, which every generated entity derives. In C++/Qt
-the entry of such a `setRelationshipIds` undoes and redoes nothing. A C++/Qt
-`update` is never such a write: it sets `updatedAt`. An empty `create` or a
-`remove` of rows that do not exist records an undo that does nothing, in both
-languages. Regenerate
+an update of several rows records only the rows it changed. A row is compared
+with `common::types::SameValues`, which every generated entity implements: its
+floats are compared with `common::types::same_f64` (the same bits, every NaN
+the same value) and its other fields with `==`; a float inside an enum by its
+`Debug` text. The derived `PartialEq` holds that a NaN differs from itself and
+that -0.0 equals 0.0: a rewrite of a row holding a NaN was recorded, and its
+undo wrote the NaN back over a later write; a sign flip of a zero was not
+recorded, and could not be undone. The two update use cases need `SameValues`
+on the entity (they needed `PartialEq` in a first version of this change). A
+write that changed nothing also clears `UndoRedoManager::last_pushed_seq`
+through the new `note_nothing_recorded()`: it named the previous entry, which a
+later `undo_if_head` would have undone.
+
+In C++/Qt the stack drops the command of such a `setRelationshipIds` or
+`moveRelationshipIds` once it has run (`UndoRedoCommand::setChangedFunction`
+and `changedSomething()`, which the generated controllers set from the use
+case's new `changed()`), and gives back the redo branch its push had set aside;
+a command that fails to execute gives it back too. Until a pushed command has
+run, `canRedo()` reads false. A C++/Qt `update` is never such a write: it sets
+`updatedAt`. An empty `create` or a `remove` of rows that do not exist records
+an undo that does nothing, in both languages.
+
+The same exact comparison now decides, in Rust, whether an update changed a
+row's own fields or only its relationships (the event it sends), and whether a
+Teksilo list model's rows changed (a row holding a NaN never equalled itself,
+so every refresh bumped `version`, which a view that refreshes the model from
+its own `build` turns into a rebuild at frame rate). In C++/Qt the single-entity
+models' setters and the list models' `setData` compare floats with
+`sameValue` / `sameFloat` (in `direct_access/operators.h`), as do the
+`std::optional<float>` and `QList<float>` operators there: a NaN set again is no
+change, a sign flip of a zero is one (it was dropped). The single-entity
+models' fields are value-initialised (a float field was read uninitialised
+before the first load). Regenerate
 `common/src/direct_access/use_cases/move_relationship.rs`,
 `common/src/direct_access/*/*_repository.rs` and `direct_access/src/*/*_controller.rs`
 (Rust), or `common/direct_access/*/*_repository.cpp` and
