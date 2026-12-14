@@ -132,6 +132,17 @@ A listener that reads the ids out of `data` has to split on `;` before `,`
 when `ids` holds more than one row. C++/Qt always sent one `updated` for the
 whole call and still does.
 
+### Fixed: C++/Qt crashed when the target of a required to-one field was removed
+
+C++/Qt. Removing an entity writes the lists that held it without it. For a
+required `one_to_one` or `many_to_one` field the generated
+`<Entity>Table::setRelationshipIds` logged *"Related IDs for required …
+relationship cannot be empty"* and then took the first element of the empty
+list: removing the settings of a project on their own ended the process. An
+empty list now clears the field, required or not, as in Rust: the owner holds
+nothing in it until it is given another. Regenerate
+`common/direct_access/*/*_table.cpp`.
+
 ### Fixed: trailing whitespace left in generated Rust
 
 A template's conditional lines render as indentation with nothing after it.

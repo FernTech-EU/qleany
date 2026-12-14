@@ -49,6 +49,9 @@ class TestProjectSettingsController : public QObject
     // each project gets own settings
     void testEachProjectGetsOwnSettings();
 
+    // removal on its own
+    void testRemoveLeavesTheProjectWithoutSettings();
+
   private:
     struct ScaffoldIds
     {
@@ -229,6 +232,22 @@ void TestProjectSettingsController::testEachProjectGetsOwnSettings()
 
     QCOMPARE(QCoro::waitFor(m_settingsCtrl->get({s1})).size(), 1);
     QCOMPARE(QCoro::waitFor(m_settingsCtrl->get({s2})).size(), 1);
+}
+
+// The settings of a project are required, and can still be removed on their
+// own: the project is left without any, and reads so. Writing the owner's
+// empty list used to take the first element of it.
+void TestProjectSettingsController::testRemoveLeavesTheProjectWithoutSettings()
+{
+    auto ids = createScaffold();
+
+    QCOMPARE(QCoro::waitFor(m_settingsCtrl->remove({ids.settingsId})), QList<int>({ids.settingsId}));
+
+    QVERIFY(QCoro::waitFor(m_settingsCtrl->get({ids.settingsId})).isEmpty());
+    QCOMPARE(QCoro::waitFor(
+                 m_projectCtrl->getRelationshipIds(ids.projectId, DA::Project::ProjectRelationshipField::Settings)),
+             QList<int>());
+    QCOMPARE(QCoro::waitFor(m_projectCtrl->get({ids.projectId})).size(), 1);
 }
 
 QTEST_MAIN(TestProjectSettingsController)

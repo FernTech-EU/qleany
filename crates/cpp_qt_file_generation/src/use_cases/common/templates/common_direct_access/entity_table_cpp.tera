@@ -826,35 +826,23 @@ void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Table::setRelationshipIds(in
         {%- elif f.relationship == "OneToMany" %}
         JunctionTableOps::UnorderedOneToMany::upsertRightIds(db, {{ ent.camel_name }}Id, {{ ent.snake_name | upper }}_{{ f.snake_name | upper }}_JUNCTION_TABLE, relatedIds);
         {%- elif f.relationship == "OneToOne" %}
-            {%- if f.optional %}
         {
+            // An empty list clears the field, required or not: the removal of the row it
+            // points at writes one, and a required field then holds nothing until it is
+            // given another.
             std::optional<int> {{ f.camel_name }}RelatedId;
             if (!relatedIds.isEmpty())
                 {{ f.camel_name }}RelatedId = relatedIds.first();
-            {%- else %}
-        if (relatedIds.isEmpty())
-        {
-            qCritical() << "Related IDs for required OneToOne relationship cannot be empty";
-        }
-        {
-            int {{ f.camel_name }}RelatedId = relatedIds.first();
-            {%- endif %}
             JunctionTableOps::OneToOne::upsertRightId(db, {{ ent.camel_name }}Id, {{ ent.snake_name | upper }}_{{ f.snake_name | upper }}_JUNCTION_TABLE, {{ f.camel_name }}RelatedId);
         }
         {%- elif f.relationship == "ManyToOne" %}
-            {%- if f.optional %}
         {
+            // An empty list clears the field, required or not: the removal of the row it
+            // points at writes one, and a required field then holds nothing until it is
+            // given another.
             std::optional<int> {{ f.camel_name }}RelatedId;
             if (!relatedIds.isEmpty())
                 {{ f.camel_name }}RelatedId = relatedIds.first();
-            {%- else %}
-        if (relatedIds.isEmpty())
-        {
-            qCritical() << "Related IDs for required ManyToOne relationship cannot be empty";
-        }
-        {
-            int {{ f.camel_name }}RelatedId = relatedIds.first();
-            {%- endif %}
             JunctionTableOps::ManyToOne::upsertRightId(db, {{ ent.camel_name }}Id, {{ ent.snake_name | upper }}_{{ f.snake_name | upper }}_JUNCTION_TABLE, {{ f.camel_name }}RelatedId);
         }
         {%- elif f.relationship == "ManyToMany" %}

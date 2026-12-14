@@ -31,6 +31,8 @@
 #include "category/category_controller.h"
 #include "team_member/dtos.h"
 #include "team_member/team_member_controller.h"
+#include "project_settings/dtos.h"
+#include "project_settings/project_settings_controller.h"
 
 using namespace Qt::StringLiterals;
 namespace DA = FullCppQtApp::DirectAccess;
@@ -77,6 +79,7 @@ class TestUndoRedo : public QObject
     void testUndoRemoveKeepsOneToOneReferenceWrittenSince();
     void testUndoRemoveDoesNotTakeBackOneToOneTargetHeldSince();
     void testUndoRemoveOfOneToOneChildFailsWhileItsPlaceIsTaken();
+    void testUndoRemoveOfRequiredOneToOneChildFailsWhileItsPlaceIsTaken();
 
     // A move's undo and redo act on the list as it is
     void testRedoMoveKeepsItemAddedSinceTheUndo();
@@ -925,6 +928,42 @@ void TestUndoRedo::testUndoRemoveOfOneToOneChildFailsWhileItsPlaceIsTaken()
     doUndo();
     QCOMPARE(workspace(), QList<int>({first}));
     QCOMPARE(QCoro::waitFor(m_projCtrl->get({s.projectId})).size(), 1);
+}
+
+// The same for a required one: a project's settings.
+void TestUndoRedo::testUndoRemoveOfRequiredOneToOneChildFailsWhileItsPlaceIsTaken()
+{
+    auto s = createScaffold();
+    DA::ProjectSettings::ProjectSettingsController settingsCtrl(this);
+    DA::ProjectSettings::ProjectSettingsController otherSettingsCtrl(this, 1);
+    auto settings = [&] {
+        return QCoro::waitFor(
+            m_projCtrl->getRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Settings));
+    };
+    int first =
+        QCoro::waitFor(settingsCtrl.create({DA::ProjectSettings::CreateProjectSettingsDto{}}, s.projectId)).first().id;
+    m_manager->clearAllStacks();
+
+    QCoro::waitFor(settingsCtrl.remove({first}));
+    QCOMPARE(settings(), QList<int>());
+    int second =
+        QCoro::waitFor(otherSettingsCtrl.create({DA::ProjectSettings::CreateProjectSettingsDto{}}, s.projectId))
+            .first()
+            .id;
+
+    {
+        QVERIFY(m_manager->canUndo(0));
+        QSignalSpy spy(m_manager, &FullCppQtApp::Common::UndoRedo::UndoRedoManager::commandFinished);
+        m_manager->undo(0);
+        QTRY_VERIFY_WITH_TIMEOUT(spy.count() >= 1, 5000);
+        QVERIFY(!spy.first().first().toBool());
+    }
+    QCOMPARE(settings(), QList<int>({second}));
+    QVERIFY2(QCoro::waitFor(settingsCtrl.get({first})).isEmpty(), "the failed undo left no row behind");
+
+    QCoro::waitFor(otherSettingsCtrl.remove({second}));
+    doUndo();
+    QCOMPARE(settings(), QList<int>({first}));
 }
 
 // ---------------------------------------------------------------------------
