@@ -60,7 +60,7 @@ pub fn get_fill_code_in_rust_files_progress(
 /// operation that failed, was cancelled, or is not known returns an error that
 /// downcasts to `common::long_operation::OperationError`. An answer other than
 /// "running" stays the same, `cleanup_finished_operations` included, until the
-/// manager forgets the operation, more than its `finished_retention()` of
+/// manager forgets the operation, as many as its `finished_retention()` of
 /// other operations having ended since: then it is `OperationError::Forgotten`.
 pub fn get_fill_code_in_rust_files_result(
     long_operation_manager: &LongOperationManager,
@@ -108,7 +108,7 @@ pub fn get_generate_rust_files_progress(
 /// operation that failed, was cancelled, or is not known returns an error that
 /// downcasts to `common::long_operation::OperationError`. An answer other than
 /// "running" stays the same, `cleanup_finished_operations` included, until the
-/// manager forgets the operation, more than its `finished_retention()` of
+/// manager forgets the operation, as many as its `finished_retention()` of
 /// other operations having ended since: then it is `OperationError::Forgotten`.
 pub fn get_generate_rust_files_result(
     long_operation_manager: &LongOperationManager,

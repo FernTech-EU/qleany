@@ -308,8 +308,8 @@ The bound is a contract with the application: it must exceed the number of
 operations that can end before a listener handles an end. An operation is
 never forgotten by the end that records it, and its final event is sent
 before the next end can be recorded; but the event hub queues events, so a
-listener that handles the `Completed` of an operation after more than the
-retention of other ends reads `Forgotten`, and the result is gone (the
+listener that handles the `Completed` of an operation after as many other
+ends as the retention reads `Forgotten`, and the result is gone (the
 `Completed` payload is only `{"id"}`; a `Failed` one carries `error` and
 `detail`). A listener that needs the result takes it when it handles the
 event; a caller that polls polls within that window. At retention 1, two
