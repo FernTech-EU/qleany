@@ -964,55 +964,23 @@ impl<'a> UseCaseRepository<'a> {
         }
 
         // 3. This entity's own forward junctions (strong + weak): restored wholesale because the
-        //    junction key is in-scope (owned exclusively by this trunk).
-        {
-            let mut live_jn = write_or_recover(&store.jn_dto_from_use_case_dto_in);
-            for id in to_create.iter().chain(to_update.iter()) {
-                match snap.jn_dto_from_use_case_dto_in.get(id) {
-                    Some(v) => {
-                        live_jn.insert(*id, v.clone());
-                    }
-                    None => {
-                        live_jn.remove(id);
-                    }
-                }
-            }
-            for id in &to_delete {
-                live_jn.remove(id);
-            }
-        }
-        {
-            let mut live_jn = write_or_recover(&store.jn_dto_from_use_case_dto_out);
-            for id in to_create.iter().chain(to_update.iter()) {
-                match snap.jn_dto_from_use_case_dto_out.get(id) {
-                    Some(v) => {
-                        live_jn.insert(*id, v.clone());
-                    }
-                    None => {
-                        live_jn.remove(id);
-                    }
-                }
-            }
-            for id in &to_delete {
-                live_jn.remove(id);
-            }
-        }
-        {
-            let mut live_jn = write_or_recover(&store.jn_entity_from_use_case_entities);
-            for id in to_create.iter().chain(to_update.iter()) {
-                match snap.jn_entity_from_use_case_entities.get(id) {
-                    Some(v) => {
-                        live_jn.insert(*id, v.clone());
-                    }
-                    None => {
-                        live_jn.remove(id);
-                    }
-                }
-            }
-            for id in &to_delete {
-                live_jn.remove(id);
-            }
-        }
+        //    junction key is in-scope (owned exclusively by this trunk). The rows created after
+        //    the snapshot go, having no row in it.
+        crate::database::hashmap_store::restore_junction_rows(
+            &store.jn_dto_from_use_case_dto_in,
+            &snap.jn_dto_from_use_case_dto_in,
+            &ids,
+        );
+        crate::database::hashmap_store::restore_junction_rows(
+            &store.jn_dto_from_use_case_dto_out,
+            &snap.jn_dto_from_use_case_dto_out,
+            &ids,
+        );
+        crate::database::hashmap_store::restore_junction_rows(
+            &store.jn_entity_from_use_case_entities,
+            &snap.jn_entity_from_use_case_entities,
+            &ids,
+        );
 
         // 4. External weak referrers of these ids: reconcile surgically (membership only).
         self.reconcile_backref_file_use_case(event_buffer, snap, &ids)?;
@@ -1050,6 +1018,7 @@ impl<'a> UseCaseRepository<'a> {
 
     /// Surgically reconcile one external referrer junction (out-of-scope key -> in-scope values):
     /// `file.use_case`.
+    /// The field holds one id: a referrer given another since the snapshot keeps it.
     fn reconcile_backref_file_use_case(
         &self,
         event_buffer: &mut EventBuffer,
@@ -1088,7 +1057,7 @@ impl<'a> UseCaseRepository<'a> {
                 let live_jn = read_or_recover(&store.jn_use_case_from_file_use_case);
                 let live_list: Vec<EntityId> = live_jn.get(&left).cloned().unwrap_or_default();
                 let reconciled = crate::database::hashmap_store::reconcile_backref_list(
-                    &live_list, &snap_list, &scope,
+                    &live_list, &snap_list, &scope, true,
                 );
                 if reconciled == live_list {
                     None
@@ -1158,7 +1127,7 @@ impl<'a> UseCaseRepository<'a> {
                 let live_jn = read_or_recover(&store.jn_use_case_from_feature_use_cases);
                 let live_list: Vec<EntityId> = live_jn.get(&left).cloned().unwrap_or_default();
                 let reconciled = crate::database::hashmap_store::reconcile_backref_list(
-                    &live_list, &snap_list, &scope,
+                    &live_list, &snap_list, &scope, false,
                 );
                 if reconciled == live_list {
                     None

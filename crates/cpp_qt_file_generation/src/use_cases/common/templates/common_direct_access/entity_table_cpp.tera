@@ -1031,13 +1031,27 @@ void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Table::restoreRows(const Tab
     // Restore entity rows
     SnapshotUtil::restoreRows(db, snap.entityRows);
 
-    // Restore forward junction rows
-    for (const auto &jSnap : snap.forwardJunctions)
-        SnapshotUtil::restoreJunctionRowsByLeft(db, jSnap);
+    // Restore forward junction rows. A target of an exclusive relationship that another row
+    // took since the snapshot stays with that row.
+    {% for rid, r in ent.forward_relationships %}
+    SnapshotUtil::restoreJunctionRowsByLeft(db, snap.forwardJunctions.at({{ loop.index0 }}), {% if r.inner.relationship_type == "OneToOne" or r.inner.relationship_type == "OneToMany" or r.inner.relationship_type == "OrderedOneToMany" %}true{% else %}false{% endif %});
+    {%- endfor %}
 
-    // Restore backward junction rows
-    for (const auto &jSnap : snap.backwardJunctions)
-        SnapshotUtil::restoreJunctionRowsByRight(db, jSnap);
+    // Restore backward junction rows. A to-one field that was given another id since the
+    // snapshot keeps it: it never holds two.
+    {% for rid, r in s.entities[e].backward_relationships %}
+    {%- if r.inner.relationship_type == "OneToOne" or r.inner.relationship_type == "ManyToOne" %}
+    {%- if r.inner.strength == "Strong" %}
+    // A strong to-one place holds one child, and the restored one would be left without an
+    // owner: the restore fails instead, and its transaction is rolled back.
+    if (SnapshotUtil::junctionPlaceIsTaken(db, snap.backwardJunctions.at({{ loop.index0 }})))
+        throw std::runtime_error("cannot restore {{ ent.pascal_name }}: its {{ s.entities[r.inner.left_entity].pascal_name }} holds another in {{ r.field_snake_name }}");
+    {%- endif %}
+    SnapshotUtil::restoreJunctionRowsByRight(db, snap.backwardJunctions.at({{ loop.index0 }}), true);
+    {%- else %}
+    SnapshotUtil::restoreJunctionRowsByRight(db, snap.backwardJunctions.at({{ loop.index0 }}));
+    {%- endif %}
+    {%- endfor %}
 
     // Invalidate caches for restored IDs
     if (const auto restoredIds = SnapshotUtil::extractIds(snap.entityRows); !restoredIds.isEmpty())

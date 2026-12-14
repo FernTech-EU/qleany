@@ -524,7 +524,8 @@ impl<'a> UserInterfaceRepository<'a> {
         }
 
         // 3. This entity's own forward junctions (strong + weak): restored wholesale because the
-        //    junction key is in-scope (owned exclusively by this trunk).
+        //    junction key is in-scope (owned exclusively by this trunk). The rows created after
+        //    the snapshot go, having no row in it.
 
         // 4. External weak referrers of these ids: reconcile surgically (membership only).
 
@@ -562,6 +563,7 @@ impl<'a> UserInterfaceRepository<'a> {
 
     /// Surgically reconcile one external referrer junction (out-of-scope key -> in-scope values):
     /// `workspace.user_interface`.
+    /// The field holds one id: a referrer given another since the snapshot keeps it.
     fn reconcile_backref_workspace_user_interface(
         &self,
         event_buffer: &mut EventBuffer,
@@ -600,8 +602,19 @@ impl<'a> UserInterfaceRepository<'a> {
                 let live_jn =
                     read_or_recover(&store.jn_user_interface_from_workspace_user_interface);
                 let live_list: Vec<EntityId> = live_jn.get(&left).cloned().unwrap_or_default();
-                let reconciled = crate::database::hashmap_store::reconcile_backref_list(
+                // A strong to-one place holds one child. The one written since the snapshot
+                // stays, and the restored one would be left without an owner: the restore fails
+                // instead, and its transaction puts back what it had written.
+                if crate::database::hashmap_store::backref_place_is_taken(
                     &live_list, &snap_list, &scope,
+                ) {
+                    return Err(RepositoryError::ConstraintViolation(format!(
+                        "cannot restore UserInterface {:?}: Workspace {} holds another in user_interface",
+                        snap_list, left
+                    )));
+                }
+                let reconciled = crate::database::hashmap_store::reconcile_backref_list(
+                    &live_list, &snap_list, &scope, true,
                 );
                 if reconciled == live_list {
                     None

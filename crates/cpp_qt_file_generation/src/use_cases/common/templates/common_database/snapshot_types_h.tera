@@ -186,8 +186,64 @@ class SnapshotUtil
         }
     }
 
-    // Restore junction rows, deleting stale rows by left_id before inserting snapshotted rows
-    static void restoreJunctionRowsByLeft(QSqlDatabase &db, const TableSnapshot &snap)
+    // Insert each snapshotted row unless the table already holds a row with the same value in
+    // `uniqueColumn`: what a restore does where a value may appear once in that column.
+    static void restoreRowsUnlessHeld(QSqlDatabase &db, const TableSnapshot &snap, const QString &uniqueColumn)
+    {
+        if (snap.rows.isEmpty())
+            return;
+
+        const QStringList columns = snap.rows.first().keys();
+        if (columns.isEmpty())
+            return;
+
+        QStringList placeholders;
+        placeholders.reserve(columns.size());
+        for (const QString &col : columns)
+            placeholders.append(":"_L1 + col);
+
+        const QString sql = "INSERT INTO %1 (%2) SELECT %3 WHERE NOT EXISTS (SELECT 1 FROM %1 WHERE %4 = :held)"_L1
+            .arg(snap.tableName, columns.join(","_L1), placeholders.join(","_L1), uniqueColumn);
+
+        QSqlQuery q(db);
+        for (const QVariantMap &row : snap.rows)
+        {
+            q.prepare(sql);
+            for (const QString &col : columns)
+                q.bindValue(":"_L1 + col, row.value(col));
+            q.bindValue(":held"_L1, row.value(uniqueColumn));
+
+            if (!q.exec())
+                qCritical() << "SnapshotUtil::restoreRowsUnlessHeld failed:" << q.lastError().text();
+        }
+    }
+
+    // Whether a snapshotted row cannot go back to its place in a to-one junction: its left id
+    // holds another right id now.
+    static bool junctionPlaceIsTaken(QSqlDatabase &db, const TableSnapshot &snap)
+    {
+        const QString sql =
+            "SELECT 1 FROM %1 WHERE left_id = ? AND right_id <> ? LIMIT 1"_L1.arg(snap.tableName);
+        QSqlQuery q(db);
+        for (const QVariantMap &row : snap.rows)
+        {
+            q.prepare(sql);
+            q.addBindValue(row.value("left_id"_L1));
+            q.addBindValue(row.value("right_id"_L1));
+            if (!q.exec())
+                qCritical() << "SnapshotUtil::junctionPlaceIsTaken failed:" << q.lastError().text();
+            else if (q.next())
+                return true;
+        }
+        return false;
+    }
+
+    // Restore junction rows, deleting stale rows by left_id before inserting snapshotted rows.
+    //
+    // `exclusive` says a right id belongs to one left id (one-to-one, one-to-many, ordered
+    // one-to-many). A right id that a left id outside the snapshot took since stays with it, and
+    // the snapshotted row that held it is not restored.
+    static void restoreJunctionRowsByLeft(QSqlDatabase &db, const TableSnapshot &snap, bool exclusive = false)
     {
         if (snap.rows.isEmpty())
             return;
@@ -212,11 +268,17 @@ class SnapshotUtil
             qCritical() << "SnapshotUtil::restoreJunctionRowsByLeft DELETE failed:" << dq.lastError().text();
 
         // Insert snapshotted rows
-        restoreRows(db, snap);
+        if (exclusive)
+            restoreRowsUnlessHeld(db, snap, "right_id"_L1);
+        else
+            restoreRows(db, snap);
     }
 
-    // Restore junction rows, deleting stale rows by right_id before inserting snapshotted rows
-    static void restoreJunctionRowsByRight(QSqlDatabase &db, const TableSnapshot &snap)
+    // Restore junction rows, deleting stale rows by right_id before inserting snapshotted rows.
+    //
+    // `single` says a left id holds one right id (one-to-one, many-to-one). A left id that was
+    // given another right id since the snapshot keeps it, and never holds two.
+    static void restoreJunctionRowsByRight(QSqlDatabase &db, const TableSnapshot &snap, bool single = false)
     {
         if (snap.rows.isEmpty())
             return;
@@ -241,7 +303,10 @@ class SnapshotUtil
             qCritical() << "SnapshotUtil::restoreJunctionRowsByRight DELETE failed:" << dq.lastError().text();
 
         // Insert snapshotted rows
-        restoreRows(db, snap);
+        if (single)
+            restoreRowsUnlessHeld(db, snap, "left_id"_L1);
+        else
+            restoreRows(db, snap);
     }
 
     // The left ids of a junction snapshot, each once, in ascending order

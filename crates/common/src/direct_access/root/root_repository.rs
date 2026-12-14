@@ -759,39 +759,18 @@ impl<'a> RootRepository<'a> {
         }
 
         // 3. This entity's own forward junctions (strong + weak): restored wholesale because the
-        //    junction key is in-scope (owned exclusively by this trunk).
-        {
-            let mut live_jn = write_or_recover(&store.jn_system_from_root_system);
-            for id in to_create.iter().chain(to_update.iter()) {
-                match snap.jn_system_from_root_system.get(id) {
-                    Some(v) => {
-                        live_jn.insert(*id, v.clone());
-                    }
-                    None => {
-                        live_jn.remove(id);
-                    }
-                }
-            }
-            for id in &to_delete {
-                live_jn.remove(id);
-            }
-        }
-        {
-            let mut live_jn = write_or_recover(&store.jn_workspace_from_root_workspace);
-            for id in to_create.iter().chain(to_update.iter()) {
-                match snap.jn_workspace_from_root_workspace.get(id) {
-                    Some(v) => {
-                        live_jn.insert(*id, v.clone());
-                    }
-                    None => {
-                        live_jn.remove(id);
-                    }
-                }
-            }
-            for id in &to_delete {
-                live_jn.remove(id);
-            }
-        }
+        //    junction key is in-scope (owned exclusively by this trunk). The rows created after
+        //    the snapshot go, having no row in it.
+        crate::database::hashmap_store::restore_junction_rows(
+            &store.jn_system_from_root_system,
+            &snap.jn_system_from_root_system,
+            &ids,
+        );
+        crate::database::hashmap_store::restore_junction_rows(
+            &store.jn_workspace_from_root_workspace,
+            &snap.jn_workspace_from_root_workspace,
+            &ids,
+        );
 
         // 4. External weak referrers of these ids: reconcile surgically (membership only).
 

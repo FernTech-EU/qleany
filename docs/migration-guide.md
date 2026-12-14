@@ -17,6 +17,34 @@ A manifest saved at v7 is rejected by Qleany 2.1.0 and older with *"Manifest
 schema version 7 is newer than supported version 6"*. Keep a v6 copy if an
 older generator still has to read it.
 
+### Fixed: undoing a removal could leave a to-one reference with two targets
+
+Rust and C++/Qt. Undoing the removal of an entity puts it back in the
+relationships that pointed at it. For a `many_to_one` or `one_to_one` field the
+restore added the entity back without looking at what the field held: when the
+referrer had been given another target between the removal and its undo (on
+another undo stack, or with `UNTRACKED_STACK_ID`), the junction held two targets
+for a field that has one. In Rust the entity then read the older one; in C++/Qt
+`getRelationshipIdsCount` answered 2.
+
+A restore now gives a to-one field its target back only while the field holds
+none. The same holds the other way round: an entity that comes back with a
+`one_to_one`, `one_to_many` or `ordered_one_to_many` field does not take a
+target that another entity holds now.
+
+One case cannot keep both: a **strong** `one_to_one` child whose place was
+given to another child since. Keeping the newer child would leave the restored
+one without an owner. That undo now fails and changes nothing (Rust:
+`RepositoryError::ConstraintViolation`, the entry stays on the undo stack;
+C++/Qt: the command reports failure and its transaction is rolled back). It
+works once the place is free.
+
+Regenerate `common/src/database/hashmap_store.rs` and
+`common/src/direct_access/*/*_repository.rs` (Rust), or
+`common/database/snapshot_types.h` and `common/direct_access/*/*_table.cpp`
+(C++/Qt). `hashmap_store::reconcile_backref_list` is `pub(crate)` and takes a
+fourth argument; nothing outside the generated repositories calls it.
+
 ### Fixed: removing an entity said nothing about the entities that pointed at it
 
 Rust and C++/Qt. Removing an entity takes it out of every relationship that

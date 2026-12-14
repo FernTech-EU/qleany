@@ -1049,72 +1049,28 @@ impl<'a> WorkspaceRepository<'a> {
         }
 
         // 3. This entity's own forward junctions (strong + weak): restored wholesale because the
-        //    junction key is in-scope (owned exclusively by this trunk).
-        {
-            let mut live_jn = write_or_recover(&store.jn_entity_from_workspace_entities);
-            for id in to_create.iter().chain(to_update.iter()) {
-                match snap.jn_entity_from_workspace_entities.get(id) {
-                    Some(v) => {
-                        live_jn.insert(*id, v.clone());
-                    }
-                    None => {
-                        live_jn.remove(id);
-                    }
-                }
-            }
-            for id in &to_delete {
-                live_jn.remove(id);
-            }
-        }
-        {
-            let mut live_jn = write_or_recover(&store.jn_feature_from_workspace_features);
-            for id in to_create.iter().chain(to_update.iter()) {
-                match snap.jn_feature_from_workspace_features.get(id) {
-                    Some(v) => {
-                        live_jn.insert(*id, v.clone());
-                    }
-                    None => {
-                        live_jn.remove(id);
-                    }
-                }
-            }
-            for id in &to_delete {
-                live_jn.remove(id);
-            }
-        }
-        {
-            let mut live_jn = write_or_recover(&store.jn_global_from_workspace_global);
-            for id in to_create.iter().chain(to_update.iter()) {
-                match snap.jn_global_from_workspace_global.get(id) {
-                    Some(v) => {
-                        live_jn.insert(*id, v.clone());
-                    }
-                    None => {
-                        live_jn.remove(id);
-                    }
-                }
-            }
-            for id in &to_delete {
-                live_jn.remove(id);
-            }
-        }
-        {
-            let mut live_jn =
-                write_or_recover(&store.jn_user_interface_from_workspace_user_interface);
-            for id in to_create.iter().chain(to_update.iter()) {
-                match snap.jn_user_interface_from_workspace_user_interface.get(id) {
-                    Some(v) => {
-                        live_jn.insert(*id, v.clone());
-                    }
-                    None => {
-                        live_jn.remove(id);
-                    }
-                }
-            }
-            for id in &to_delete {
-                live_jn.remove(id);
-            }
-        }
+        //    junction key is in-scope (owned exclusively by this trunk). The rows created after
+        //    the snapshot go, having no row in it.
+        crate::database::hashmap_store::restore_junction_rows(
+            &store.jn_entity_from_workspace_entities,
+            &snap.jn_entity_from_workspace_entities,
+            &ids,
+        );
+        crate::database::hashmap_store::restore_junction_rows(
+            &store.jn_feature_from_workspace_features,
+            &snap.jn_feature_from_workspace_features,
+            &ids,
+        );
+        crate::database::hashmap_store::restore_junction_rows(
+            &store.jn_global_from_workspace_global,
+            &snap.jn_global_from_workspace_global,
+            &ids,
+        );
+        crate::database::hashmap_store::restore_junction_rows(
+            &store.jn_user_interface_from_workspace_user_interface,
+            &snap.jn_user_interface_from_workspace_user_interface,
+            &ids,
+        );
 
         // 4. External weak referrers of these ids: reconcile surgically (membership only).
 
@@ -1151,6 +1107,7 @@ impl<'a> WorkspaceRepository<'a> {
 
     /// Surgically reconcile one external referrer junction (out-of-scope key -> in-scope values):
     /// `root.workspace`.
+    /// The field holds one id: a referrer given another since the snapshot keeps it.
     fn reconcile_backref_root_workspace(
         &self,
         event_buffer: &mut EventBuffer,
@@ -1188,8 +1145,19 @@ impl<'a> WorkspaceRepository<'a> {
             let new_list = {
                 let live_jn = read_or_recover(&store.jn_workspace_from_root_workspace);
                 let live_list: Vec<EntityId> = live_jn.get(&left).cloned().unwrap_or_default();
-                let reconciled = crate::database::hashmap_store::reconcile_backref_list(
+                // A strong to-one place holds one child. The one written since the snapshot
+                // stays, and the restored one would be left without an owner: the restore fails
+                // instead, and its transaction puts back what it had written.
+                if crate::database::hashmap_store::backref_place_is_taken(
                     &live_list, &snap_list, &scope,
+                ) {
+                    return Err(RepositoryError::ConstraintViolation(format!(
+                        "cannot restore Workspace {:?}: Root {} holds another in workspace",
+                        snap_list, left
+                    )));
+                }
+                let reconciled = crate::database::hashmap_store::reconcile_backref_list(
+                    &live_list, &snap_list, &scope, true,
                 );
                 if reconciled == live_list {
                     None

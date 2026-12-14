@@ -501,7 +501,8 @@ impl<'a> DtoFieldRepository<'a> {
         }
 
         // 3. This entity's own forward junctions (strong + weak): restored wholesale because the
-        //    junction key is in-scope (owned exclusively by this trunk).
+        //    junction key is in-scope (owned exclusively by this trunk). The rows created after
+        //    the snapshot go, having no row in it.
 
         // 4. External weak referrers of these ids: reconcile surgically (membership only).
 
@@ -571,7 +572,7 @@ impl<'a> DtoFieldRepository<'a> {
                 let live_jn = read_or_recover(&store.jn_dto_field_from_dto_fields);
                 let live_list: Vec<EntityId> = live_jn.get(&left).cloned().unwrap_or_default();
                 let reconciled = crate::database::hashmap_store::reconcile_backref_list(
-                    &live_list, &snap_list, &scope,
+                    &live_list, &snap_list, &scope, false,
                 );
                 if reconciled == live_list {
                     None

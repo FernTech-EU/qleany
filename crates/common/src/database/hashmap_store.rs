@@ -1252,10 +1252,16 @@ pub(crate) fn junction_move_ids(
 /// preserved in their current relative order. Scope ids absent from the snapshot are removed
 /// (undo-of-create); scope ids present in the snapshot are re-inserted at their snapshot-relative
 /// position (undo-of-remove). This is what keeps undo from clobbering other trunks' edits.
+///
+/// `single` says the relationship holds at most one id (one-to-one, many-to-one). Such a row is
+/// given its snapshot id back only while it holds none: one written since the snapshot stays, and
+/// the row never holds two. [`backref_place_is_taken`] tells that case apart for a caller that
+/// must not leave the restored id unplaced.
 pub(crate) fn reconcile_backref_list(
     live_list: &[EntityId],
     snap_list: &[EntityId],
     scope: &std::collections::HashSet<EntityId>,
+    single: bool,
 ) -> Vec<EntityId> {
     // Scope ids that should be present after restore, in snapshot order.
     let snap_members: Vec<EntityId> = snap_list
@@ -1276,6 +1282,10 @@ pub(crate) fn reconcile_backref_list(
         .filter(|x| !scope.contains(x) || snap_member_set.contains(x))
         .collect();
 
+    if single && !work.is_empty() {
+        return work;
+    }
+
     // Re-insert missing scope ids at their snapshot-relative position (count of snapshot
     // predecessors that survive in `work`), so they return next to their original neighbours.
     for id in &snap_members {
@@ -1291,6 +1301,47 @@ pub(crate) fn reconcile_backref_list(
         work.insert(pos, *id);
     }
     work
+}
+
+/// Whether a scoped restore finds the place of a to-one row taken: the snapshot holds a `scope`
+/// id there, and the live row holds another id, which [`reconcile_backref_list`] keeps.
+pub(crate) fn backref_place_is_taken(
+    live_list: &[EntityId],
+    snap_list: &[EntityId],
+    scope: &std::collections::HashSet<EntityId>,
+) -> bool {
+    snap_list
+        .iter()
+        .any(|x| scope.contains(x) && !live_list.contains(x))
+        && live_list
+            .iter()
+            .any(|x| !scope.contains(x) || snap_list.contains(x))
+}
+
+/// Restore the rows of `ids` in one junction from a snapshot of it, during a scoped undo restore:
+/// each row becomes what the snapshot holds, or goes when the snapshot has none.
+///
+/// In an exclusive junction a target belongs to one source. A target that a source outside `ids`
+/// took since the snapshot stays with that source, and is left out of the restored row.
+pub(crate) fn restore_junction_rows(
+    junction: &RwLock<HashMapJunction>,
+    snap: &HashMapJunction,
+    ids: &[EntityId],
+) {
+    let mut live = write_or_recover(junction);
+    for id in ids {
+        live.remove(id);
+    }
+    let exclusive = live.is_exclusive();
+    for id in ids {
+        if let Some(targets) = snap.get(id) {
+            let mut targets = targets.clone();
+            if exclusive {
+                targets.retain(|target| live.sources_of(target).is_empty());
+            }
+            live.insert(*id, targets);
+        }
+    }
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -1710,6 +1761,77 @@ mod junction_tests {
                     );
                 }
             }
+        }
+    }
+
+    fn scope(ids: &[EntityId]) -> std::collections::HashSet<EntityId> {
+        ids.iter().copied().collect()
+    }
+
+    #[test]
+    fn a_list_row_gets_its_restored_ids_back_among_the_ones_written_since() {
+        // 2 was removed and is restored; 9 was added since.
+        assert_eq!(
+            reconcile_backref_list(&[1, 9, 3], &[1, 2, 3], &scope(&[2]), false),
+            vec![1, 2, 9, 3]
+        );
+        // 2 was created after the snapshot: it goes.
+        assert_eq!(
+            reconcile_backref_list(&[1, 2], &[1], &scope(&[2]), false),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn a_to_one_row_gets_its_restored_id_back_only_while_it_holds_none() {
+        let restored = scope(&[1]);
+        assert_eq!(reconcile_backref_list(&[], &[1], &restored, true), vec![1]);
+        assert_eq!(reconcile_backref_list(&[1], &[1], &restored, true), vec![1]);
+        // Another id was written since: it stays, alone.
+        assert_eq!(reconcile_backref_list(&[2], &[1], &restored, true), vec![2]);
+        assert!(backref_place_is_taken(&[2], &[1], &restored));
+        assert!(!backref_place_is_taken(&[], &[1], &restored));
+        assert!(!backref_place_is_taken(&[1], &[1], &restored));
+        // An id created after the snapshot goes; nothing takes the place.
+        assert_eq!(
+            reconcile_backref_list(&[1], &[], &restored, true),
+            Vec::<EntityId>::new()
+        );
+        assert!(!backref_place_is_taken(&[1], &[], &restored));
+        // The snapshot held an id outside the scope: nothing to restore.
+        assert!(!backref_place_is_taken(&[2], &[3], &restored));
+    }
+
+    #[test]
+    fn restored_rows_leave_an_exclusive_target_with_the_source_that_took_it() {
+        for exclusive in [true, false] {
+            let empty = || {
+                if exclusive {
+                    HashMapJunction::exclusive()
+                } else {
+                    HashMapJunction::shared()
+                }
+            };
+            let mut snap = empty();
+            snap.insert(1, vec![10, 11]);
+            snap.insert(2, vec![12]);
+            let junction = RwLock::new(empty());
+            // Since the snapshot: 1 was removed, 2 and 3 exchanged 12, 4 took 10, 5 was created.
+            junction_set(&junction, 2, vec![]);
+            junction_set(&junction, 3, vec![12]);
+            junction_set(&junction, 4, vec![10]);
+            junction_set(&junction, 5, vec![13]);
+
+            // 3 is restored with 2, so the 12 it holds goes back to 2; 4 is not, and keeps 10.
+            restore_junction_rows(&junction, &snap, &[1, 2, 3, 5]);
+
+            let kept: Vec<EntityId> = if exclusive { vec![11] } else { vec![10, 11] };
+            assert_eq!(junction_get(&junction, &1), kept);
+            assert_eq!(junction_get(&junction, &2), vec![12]);
+            assert_eq!(junction_get(&junction, &4), vec![10]);
+            let live = read_or_recover(&junction);
+            assert!(!live.contains_key(&3) && !live.contains_key(&5));
+            assert!(live.check_index().is_ok());
         }
     }
 

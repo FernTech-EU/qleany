@@ -905,71 +905,28 @@ impl<'a> FileRepository<'a> {
         }
 
         // 3. This entity's own forward junctions (strong + weak): restored wholesale because the
-        //    junction key is in-scope (owned exclusively by this trunk).
-        {
-            let mut live_jn = write_or_recover(&store.jn_entity_from_file_entity);
-            for id in to_create.iter().chain(to_update.iter()) {
-                match snap.jn_entity_from_file_entity.get(id) {
-                    Some(v) => {
-                        live_jn.insert(*id, v.clone());
-                    }
-                    None => {
-                        live_jn.remove(id);
-                    }
-                }
-            }
-            for id in &to_delete {
-                live_jn.remove(id);
-            }
-        }
-        {
-            let mut live_jn = write_or_recover(&store.jn_feature_from_file_feature);
-            for id in to_create.iter().chain(to_update.iter()) {
-                match snap.jn_feature_from_file_feature.get(id) {
-                    Some(v) => {
-                        live_jn.insert(*id, v.clone());
-                    }
-                    None => {
-                        live_jn.remove(id);
-                    }
-                }
-            }
-            for id in &to_delete {
-                live_jn.remove(id);
-            }
-        }
-        {
-            let mut live_jn = write_or_recover(&store.jn_field_from_file_field);
-            for id in to_create.iter().chain(to_update.iter()) {
-                match snap.jn_field_from_file_field.get(id) {
-                    Some(v) => {
-                        live_jn.insert(*id, v.clone());
-                    }
-                    None => {
-                        live_jn.remove(id);
-                    }
-                }
-            }
-            for id in &to_delete {
-                live_jn.remove(id);
-            }
-        }
-        {
-            let mut live_jn = write_or_recover(&store.jn_use_case_from_file_use_case);
-            for id in to_create.iter().chain(to_update.iter()) {
-                match snap.jn_use_case_from_file_use_case.get(id) {
-                    Some(v) => {
-                        live_jn.insert(*id, v.clone());
-                    }
-                    None => {
-                        live_jn.remove(id);
-                    }
-                }
-            }
-            for id in &to_delete {
-                live_jn.remove(id);
-            }
-        }
+        //    junction key is in-scope (owned exclusively by this trunk). The rows created after
+        //    the snapshot go, having no row in it.
+        crate::database::hashmap_store::restore_junction_rows(
+            &store.jn_entity_from_file_entity,
+            &snap.jn_entity_from_file_entity,
+            &ids,
+        );
+        crate::database::hashmap_store::restore_junction_rows(
+            &store.jn_feature_from_file_feature,
+            &snap.jn_feature_from_file_feature,
+            &ids,
+        );
+        crate::database::hashmap_store::restore_junction_rows(
+            &store.jn_field_from_file_field,
+            &snap.jn_field_from_file_field,
+            &ids,
+        );
+        crate::database::hashmap_store::restore_junction_rows(
+            &store.jn_use_case_from_file_use_case,
+            &snap.jn_use_case_from_file_use_case,
+            &ids,
+        );
 
         // 4. External weak referrers of these ids: reconcile surgically (membership only).
 
@@ -1044,7 +1001,7 @@ impl<'a> FileRepository<'a> {
                 let live_jn = read_or_recover(&store.jn_file_from_system_files);
                 let live_list: Vec<EntityId> = live_jn.get(&left).cloned().unwrap_or_default();
                 let reconciled = crate::database::hashmap_store::reconcile_backref_list(
-                    &live_list, &snap_list, &scope,
+                    &live_list, &snap_list, &scope, false,
                 );
                 if reconciled == live_list {
                     None

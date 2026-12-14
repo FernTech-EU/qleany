@@ -1122,55 +1122,23 @@ impl<'a> EntityRepository<'a> {
         }
 
         // 3. This entity's own forward junctions (strong + weak): restored wholesale because the
-        //    junction key is in-scope (owned exclusively by this trunk).
-        {
-            let mut live_jn = write_or_recover(&store.jn_field_from_entity_fields);
-            for id in to_create.iter().chain(to_update.iter()) {
-                match snap.jn_field_from_entity_fields.get(id) {
-                    Some(v) => {
-                        live_jn.insert(*id, v.clone());
-                    }
-                    None => {
-                        live_jn.remove(id);
-                    }
-                }
-            }
-            for id in &to_delete {
-                live_jn.remove(id);
-            }
-        }
-        {
-            let mut live_jn = write_or_recover(&store.jn_entity_from_entity_inherits_from);
-            for id in to_create.iter().chain(to_update.iter()) {
-                match snap.jn_entity_from_entity_inherits_from.get(id) {
-                    Some(v) => {
-                        live_jn.insert(*id, v.clone());
-                    }
-                    None => {
-                        live_jn.remove(id);
-                    }
-                }
-            }
-            for id in &to_delete {
-                live_jn.remove(id);
-            }
-        }
-        {
-            let mut live_jn = write_or_recover(&store.jn_relationship_from_entity_relationships);
-            for id in to_create.iter().chain(to_update.iter()) {
-                match snap.jn_relationship_from_entity_relationships.get(id) {
-                    Some(v) => {
-                        live_jn.insert(*id, v.clone());
-                    }
-                    None => {
-                        live_jn.remove(id);
-                    }
-                }
-            }
-            for id in &to_delete {
-                live_jn.remove(id);
-            }
-        }
+        //    junction key is in-scope (owned exclusively by this trunk). The rows created after
+        //    the snapshot go, having no row in it.
+        crate::database::hashmap_store::restore_junction_rows(
+            &store.jn_field_from_entity_fields,
+            &snap.jn_field_from_entity_fields,
+            &ids,
+        );
+        crate::database::hashmap_store::restore_junction_rows(
+            &store.jn_entity_from_entity_inherits_from,
+            &snap.jn_entity_from_entity_inherits_from,
+            &ids,
+        );
+        crate::database::hashmap_store::restore_junction_rows(
+            &store.jn_relationship_from_entity_relationships,
+            &snap.jn_relationship_from_entity_relationships,
+            &ids,
+        );
 
         // 4. External weak referrers of these ids: reconcile surgically (membership only).
         self.reconcile_backref_use_case_entities(event_buffer, snap, &ids)?;
@@ -1251,7 +1219,7 @@ impl<'a> EntityRepository<'a> {
                 let live_jn = read_or_recover(&store.jn_entity_from_use_case_entities);
                 let live_list: Vec<EntityId> = live_jn.get(&left).cloned().unwrap_or_default();
                 let reconciled = crate::database::hashmap_store::reconcile_backref_list(
-                    &live_list, &snap_list, &scope,
+                    &live_list, &snap_list, &scope, false,
                 );
                 if reconciled == live_list {
                     None
@@ -1321,7 +1289,7 @@ impl<'a> EntityRepository<'a> {
                 let live_jn = read_or_recover(&store.jn_entity_from_workspace_entities);
                 let live_list: Vec<EntityId> = live_jn.get(&left).cloned().unwrap_or_default();
                 let reconciled = crate::database::hashmap_store::reconcile_backref_list(
-                    &live_list, &snap_list, &scope,
+                    &live_list, &snap_list, &scope, false,
                 );
                 if reconciled == live_list {
                     None
@@ -1355,6 +1323,7 @@ impl<'a> EntityRepository<'a> {
 
     /// Surgically reconcile one external referrer junction (out-of-scope key -> in-scope values):
     /// `field.entity`.
+    /// The field holds one id: a referrer given another since the snapshot keeps it.
     fn reconcile_backref_field_entity(
         &self,
         event_buffer: &mut EventBuffer,
@@ -1393,7 +1362,7 @@ impl<'a> EntityRepository<'a> {
                 let live_jn = read_or_recover(&store.jn_entity_from_field_entity);
                 let live_list: Vec<EntityId> = live_jn.get(&left).cloned().unwrap_or_default();
                 let reconciled = crate::database::hashmap_store::reconcile_backref_list(
-                    &live_list, &snap_list, &scope,
+                    &live_list, &snap_list, &scope, true,
                 );
                 if reconciled == live_list {
                     None
@@ -1425,6 +1394,7 @@ impl<'a> EntityRepository<'a> {
 
     /// Surgically reconcile one external referrer junction (out-of-scope key -> in-scope values):
     /// `file.entity`.
+    /// The field holds one id: a referrer given another since the snapshot keeps it.
     fn reconcile_backref_file_entity(
         &self,
         event_buffer: &mut EventBuffer,
@@ -1463,7 +1433,7 @@ impl<'a> EntityRepository<'a> {
                 let live_jn = read_or_recover(&store.jn_entity_from_file_entity);
                 let live_list: Vec<EntityId> = live_jn.get(&left).cloned().unwrap_or_default();
                 let reconciled = crate::database::hashmap_store::reconcile_backref_list(
-                    &live_list, &snap_list, &scope,
+                    &live_list, &snap_list, &scope, true,
                 );
                 if reconciled == live_list {
                     None
@@ -1495,6 +1465,7 @@ impl<'a> EntityRepository<'a> {
 
     /// Surgically reconcile one external referrer junction (out-of-scope key -> in-scope values):
     /// `entity.inherits_from`.
+    /// The field holds one id: a referrer given another since the snapshot keeps it.
     fn reconcile_backref_entity_inherits_from(
         &self,
         event_buffer: &mut EventBuffer,
@@ -1533,7 +1504,7 @@ impl<'a> EntityRepository<'a> {
                 let live_jn = read_or_recover(&store.jn_entity_from_entity_inherits_from);
                 let live_list: Vec<EntityId> = live_jn.get(&left).cloned().unwrap_or_default();
                 let reconciled = crate::database::hashmap_store::reconcile_backref_list(
-                    &live_list, &snap_list, &scope,
+                    &live_list, &snap_list, &scope, true,
                 );
                 if reconciled == live_list {
                     None
@@ -1566,6 +1537,7 @@ impl<'a> EntityRepository<'a> {
 
     /// Surgically reconcile one external referrer junction (out-of-scope key -> in-scope values):
     /// `relationship.left_entity`.
+    /// The field holds one id: a referrer given another since the snapshot keeps it.
     fn reconcile_backref_relationship_left_entity(
         &self,
         event_buffer: &mut EventBuffer,
@@ -1604,7 +1576,7 @@ impl<'a> EntityRepository<'a> {
                 let live_jn = read_or_recover(&store.jn_entity_from_relationship_left_entity);
                 let live_list: Vec<EntityId> = live_jn.get(&left).cloned().unwrap_or_default();
                 let reconciled = crate::database::hashmap_store::reconcile_backref_list(
-                    &live_list, &snap_list, &scope,
+                    &live_list, &snap_list, &scope, true,
                 );
                 if reconciled == live_list {
                     None
@@ -1639,6 +1611,7 @@ impl<'a> EntityRepository<'a> {
 
     /// Surgically reconcile one external referrer junction (out-of-scope key -> in-scope values):
     /// `relationship.right_entity`.
+    /// The field holds one id: a referrer given another since the snapshot keeps it.
     fn reconcile_backref_relationship_right_entity(
         &self,
         event_buffer: &mut EventBuffer,
@@ -1677,7 +1650,7 @@ impl<'a> EntityRepository<'a> {
                 let live_jn = read_or_recover(&store.jn_entity_from_relationship_right_entity);
                 let live_list: Vec<EntityId> = live_jn.get(&left).cloned().unwrap_or_default();
                 let reconciled = crate::database::hashmap_store::reconcile_backref_list(
-                    &live_list, &snap_list, &scope,
+                    &live_list, &snap_list, &scope, true,
                 );
                 if reconciled == live_list {
                     None

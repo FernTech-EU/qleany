@@ -936,7 +936,202 @@ fn test_undo_remove_deep_subtree_restored() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// A restore never leaves a to-one reference holding two ids
+// ---------------------------------------------------------------------------
+
+fn set_task_category(ctx: &mut TestContext, stack: Option<u64>, task: u64, category: &[u64]) {
+    task_controller::set_relationship(
+        &ctx.db,
+        &ctx.hub,
+        &mut ctx.undo,
+        stack,
+        &TaskRelationshipDto {
+            id: task,
+            field: TaskRelationshipField::Category,
+            right_ids: category.to_vec(),
+        },
+    )
+    .unwrap();
+}
+
+fn set_project_lead(ctx: &mut TestContext, stack: Option<u64>, project: u64, lead: &[u64]) {
+    project_controller::set_relationship(
+        &ctx.db,
+        &ctx.hub,
+        &mut ctx.undo,
+        stack,
+        &ProjectRelationshipDto {
+            id: project,
+            field: ProjectRelationshipField::Lead,
+            right_ids: lead.to_vec(),
+        },
+    )
+    .unwrap();
+}
+
 const UNTRACKED: Option<u64> = Some(common::undo_redo::UNTRACKED_STACK_ID);
+
+/// A task's category (many-to-one) is cleared when the category is removed.
+/// Undoing the removal puts it back, as long as the task has no other since.
+#[test]
+fn test_undo_remove_restores_a_many_to_one_reference() {
+    let (mut ctx, s) = setup();
+    let task = helpers::create_task(&mut ctx, s.project_id, "T");
+    let c1 = helpers::create_category(&mut ctx, s.workspace_id, "C1");
+    set_task_category(&mut ctx, None, task, &[c1]);
+
+    category_controller::remove(&ctx.db, &ctx.hub, &mut ctx.undo, None, &c1).unwrap();
+    assert_eq!(
+        task_controller::get(&ctx.db, &task).unwrap().unwrap().category,
+        None
+    );
+
+    ctx.undo.undo(None).unwrap();
+    assert_eq!(
+        task_controller::get_relationship(&ctx.db, &task, &TaskRelationshipField::Category)
+            .unwrap(),
+        vec![c1]
+    );
+}
+
+/// The task was given another category, off the stack, between the removal
+/// and its undo. The undo appended the restored one: the junction of a
+/// many-to-one field held two ids, and the task read the older.
+#[test]
+fn test_undo_remove_keeps_a_many_to_one_reference_written_since() {
+    let (mut ctx, s) = setup();
+    let task = helpers::create_task(&mut ctx, s.project_id, "T");
+    let c1 = helpers::create_category(&mut ctx, s.workspace_id, "C1");
+    let c2 = helpers::create_category(&mut ctx, s.workspace_id, "C2");
+    set_task_category(&mut ctx, None, task, &[c1]);
+
+    category_controller::remove(&ctx.db, &ctx.hub, &mut ctx.undo, None, &c1).unwrap();
+    set_task_category(&mut ctx, UNTRACKED, task, &[c2]);
+    ctx.undo.undo(None).unwrap();
+
+    assert!(category_controller::get(&ctx.db, &c1).unwrap().is_some());
+    assert_eq!(
+        task_controller::get_relationship(&ctx.db, &task, &TaskRelationshipField::Category)
+            .unwrap(),
+        vec![c2],
+        "one category, the later write"
+    );
+    assert_eq!(
+        task_controller::get(&ctx.db, &task).unwrap().unwrap().category,
+        Some(c2)
+    );
+
+    // Redo removes the category again and leaves the task's own alone.
+    ctx.undo.redo(None).unwrap();
+    assert_eq!(
+        task_controller::get_relationship(&ctx.db, &task, &TaskRelationshipField::Category)
+            .unwrap(),
+        vec![c2]
+    );
+}
+
+/// The same for a weak one-to-one reference (a project's lead).
+#[test]
+fn test_undo_remove_keeps_a_one_to_one_reference_written_since() {
+    let (mut ctx, s) = setup();
+    let m1 = helpers::create_team_member(&mut ctx, s.workspace_id, "M1", "m1@example.org");
+    let m2 = helpers::create_team_member(&mut ctx, s.workspace_id, "M2", "m2@example.org");
+    set_project_lead(&mut ctx, None, s.project_id, &[m1]);
+
+    team_member_controller::remove(&ctx.db, &ctx.hub, &mut ctx.undo, None, &m1).unwrap();
+    set_project_lead(&mut ctx, UNTRACKED, s.project_id, &[m2]);
+    ctx.undo.undo(None).unwrap();
+
+    assert_eq!(
+        project_controller::get_relationship(
+            &ctx.db,
+            &s.project_id,
+            &ProjectRelationshipField::Lead
+        )
+        .unwrap(),
+        vec![m2]
+    );
+    assert_eq!(
+        project_controller::get(&ctx.db, &s.project_id)
+            .unwrap()
+            .unwrap()
+            .lead,
+        Some(m2)
+    );
+}
+
+/// The other direction: a removed project comes back with the lead it had,
+/// unless another project took that member meanwhile. A one-to-one target
+/// belongs to one source.
+#[test]
+fn test_undo_remove_does_not_take_back_a_one_to_one_target_held_since() {
+    let (mut ctx, s) = setup();
+    let p2 = helpers::create_project(&mut ctx, s.workspace_id, "P2");
+    let member = helpers::create_team_member(&mut ctx, s.workspace_id, "M", "m@example.org");
+    set_project_lead(&mut ctx, None, s.project_id, &[member]);
+
+    project_controller::remove(&ctx.db, &ctx.hub, &mut ctx.undo, None, &s.project_id).unwrap();
+    set_project_lead(&mut ctx, UNTRACKED, p2, &[member]);
+    ctx.undo.undo(None).unwrap();
+
+    let lead = |ctx: &TestContext, project: u64| {
+        project_controller::get_relationship(&ctx.db, &project, &ProjectRelationshipField::Lead)
+            .unwrap()
+    };
+    assert!(
+        project_controller::get(&ctx.db, &s.project_id)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(lead(&ctx, p2), vec![member]);
+    assert_eq!(lead(&ctx, s.project_id), Vec::<u64>::new());
+}
+
+/// A strong one-to-one child (a project's settings) cannot come back while
+/// another holds its place: the undo fails and changes nothing, and succeeds
+/// once the place is free.
+#[test]
+fn test_undo_remove_of_a_one_to_one_child_fails_while_its_place_is_taken() {
+    let (mut ctx, s) = setup();
+    let settings = |ctx: &TestContext| {
+        project_controller::get_relationship(
+            &ctx.db,
+            &s.project_id,
+            &ProjectRelationshipField::Settings,
+        )
+        .unwrap()
+    };
+    let first = s.project_settings_id;
+
+    project_settings_controller::remove(&ctx.db, &ctx.hub, &mut ctx.undo, None, &first).unwrap();
+    assert_eq!(settings(&ctx), Vec::<u64>::new());
+    let second = project_settings_controller::create(
+        &ctx.db,
+        &ctx.hub,
+        &mut ctx.undo,
+        UNTRACKED,
+        &CreateProjectSettingsDto::default(),
+        s.project_id,
+        -1,
+    )
+    .unwrap()
+    .id;
+
+    assert!(ctx.undo.undo(None).is_err());
+    assert_eq!(settings(&ctx), vec![second]);
+    assert!(
+        project_settings_controller::get(&ctx.db, &first)
+            .unwrap()
+            .is_none(),
+        "the failed undo left no row behind"
+    );
+
+    project_settings_controller::remove(&ctx.db, &ctx.hub, &mut ctx.undo, UNTRACKED, &second)
+        .unwrap();
+    ctx.undo.undo(None).unwrap();
+    assert_eq!(settings(&ctx), vec![first]);
+}
 
 // ---------------------------------------------------------------------------
 // A move's undo and redo act on the list as it is

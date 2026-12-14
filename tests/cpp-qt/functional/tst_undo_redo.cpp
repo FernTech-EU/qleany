@@ -71,6 +71,13 @@ class TestUndoRedo : public QObject
     // Full tree snapshot/restore
     void testFullTreeSnapshotRestore();
 
+    // A restore never leaves a to-one reference holding two ids
+    void testUndoRemoveRestoresManyToOneReference();
+    void testUndoRemoveKeepsManyToOneReferenceWrittenSince();
+    void testUndoRemoveKeepsOneToOneReferenceWrittenSince();
+    void testUndoRemoveDoesNotTakeBackOneToOneTargetHeldSince();
+    void testUndoRemoveOfOneToOneChildFailsWhileItsPlaceIsTaken();
+
     // A move's undo and redo act on the list as it is
     void testRedoMoveKeepsItemAddedSinceTheUndo();
     void testUndoMoveKeepsItemAddedSinceTheMove();
@@ -795,6 +802,129 @@ QList<int> TestUndoRedo::taskCategory(int taskId)
 QList<int> TestUndoRedo::projectLead(int projectId)
 {
     return QCoro::waitFor(m_projCtrl->getRelationshipIds(projectId, DA::Project::ProjectRelationshipField::Lead));
+}
+
+// ---------------------------------------------------------------------------
+// A restore never leaves a to-one reference holding two ids
+// ---------------------------------------------------------------------------
+
+// A task's category (many-to-one) is cleared when the category is removed.
+// Undoing the removal puts it back, as long as the task has no other since.
+void TestUndoRedo::testUndoRemoveRestoresManyToOneReference()
+{
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"T"_s);
+    int c1 = createCategory(s.workspaceId, u"C1"_s);
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Category, {c1}));
+
+    QCoro::waitFor(m_categoryCtrl->remove({c1}));
+    QCOMPARE(taskCategory(task), QList<int>());
+
+    doUndo();
+    QCOMPARE(taskCategory(task), QList<int>({c1}));
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->get({task})).first().category, std::optional<int>(c1));
+}
+
+// The task was given another category, on another stack, between the removal
+// and its undo. The undo added the restored one beside it: the junction of a
+// many-to-one field held two rows for the task.
+void TestUndoRedo::testUndoRemoveKeepsManyToOneReferenceWrittenSince()
+{
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"T"_s);
+    int c1 = createCategory(s.workspaceId, u"C1"_s);
+    int c2 = createCategory(s.workspaceId, u"C2"_s);
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Category, {c1}));
+
+    QCoro::waitFor(m_categoryCtrl->remove({c1}));
+    QCoro::waitFor(m_otherTaskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Category, {c2}));
+    doUndo();
+
+    QCOMPARE(QCoro::waitFor(m_categoryCtrl->get({c1})).size(), 1);
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->getRelationshipIdsCount(task, DA::Task::TaskRelationshipField::Category)),
+             1);
+    QCOMPARE(taskCategory(task), QList<int>({c2}));
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->get({task})).first().category, std::optional<int>(c2));
+
+    // Redo removes the category again and leaves the task's own alone.
+    doRedo();
+    QCOMPARE(taskCategory(task), QList<int>({c2}));
+}
+
+// The same for a weak one-to-one reference (a project's lead).
+void TestUndoRedo::testUndoRemoveKeepsOneToOneReferenceWrittenSince()
+{
+    auto s = createScaffold();
+    int m1 = createTeamMember(s.workspaceId, u"m1"_s);
+    int m2 = createTeamMember(s.workspaceId, u"m2"_s);
+    QCoro::waitFor(m_projCtrl->setRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Lead, {m1}));
+
+    QCoro::waitFor(m_memberCtrl->remove({m1}));
+    QCoro::waitFor(
+        m_otherProjCtrl->setRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Lead, {m2}));
+    doUndo();
+
+    QCOMPARE(QCoro::waitFor(m_projCtrl->getRelationshipIdsCount(s.projectId,
+                                                                DA::Project::ProjectRelationshipField::Lead)),
+             1);
+    QCOMPARE(projectLead(s.projectId), QList<int>({m2}));
+}
+
+// The other direction: a removed project comes back with the lead it had,
+// unless another project took that member meanwhile. A one-to-one target
+// belongs to one source.
+void TestUndoRedo::testUndoRemoveDoesNotTakeBackOneToOneTargetHeldSince()
+{
+    auto s = createScaffold();
+    DA::Project::CreateProjectDto projDto;
+    projDto.title = u"P2"_s;
+    projDto.uuid = QUuid::createUuid();
+    projDto.deadline = QDateTime::currentDateTimeUtc();
+    int p2 = QCoro::waitFor(m_projCtrl->create({projDto}, s.workspaceId)).first().id;
+    int member = createTeamMember(s.workspaceId, u"m"_s);
+    QCoro::waitFor(m_projCtrl->setRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Lead, {member}));
+
+    QCoro::waitFor(m_projCtrl->remove({s.projectId}));
+    QCoro::waitFor(m_otherProjCtrl->setRelationshipIds(p2, DA::Project::ProjectRelationshipField::Lead, {member}));
+    doUndo();
+
+    QCOMPARE(QCoro::waitFor(m_projCtrl->get({s.projectId})).size(), 1);
+    QCOMPARE(projectLead(p2), QList<int>({member}));
+    QCOMPARE(projectLead(s.projectId), QList<int>());
+}
+
+// A strong one-to-one child (a root's workspace) cannot come back while
+// another holds its place: the undo fails and changes nothing, and succeeds
+// once the place is free.
+void TestUndoRedo::testUndoRemoveOfOneToOneChildFailsWhileItsPlaceIsTaken()
+{
+    auto s = createScaffold();
+    auto workspace = [&] {
+        return QCoro::waitFor(m_rootCtrl->getRelationshipIds(s.rootId, DA::Root::RootRelationshipField::Workspace));
+    };
+    int first = s.workspaceId;
+    m_manager->clearAllStacks();
+
+    QCoro::waitFor(m_wsCtrl->remove({first}));
+    QCOMPARE(workspace(), QList<int>());
+    DA::Workspace::WorkspaceController otherWsCtrl(this, 1);
+    int second = QCoro::waitFor(otherWsCtrl.create({DA::Workspace::CreateWorkspaceDto{}}, s.rootId)).first().id;
+
+    {
+        QVERIFY(m_manager->canUndo(0));
+        QSignalSpy spy(m_manager, &FullCppQtApp::Common::UndoRedo::UndoRedoManager::commandFinished);
+        m_manager->undo(0);
+        QTRY_VERIFY_WITH_TIMEOUT(spy.count() >= 1, 5000);
+        QVERIFY(!spy.first().first().toBool());
+    }
+    QCOMPARE(workspace(), QList<int>({second}));
+    QVERIFY2(QCoro::waitFor(m_wsCtrl->get({first})).isEmpty(), "the failed undo left no row behind");
+    QVERIFY2(QCoro::waitFor(m_projCtrl->get({s.projectId})).isEmpty(), "nor a row of its subtree");
+
+    QCoro::waitFor(otherWsCtrl.remove({second}));
+    doUndo();
+    QCOMPARE(workspace(), QList<int>({first}));
+    QCOMPARE(QCoro::waitFor(m_projCtrl->get({s.projectId})).size(), 1);
 }
 
 // ---------------------------------------------------------------------------

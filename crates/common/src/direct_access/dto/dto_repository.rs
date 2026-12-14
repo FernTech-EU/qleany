@@ -849,23 +849,13 @@ impl<'a> DtoRepository<'a> {
         }
 
         // 3. This entity's own forward junctions (strong + weak): restored wholesale because the
-        //    junction key is in-scope (owned exclusively by this trunk).
-        {
-            let mut live_jn = write_or_recover(&store.jn_dto_field_from_dto_fields);
-            for id in to_create.iter().chain(to_update.iter()) {
-                match snap.jn_dto_field_from_dto_fields.get(id) {
-                    Some(v) => {
-                        live_jn.insert(*id, v.clone());
-                    }
-                    None => {
-                        live_jn.remove(id);
-                    }
-                }
-            }
-            for id in &to_delete {
-                live_jn.remove(id);
-            }
-        }
+        //    junction key is in-scope (owned exclusively by this trunk). The rows created after
+        //    the snapshot go, having no row in it.
+        crate::database::hashmap_store::restore_junction_rows(
+            &store.jn_dto_field_from_dto_fields,
+            &snap.jn_dto_field_from_dto_fields,
+            &ids,
+        );
 
         // 4. External weak referrers of these ids: reconcile surgically (membership only).
 
@@ -902,6 +892,7 @@ impl<'a> DtoRepository<'a> {
 
     /// Surgically reconcile one external referrer junction (out-of-scope key -> in-scope values):
     /// `use_case.dto_in`.
+    /// The field holds one id: a referrer given another since the snapshot keeps it.
     fn reconcile_backref_use_case_dto_in(
         &self,
         event_buffer: &mut EventBuffer,
@@ -939,8 +930,19 @@ impl<'a> DtoRepository<'a> {
             let new_list = {
                 let live_jn = read_or_recover(&store.jn_dto_from_use_case_dto_in);
                 let live_list: Vec<EntityId> = live_jn.get(&left).cloned().unwrap_or_default();
-                let reconciled = crate::database::hashmap_store::reconcile_backref_list(
+                // A strong to-one place holds one child. The one written since the snapshot
+                // stays, and the restored one would be left without an owner: the restore fails
+                // instead, and its transaction puts back what it had written.
+                if crate::database::hashmap_store::backref_place_is_taken(
                     &live_list, &snap_list, &scope,
+                ) {
+                    return Err(RepositoryError::ConstraintViolation(format!(
+                        "cannot restore Dto {:?}: UseCase {} holds another in dto_in",
+                        snap_list, left
+                    )));
+                }
+                let reconciled = crate::database::hashmap_store::reconcile_backref_list(
+                    &live_list, &snap_list, &scope, true,
                 );
                 if reconciled == live_list {
                     None
@@ -972,6 +974,7 @@ impl<'a> DtoRepository<'a> {
 
     /// Surgically reconcile one external referrer junction (out-of-scope key -> in-scope values):
     /// `use_case.dto_out`.
+    /// The field holds one id: a referrer given another since the snapshot keeps it.
     fn reconcile_backref_use_case_dto_out(
         &self,
         event_buffer: &mut EventBuffer,
@@ -1009,8 +1012,19 @@ impl<'a> DtoRepository<'a> {
             let new_list = {
                 let live_jn = read_or_recover(&store.jn_dto_from_use_case_dto_out);
                 let live_list: Vec<EntityId> = live_jn.get(&left).cloned().unwrap_or_default();
-                let reconciled = crate::database::hashmap_store::reconcile_backref_list(
+                // A strong to-one place holds one child. The one written since the snapshot
+                // stays, and the restored one would be left without an owner: the restore fails
+                // instead, and its transaction puts back what it had written.
+                if crate::database::hashmap_store::backref_place_is_taken(
                     &live_list, &snap_list, &scope,
+                ) {
+                    return Err(RepositoryError::ConstraintViolation(format!(
+                        "cannot restore Dto {:?}: UseCase {} holds another in dto_out",
+                        snap_list, left
+                    )));
+                }
+                let reconciled = crate::database::hashmap_store::reconcile_backref_list(
+                    &live_list, &snap_list, &scope, true,
                 );
                 if reconciled == live_list {
                     None
