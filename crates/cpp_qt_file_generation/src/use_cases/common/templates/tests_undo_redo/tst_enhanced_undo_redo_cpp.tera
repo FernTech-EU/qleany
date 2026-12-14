@@ -3,6 +3,7 @@
 #include <QSignalSpy>
 #include <QTest>
 #include <QTimer>
+#include <atomic>
 
 #include "undo_redo/group_command_builder.h"
 #include "undo_redo/undo_redo_command.h"
@@ -57,6 +58,10 @@ class TestEnhancedUndoRedo : public QObject
 
     // Test 12: Async rollback waits for completion before emitting finished
     void testAsyncRollbackWaitsForCompletion();
+
+    // A group's undo and redo are applied whole or not at all
+    void testFailedGroupUndoRedoesWhatItUndid();
+    void testFailedGroupRedoUndoesWhatItRedid();
 
     // Test 13: MaxStackSize via Manager API
     void testMaxStackSizeViaManager();
@@ -537,6 +542,105 @@ void TestEnhancedUndoRedo::testMaxStackSizeViaSystem()
     // Test auto cleanup
     m_system->setAutoCleanupEnabled(true);
     QVERIFY(m_system->isAutoCleanupEnabled());
+}
+
+namespace
+{
+// Three commands worth 1, 10 and 100 that add to `total` when executed or redone and take away
+// when undone. The one worth `gated` refuses its undo while `refuseUndo` is set, and its redo
+// while `refuseRedo` is.
+std::shared_ptr<GroupCommand> gatedGroup(std::atomic<int> &total, int gated, std::atomic<bool> &refuseUndo,
+                                         std::atomic<bool> &refuseRedo, FailureStrategy strategy)
+{
+    GroupCommandBuilder builder("Gated group"_L1);
+    for (int value : {1, 10, 100})
+    {
+        auto command = std::make_shared<UndoRedoCommand>(QStringLiteral("Add %1").arg(value));
+        command->setExecuteFunction([&total, value](QPromise<Result<void>> &promise) {
+            Q_UNUSED(promise)
+            total += value;
+        });
+        command->setUndoFunction([&total, &refuseUndo, value, gated]() {
+            if (value == gated && refuseUndo)
+                throw std::runtime_error("undo refused");
+            total -= value;
+            return Result<void>();
+        });
+        command->setRedoFunction([&total, &refuseRedo, value, gated]() {
+            if (value == gated && refuseRedo)
+                throw std::runtime_error("redo refused");
+            total += value;
+            return Result<void>();
+        });
+        builder.addCommand(command);
+    }
+    return builder.onFailure(strategy).build();
+}
+
+bool runStep(GroupCommand &group, void (GroupCommand::*step)())
+{
+    QSignalSpy finished(&group, &GroupCommand::finished);
+    (group.*step)();
+    if (!QTest::qWaitFor([&finished] { return finished.count() == 1; }, 5000))
+        return false;
+    return finished.first().first().toBool();
+}
+} // namespace
+
+// The undo of a group stopped at the command that failed and left the newer ones undone; with
+// RollbackAll it went on to undo the older ones as well.
+void TestEnhancedUndoRedo::testFailedGroupUndoRedoesWhatItUndid()
+{
+    for (auto strategy : {FailureStrategy::StopOnFailure, FailureStrategy::RollbackAll,
+                          FailureStrategy::ContinueOnFailure, FailureStrategy::RollbackPartial})
+    {
+        for (int gated : {1, 10, 100})
+        {
+            std::atomic<int> total{0};
+            std::atomic<bool> refuseUndo{false};
+            std::atomic<bool> refuseRedo{false};
+            auto group = gatedGroup(total, gated, refuseUndo, refuseRedo, strategy);
+            QVERIFY(runStep(*group, &GroupCommand::asyncExecute));
+            QCOMPARE(total.load(), 111);
+
+            refuseUndo = true;
+            QVERIFY(!runStep(*group, &GroupCommand::asyncUndo));
+            QCOMPARE(total.load(), 111);
+
+            refuseUndo = false;
+            QVERIFY(runStep(*group, &GroupCommand::asyncUndo));
+            QCOMPARE(total.load(), 0);
+            QVERIFY(runStep(*group, &GroupCommand::asyncRedo));
+            QCOMPARE(total.load(), 111);
+        }
+    }
+}
+
+// The mirror: a redo that fails takes back the commands it had redone.
+void TestEnhancedUndoRedo::testFailedGroupRedoUndoesWhatItRedid()
+{
+    for (auto strategy : {FailureStrategy::StopOnFailure, FailureStrategy::RollbackAll,
+                          FailureStrategy::ContinueOnFailure, FailureStrategy::RollbackPartial})
+    {
+        for (int gated : {1, 10, 100})
+        {
+            std::atomic<int> total{0};
+            std::atomic<bool> refuseUndo{false};
+            std::atomic<bool> refuseRedo{false};
+            auto group = gatedGroup(total, gated, refuseUndo, refuseRedo, strategy);
+            QVERIFY(runStep(*group, &GroupCommand::asyncExecute));
+            QVERIFY(runStep(*group, &GroupCommand::asyncUndo));
+            QCOMPARE(total.load(), 0);
+
+            refuseRedo = true;
+            QVERIFY(!runStep(*group, &GroupCommand::asyncRedo));
+            QCOMPARE(total.load(), 0);
+
+            refuseRedo = false;
+            QVERIFY(runStep(*group, &GroupCommand::asyncRedo));
+            QCOMPARE(total.load(), 111);
+        }
+    }
 }
 
 QTEST_MAIN(TestEnhancedUndoRedo)

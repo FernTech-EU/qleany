@@ -39,7 +39,13 @@ class GroupCommand : public UndoRedoCommand
     void setFailureStrategy(FailureStrategy strategy);
     FailureStrategy failureStrategy() const;
 
-    // Override base class methods
+    // Override base class methods.
+    //
+    // The failure strategy is about asyncExecute. An undo and a redo are applied whole or not at
+    // all, whatever the strategy: when a command fails, the ones the step had already undone are
+    // redone, oldest first (those it had redone are undone, newest first), and the group reports
+    // failure. Each command announces its own step, so the ones taken back are announced twice,
+    // once each way.
     void asyncExecute() override;
     void asyncUndo() override;
     void asyncRedo() override;
@@ -64,6 +70,7 @@ class GroupCommand : public UndoRedoCommand
     void finishExecution(bool success);
     void handleFailureCleanup();
     void startRollback(int fromIndex);
+    void takeBackFailedUndoOrRedo();
 
     QList<std::shared_ptr<UndoRedoCommand>> m_commands;
     int m_currentCommandIndex;
@@ -71,6 +78,7 @@ class GroupCommand : public UndoRedoCommand
     int m_successfulCommands;
     int m_rollbackTargetIndex = -1; // Target index to rollback to (-1 = rollback all successful, else specific index)
     bool m_hadFailure = false;      // Track if we had a failure that triggered rollback
+    bool m_rollbackRedoes = false;  // The rollback redoes commands, oldest first: it follows a failed undo
     ExecutionState m_executionState = ExecutionState::Idle;
     FailureStrategy m_failureStrategy = FailureStrategy::StopOnFailure;
 };

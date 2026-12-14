@@ -1348,3 +1348,130 @@ fn test_redo_stack_size_follows_undo_and_redo() {
         .unwrap();
     assert_eq!(manager.get_redo_stack_size(stack), 0);
 }
+
+
+// ── A group is undone and redone whole or not at all ───────────────────────
+
+/// A command that adds to a counter, and refuses its undo or its redo while
+/// the matching switch is on.
+struct GatedCommand {
+    counter: Arc<Mutex<i32>>,
+    value: i32,
+    refuse_undo: Arc<Mutex<bool>>,
+    refuse_redo: Arc<Mutex<bool>>,
+}
+
+impl UndoRedoCommand for GatedCommand {
+    fn undo(&mut self) -> Result<()> {
+        if *self.refuse_undo.lock().unwrap() {
+            return Err(anyhow::anyhow!("undo refused"));
+        }
+        *self.counter.lock().unwrap() -= self.value;
+        Ok(())
+    }
+    fn redo(&mut self) -> Result<()> {
+        if *self.refuse_redo.lock().unwrap() {
+            return Err(anyhow::anyhow!("redo refused"));
+        }
+        *self.counter.lock().unwrap() += self.value;
+        Ok(())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// A group of three commands worth 1, 10 and 100, already applied; the one
+/// worth `gated` refuses while a switch is on.
+fn gated_group(
+    manager: &mut UndoRedoManager,
+    stack: u64,
+    counter: &Arc<Mutex<i32>>,
+    gated: i32,
+) -> (Arc<Mutex<bool>>, Arc<Mutex<bool>>) {
+    let refuse_undo = Arc::new(Mutex::new(false));
+    let refuse_redo = Arc::new(Mutex::new(false));
+    manager.begin_composite(Some(stack)).unwrap();
+    for value in [1, 10, 100] {
+        let off = Arc::new(Mutex::new(false));
+        let mut command = GatedCommand {
+            counter: counter.clone(),
+            value,
+            refuse_undo: if value == gated { refuse_undo.clone() } else { off.clone() },
+            refuse_redo: if value == gated { refuse_redo.clone() } else { off },
+        };
+        command.redo().unwrap();
+        manager
+            .add_command_to_stack(Box::new(command), Some(stack))
+            .unwrap();
+    }
+    manager.end_composite();
+    (refuse_undo, refuse_redo)
+}
+
+/// The undo of a group stopped at the command that failed and left the newer
+/// ones undone: the group was half applied, and neither undo nor redo could
+/// put it right.
+#[test]
+fn test_a_group_whose_undo_fails_is_left_as_it_was() {
+    let counter = Arc::new(Mutex::new(0));
+    let mut manager = UndoRedoManager::new();
+    let stack = manager.create_new_stack();
+    // The oldest command refuses: the two newer ones are undone before it.
+    let (refuse_undo, _) = gated_group(&mut manager, stack, &counter, 1);
+    assert_eq!(*counter.lock().unwrap(), 111);
+
+    *refuse_undo.lock().unwrap() = true;
+    assert!(manager.undo(Some(stack)).is_err());
+    assert_eq!(*counter.lock().unwrap(), 111, "what the undo took back is put back");
+    assert_eq!(manager.get_stack_size(stack), 1);
+    assert_eq!(manager.get_redo_stack_size(stack), 0);
+
+    *refuse_undo.lock().unwrap() = false;
+    manager.undo(Some(stack)).unwrap();
+    assert_eq!(*counter.lock().unwrap(), 0);
+    manager.redo(Some(stack)).unwrap();
+    assert_eq!(*counter.lock().unwrap(), 111);
+}
+
+/// The mirror: a redo that fails on the newest command takes back the ones
+/// it had redone.
+#[test]
+fn test_a_group_whose_redo_fails_is_left_as_it_was() {
+    let counter = Arc::new(Mutex::new(0));
+    let mut manager = UndoRedoManager::new();
+    let stack = manager.create_new_stack();
+    let (_, refuse_redo) = gated_group(&mut manager, stack, &counter, 100);
+    manager.undo(Some(stack)).unwrap();
+    assert_eq!(*counter.lock().unwrap(), 0);
+
+    *refuse_redo.lock().unwrap() = true;
+    assert!(manager.redo(Some(stack)).is_err());
+    assert_eq!(*counter.lock().unwrap(), 0, "what the redo applied is taken back");
+    assert_eq!(manager.get_stack_size(stack), 0);
+    assert_eq!(manager.get_redo_stack_size(stack), 1);
+
+    *refuse_redo.lock().unwrap() = false;
+    manager.redo(Some(stack)).unwrap();
+    assert_eq!(*counter.lock().unwrap(), 111);
+}
+
+/// A failure in the middle: only the commands already stepped are stepped
+/// back, each once.
+#[test]
+fn test_a_group_failing_in_the_middle_steps_back_only_what_it_stepped() {
+    let counter = Arc::new(Mutex::new(0));
+    let mut manager = UndoRedoManager::new();
+    let stack = manager.create_new_stack();
+    let (refuse_undo, refuse_redo) = gated_group(&mut manager, stack, &counter, 10);
+
+    *refuse_undo.lock().unwrap() = true;
+    assert!(manager.undo(Some(stack)).is_err());
+    assert_eq!(*counter.lock().unwrap(), 111);
+    *refuse_undo.lock().unwrap() = false;
+    manager.undo(Some(stack)).unwrap();
+
+    *refuse_redo.lock().unwrap() = true;
+    assert!(manager.redo(Some(stack)).is_err());
+    assert_eq!(*counter.lock().unwrap(), 0);
+}

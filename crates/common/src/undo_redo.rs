@@ -237,18 +237,50 @@ impl CompositeCommand {
 }
 
 impl UndoRedoCommand for CompositeCommand {
+    /// Undoes the commands, newest first. A group is undone whole or not at
+    /// all: when one of them fails, the ones already undone are redone, oldest
+    /// first, and the failure is returned. The group is then as it was before
+    /// the call, and can be undone again once what refused it is gone.
+    ///
+    /// Each command commits and announces its own step, so the steps taken
+    /// back are announced twice, once undone and once redone; a listener ends
+    /// where it was.
     fn undo(&mut self) -> Result<()> {
-        // Undo commands in reverse order
-        for command in self.commands.iter_mut().rev() {
-            command.undo()?;
+        for index in (0..self.commands.len()).rev() {
+            if let Err(e) = self.commands[index].undo() {
+                for command in self.commands[index + 1..].iter_mut() {
+                    if let Err(back) = command.redo() {
+                        log::error!(
+                            "A group's undo failed ({e}) and a command it had undone could not be redone: {back}"
+                        );
+                        return Err(e.context(format!(
+                            "the group is left partly undone: a command already undone could not be redone ({back})"
+                        )));
+                    }
+                }
+                return Err(e);
+            }
         }
         Ok(())
     }
 
+    /// Redoes the commands, oldest first, whole or not at all: see
+    /// [`undo`](Self::undo), of which this is the mirror.
     fn redo(&mut self) -> Result<()> {
-        // Redo commands in original order
-        for command in self.commands.iter_mut() {
-            command.redo()?;
+        for index in 0..self.commands.len() {
+            if let Err(e) = self.commands[index].redo() {
+                for command in self.commands[..index].iter_mut().rev() {
+                    if let Err(back) = command.undo() {
+                        log::error!(
+                            "A group's redo failed ({e}) and a command it had redone could not be undone: {back}"
+                        );
+                        return Err(e.context(format!(
+                            "the group is left partly redone: a command already redone could not be undone ({back})"
+                        )));
+                    }
+                }
+                return Err(e);
+            }
         }
         Ok(())
     }
