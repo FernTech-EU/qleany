@@ -1004,9 +1004,14 @@ TableLevelSnapshot SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Table::snapsho
     snap.forwardJunctions.append(SnapshotUtil::captureJunctionByLeft(db, {{ ent.snake_name | upper }}_{{ r.field_snake_name | upper }}_JUNCTION_TABLE, ids{% if r.inner.order == "Ordered" %}, true {% endif %}));
     {%- endfor %}
 
-    // Capture backward junction rows (including owner junctions)
+    // Capture backward junction rows (including owner junctions). Of an ordered list, the whole
+    // list: a restored item goes back next to the neighbours it had.
     {% for rid, r in s.entities[e].backward_relationships %}
-    snap.backwardJunctions.append(SnapshotUtil::captureJunctionByRight(db, {{ s.entities[r.inner.left_entity].snake_name | upper }}_{{ r.field_snake_name | upper }}_JUNCTION_TABLE{% if r.inner.left_entity == e %}_BACKWARD{% endif %}, ids {% if r.inner.order == "Ordered" %}, true {% endif %}));
+    {%- if r.inner.order == "Ordered" %}
+    snap.backwardJunctions.append(SnapshotUtil::captureJunctionOfLeftsHolding(db, {{ s.entities[r.inner.left_entity].snake_name | upper }}_{{ r.field_snake_name | upper }}_JUNCTION_TABLE{% if r.inner.left_entity == e %}_BACKWARD{% endif %}, ids));
+    {%- else %}
+    snap.backwardJunctions.append(SnapshotUtil::captureJunctionByRight(db, {{ s.entities[r.inner.left_entity].snake_name | upper }}_{{ r.field_snake_name | upper }}_JUNCTION_TABLE{% if r.inner.left_entity == e %}_BACKWARD{% endif %}, ids));
+    {%- endif %}
     {%- endfor %}
 
     return snap;
@@ -1048,6 +1053,10 @@ void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Table::restoreRows(const Tab
         throw std::runtime_error("cannot restore {{ ent.pascal_name }}: its {{ s.entities[r.inner.left_entity].pascal_name }} holds another in {{ r.field_snake_name }}");
     {%- endif %}
     SnapshotUtil::restoreJunctionRowsByRight(db, snap.backwardJunctions.at({{ loop.index0 }}), true, "{{ s.entities[r.inner.left_entity].snake_name }}"_L1, "{{ ent.snake_name }}"_L1);
+    {%- elif r.inner.order == "Ordered" %}
+    // An ordered list: the restored rows go back next to the neighbours they had, and the list is
+    // renumbered. The positions in the snapshot are not written back.
+    SnapshotUtil::restoreOrderedJunctionRowsByRight(db, snap.backwardJunctions.at({{ loop.index0 }}), SnapshotUtil::extractIds(snap.entityRows), "{{ s.entities[r.inner.left_entity].snake_name }}"_L1);
     {%- else %}
     SnapshotUtil::restoreJunctionRowsByRight(db, snap.backwardJunctions.at({{ loop.index0 }}), false, "{{ s.entities[r.inner.left_entity].snake_name }}"_L1, "{{ ent.snake_name }}"_L1);
     {%- endif %}

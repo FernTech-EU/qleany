@@ -87,11 +87,18 @@ write can remove other rows. The restore then wrote the store as it had been:
   and `updated` for every row that had pointed at the restored ones, including
   a row that kept the newer target it was given since. Only the rows the
   restore changed are announced.
-- *The place in an ordered list* (Rust). A child came back at the index it had,
-  counted among the items that were still there: after the list was reordered
-  that was an arbitrary place. It now comes back after the nearest item that
+- *The place in an ordered list.* In Rust a child came back at the index it
+  had, counted among the items that were still there: after the list was
+  reordered that was an arbitrary place. In C++/Qt it came back with the
+  position stored in its junction row, but the removal had renumbered the list,
+  so that position could tie with an item still there (tasks 1, 2, 3 at 0,
+  1000, 2000; remove task 2: tasks 1 and 3 at 0 and 1000; undo: tasks 2 and 3
+  both at 1000), and a list read in position order put the two in either
+  order. In both languages a child now comes back after the nearest item that
   preceded it at the removal and is still in the list, else before the nearest
-  that followed it, else at the end. C++/Qt puts back the stored positions.
+  that followed it, else at the end; C++/Qt then renumbers the list. The
+  scenarios in `tests/shared/ordered_list_scenarios.json` run in both
+  languages' functional suites and must give the same list.
 
 Rust: regenerate `common/src/database/hashmap_store.rs` and
 `common/src/direct_access/*/*_repository.rs`.
@@ -105,7 +112,11 @@ C++/Qt: regenerate `common/database/snapshot_types.h`,
 take the names of the two entity tables after their flag (which is no longer
 defaulted); `insertValidJunctionRows` replaces `restoreRowsUnlessHeld`;
 `junctionLeftIsGone`, `junctionPlaceIsTaken` and `extractLeftIds` are new, as
-is `TableLevelSnapshot::ownerInSnapshot`. Repositories gain two public
+is `TableLevelSnapshot::ownerInSnapshot`. For an ordered list the snapshot of a
+removed entity now holds the whole lists that held it
+(`captureJunctionOfLeftsHolding`), and `restoreOrderedJunctionRowsByRight`
+puts it back among them; `captureJunctionByRight` and
+`captureJunctionByLeft` keep their `ordered` flag. Repositories gain two public
 methods: `announceRelationshipChanged(field, ids, before = nullptr)`, which the
 repository of a removed or restored entity calls on the repositories of the
 entities that point at it, and `readRelationshipIds(field, ids)`, which reads

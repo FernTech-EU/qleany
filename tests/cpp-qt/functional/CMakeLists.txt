@@ -51,6 +51,9 @@ add_functional_test(functional_tst_tag_controller tst_tag_controller.cpp)
 add_functional_test(functional_tst_task_controller tst_task_controller.cpp)
 add_functional_test(functional_tst_project_list_fields tst_project_list_fields.cpp)
 add_functional_test(functional_tst_undo_redo tst_undo_redo.cpp)
+# The scenarios the Rust functional suite runs too
+target_compile_definitions(functional_tst_undo_redo PRIVATE
+    QLEANY_SHARED_TESTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../shared")
 add_functional_test(functional_tst_project_controller tst_project_controller.cpp)
 add_functional_test(functional_tst_system_controller tst_system_controller.cpp)
 add_functional_test(functional_tst_team_member_controller tst_team_member_controller.cpp)

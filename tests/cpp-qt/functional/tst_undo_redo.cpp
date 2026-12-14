@@ -2,6 +2,10 @@
 // Builds a moderately-filled entity tree (Root → Workspace → Project → Tasks/Tags)
 // and verifies that undo/redo correctly restores entities and relationships.
 #include <QCoreApplication>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSignalSpy>
 #include <QTest>
 #include <QUuid>
@@ -110,6 +114,11 @@ class TestUndoRedo : public QObject
     void testUndoUpdateDoesNotBringBackRowRemovedSince();
     void testUndoRelationshipWriteNamesNoTargetRemovedSince();
     void testUndoRelationshipWriteOfRowRemovedSinceWritesNothing();
+
+    // The scenarios of tests/shared/ordered_list_scenarios.json, which the Rust
+    // functional suite runs too: both must give the same list at every step
+    void testSharedOrderedListScenarios_data();
+    void testSharedOrderedListScenarios();
 
   private:
     // Scaffold: Root → Workspace → Project (ready for tasks/tags)
@@ -1524,6 +1533,104 @@ void TestUndoRedo::testUndoRelationshipWriteOfRowRemovedSinceWritesNothing()
     QVERIFY(QCoro::waitFor(m_taskCtrl->get({task})).isEmpty());
     QCOMPARE(QCoro::waitFor(m_taskCtrl->getRelationshipIds(task, DA::Task::TaskRelationshipField::Tags)), QList<int>());
     QVERIFY(m_manager->canUndo(0));
+}
+
+// ---------------------------------------------------------------------------
+// The scenarios shared with the Rust functional suite
+// ---------------------------------------------------------------------------
+
+void TestUndoRedo::testSharedOrderedListScenarios_data()
+{
+    QTest::addColumn<QJsonObject>("scenario");
+    QFile file(QStringLiteral(QLEANY_SHARED_TESTS_DIR "/ordered_list_scenarios.json"));
+    QVERIFY2(file.open(QIODevice::ReadOnly), qPrintable(file.fileName()));
+    const auto scenarios = QJsonDocument::fromJson(file.readAll()).object().value("scenarios"_L1).toArray();
+    QVERIFY(!scenarios.isEmpty());
+    for (const auto &value : scenarios)
+    {
+        const auto scenario = value.toObject();
+        QTest::newRow(qPrintable(scenario.value("name"_L1).toString())) << scenario;
+    }
+}
+
+void TestUndoRedo::testSharedOrderedListScenarios()
+{
+    QFETCH(QJsonObject, scenario);
+    auto s = createScaffold();
+    QHash<QString, int> ids;
+    for (const auto &name : scenario.value("initial"_L1).toArray())
+        ids.insert(name.toString(), createTask(s.projectId, name.toString()));
+    m_manager->clearAllStacks();
+
+    auto idsOf = [&ids](const QJsonValue &names) {
+        QList<int> list;
+        for (const auto &name : names.toArray())
+        {
+            if (!ids.contains(name.toString()))
+                qFatal("no task named %s", qPrintable(name.toString()));
+            list.append(ids.value(name.toString()));
+        }
+        return list;
+    };
+    auto namesOf = [&ids](const QList<int> &list) {
+        QStringList names;
+        for (int id : list)
+        {
+            const auto name = ids.key(id);
+            names.append(name.isEmpty() ? u"?%1"_s.arg(id) : name);
+        }
+        return names;
+    };
+    using Field = DA::Project::ProjectRelationshipField;
+
+    const auto steps = scenario.value("steps"_L1).toArray();
+    for (qsizetype index = 0; index < steps.size(); ++index)
+    {
+        const auto step = steps.at(index).toObject();
+        const auto op = step.value("op"_L1).toString();
+        const QByteArray where = "step " + QByteArray::number(index) + " (" + op.toUtf8() + ")";
+        if (op == "remove"_L1)
+            QCoro::waitFor(m_taskCtrl->remove(idsOf(step.value("items"_L1))));
+        else if (op == "move"_L1)
+            QCoro::waitFor(m_projCtrl->moveRelationshipIds(s.projectId, Field::Tasks, idsOf(step.value("items"_L1)),
+                                                           step.value("to"_L1).toInt()));
+        else if (op == "undo"_L1)
+            doUndo();
+        else if (op == "redo"_L1)
+            doRedo();
+        else if (op == "other_add"_L1)
+        {
+            DA::Task::CreateTaskDto dto;
+            dto.title = step.value("item"_L1).toString();
+            dto.dueDate = QDateTime::currentDateTimeUtc();
+            const auto created =
+                QCoro::waitFor(m_otherTaskCtrl->create({dto}, s.projectId, step.value("at"_L1).toInt()));
+            QVERIFY2(created.size() == 1, where.constData());
+            ids.insert(dto.title, created.first().id);
+        }
+        else if (op == "other_remove"_L1)
+            QCoro::waitFor(m_otherTaskCtrl->remove(idsOf(step.value("items"_L1))));
+        else if (op == "other_move"_L1)
+            QCoro::waitFor(m_otherProjCtrl->moveRelationshipIds(s.projectId, Field::Tasks,
+                                                                idsOf(step.value("items"_L1)),
+                                                                step.value("to"_L1).toInt()));
+        else if (op == "other_set"_L1)
+            QCoro::waitFor(m_otherProjCtrl->setRelationshipIds(s.projectId, Field::Tasks, idsOf(step.value("list"_L1))));
+        else if (op == "expect"_L1)
+        {
+            QStringList expected;
+            for (const auto &name : step.value("list"_L1).toArray())
+                expected.append(name.toString());
+            const auto found = namesOf(projectTasks(s.projectId));
+            QVERIFY2(found == expected, (where + ": expected " + expected.join(u',').toUtf8() + ", found " +
+                                         found.join(u',').toUtf8())
+                                            .constData());
+        }
+        else
+            QFAIL(qPrintable(u"unknown op "_s + op));
+        if (QTest::currentTestFailed())
+            QFAIL(where.constData());
+    }
 }
 
 QTEST_MAIN(TestUndoRedo)

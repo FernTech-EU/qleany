@@ -1,0 +1,148 @@
+{
+  "about": [
+    "Scenarios on one ordered list (Project.tasks), run by both functional suites:",
+    "tests/rust/functional/src/test_ordered_list_scenarios.rs and",
+    "TestUndoRedo::testSharedOrderedListScenarios in tests/cpp-qt/functional/tst_undo_redo.cpp.",
+    "Rust and C++/Qt must give the same list after every step of every scenario.",
+    "",
+    "`initial` names the tasks created in the project, in that order, before the steps.",
+    "Steps without the `other_` prefix run on the stack the scenario undoes and redoes;",
+    "`other_` steps run on a second undo stack, which the scenario never undoes.",
+    "  remove        items           remove these tasks (one call)",
+    "  move          items, to       move these tasks to index `to`",
+    "  undo, redo                    undo or redo on the tested stack; both must succeed",
+    "  other_add     item, at        create a task named `item` at index `at` (-1: at the end)",
+    "  other_remove  items           remove these tasks",
+    "  other_move    items, to       move these tasks",
+    "  other_set     list            write the whole list",
+    "  expect        list            the project's list must be exactly this"
+  ],
+  "scenarios": [
+    {
+      "name": "undo remove of the middle child",
+      "initial": ["1", "2", "3"],
+      "steps": [
+        { "op": "remove", "items": ["2"] },
+        { "op": "expect", "list": ["1", "3"] },
+        { "op": "undo" },
+        { "op": "expect", "list": ["1", "2", "3"] }
+      ]
+    },
+    {
+      "name": "undo remove of a middle child whose successor has a smaller id",
+      "initial": ["1", "2", "3"],
+      "steps": [
+        { "op": "other_move", "items": ["1"], "to": -1 },
+        { "op": "expect", "list": ["2", "3", "1"] },
+        { "op": "remove", "items": ["3"] },
+        { "op": "undo" },
+        { "op": "expect", "list": ["2", "3", "1"] }
+      ]
+    },
+    {
+      "name": "undo remove of the first child",
+      "initial": ["1", "2", "3"],
+      "steps": [
+        { "op": "remove", "items": ["1"] },
+        { "op": "undo" },
+        { "op": "expect", "list": ["1", "2", "3"] }
+      ]
+    },
+    {
+      "name": "undo remove of the last child",
+      "initial": ["1", "2", "3"],
+      "steps": [
+        { "op": "remove", "items": ["3"] },
+        { "op": "undo" },
+        { "op": "expect", "list": ["1", "2", "3"] }
+      ]
+    },
+    {
+      "name": "undo remove of two children in one call",
+      "initial": ["1", "2", "3", "4"],
+      "steps": [
+        { "op": "remove", "items": ["1", "3"] },
+        { "op": "expect", "list": ["2", "4"] },
+        { "op": "undo" },
+        { "op": "expect", "list": ["1", "2", "3", "4"] }
+      ]
+    },
+    {
+      "name": "two removals undone in turn",
+      "initial": ["1", "2", "3"],
+      "steps": [
+        { "op": "remove", "items": ["2"] },
+        { "op": "remove", "items": ["3"] },
+        { "op": "expect", "list": ["1"] },
+        { "op": "undo" },
+        { "op": "expect", "list": ["1", "3"] },
+        { "op": "undo" },
+        { "op": "expect", "list": ["1", "2", "3"] }
+      ]
+    },
+    {
+      "name": "remove undone, redone, undone",
+      "initial": ["1", "2", "3"],
+      "steps": [
+        { "op": "remove", "items": ["2"] },
+        { "op": "undo" },
+        { "op": "redo" },
+        { "op": "expect", "list": ["1", "3"] },
+        { "op": "undo" },
+        { "op": "expect", "list": ["1", "2", "3"] }
+      ]
+    },
+    {
+      "name": "a child added at the end since the removal",
+      "initial": ["1", "2", "3"],
+      "steps": [
+        { "op": "remove", "items": ["2"] },
+        { "op": "other_add", "item": "4", "at": -1 },
+        { "op": "undo" },
+        { "op": "expect", "list": ["1", "2", "3", "4"] }
+      ]
+    },
+    {
+      "name": "a child added in the gap since the removal",
+      "initial": ["1", "2", "3"],
+      "steps": [
+        { "op": "remove", "items": ["2"] },
+        { "op": "other_add", "item": "9", "at": 1 },
+        { "op": "expect", "list": ["1", "9", "3"] },
+        { "op": "undo" },
+        { "op": "expect", "list": ["1", "2", "9", "3"] }
+      ]
+    },
+    {
+      "name": "the list reordered since the removal",
+      "initial": ["1", "2", "3"],
+      "steps": [
+        { "op": "remove", "items": ["2"] },
+        { "op": "other_move", "items": ["3"], "to": 0 },
+        { "op": "expect", "list": ["3", "1"] },
+        { "op": "undo" },
+        { "op": "expect", "list": ["3", "1", "2"] }
+      ]
+    },
+    {
+      "name": "the predecessor removed since the removal",
+      "initial": ["1", "2", "3"],
+      "steps": [
+        { "op": "remove", "items": ["2"] },
+        { "op": "other_remove", "items": ["1"] },
+        { "op": "undo" },
+        { "op": "expect", "list": ["2", "3"] }
+      ]
+    },
+    {
+      "name": "every neighbour removed since the removal",
+      "initial": ["1", "2", "3"],
+      "steps": [
+        { "op": "remove", "items": ["2"] },
+        { "op": "other_remove", "items": ["1", "3"] },
+        { "op": "undo" },
+        { "op": "expect", "list": ["2"] }
+      ]
+    }
+  ]
+}
