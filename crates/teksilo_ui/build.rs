@@ -18,7 +18,11 @@ use std::process::Command;
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=.cargo_vcs_info.json");
+    // Only when it is there: cargo takes a watched file that does not exist for
+    // one that always changed, and a checkout never has this one.
+    if manifest_dir.join(".cargo_vcs_info.json").exists() {
+        println!("cargo:rerun-if-changed=.cargo_vcs_info.json");
+    }
 
     let commit = from_git(&manifest_dir)
         .or_else(|| from_cargo_vcs_info(&manifest_dir))
@@ -84,9 +88,17 @@ fn from_git(manifest_dir: &Path) -> Option<String> {
         toplevel.join("Cargo.lock").display()
     );
 
+    // `--no-optional-locks`: a plain `git status` refreshes the index, which is
+    // one of the files watched above, and the crate would be built again every
+    // time.
     let dirty = git(
         manifest_dir,
-        &["status", "--porcelain", "--untracked-files=no"],
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ],
     )
     .is_some_and(|changes| !changes.is_empty());
     Some(if dirty {
@@ -96,7 +108,8 @@ fn from_git(manifest_dir: &Path) -> Option<String> {
     })
 }
 
-/// The commit `cargo package` wrote into the crate it built: `"sha1": "<hex>"`.
+/// The commit `cargo package` wrote into the crate it built: `"sha1": "<hex>"`,
+/// and `"dirty": true` when it was made with `--allow-dirty` from a changed tree.
 fn from_cargo_vcs_info(manifest_dir: &Path) -> Option<String> {
     let info = std::fs::read_to_string(manifest_dir.join(".cargo_vcs_info.json")).ok()?;
     let after = info.split("\"sha1\"").nth(1)?;
@@ -106,5 +119,12 @@ fn from_cargo_vcs_info(manifest_dir: &Path) -> Option<String> {
         .take_while(char::is_ascii_hexdigit)
         .take(8)
         .collect();
-    (hex.len() == 8).then_some(hex)
+    if hex.len() != 8 {
+        return None;
+    }
+    let dirty = info
+        .split("\"dirty\"")
+        .nth(1)
+        .is_some_and(|after| after.trim_start_matches([':', ' ']).starts_with("true"));
+    Some(if dirty { format!("{hex}-dirty") } else { hex })
 }
