@@ -153,6 +153,9 @@ class TestUndoRedo : public QObject
     // A write that changed nothing
     void testRelationshipWriteThatChangedNothingHasNothingToUndo();
 
+    // 0 names no row, in a self-referential list too
+    void testCreateRefusesZeroInSelfReferentialList();
+
   private:
     // Scaffold: Root → Workspace → Project (ready for tasks/tags)
     struct Scaffold
@@ -2214,6 +2217,29 @@ void TestUndoRedo::testRelationshipWriteThatChangedNothingHasNothingToUndo()
     QTest::qWait(50);
     QCOMPARE(QCoro::waitFor(m_taskCtrl->getRelationshipIds(task, DA::Task::TaskRelationshipField::Tags)), QList<int>({a, b}));
     QCOMPARE(changed.count(), 0);
+}
+
+// A self-referential list may name a row created in the same batch, by the id it is given. The
+// check left out every id of the batch, and a new row's id is 0: a list holding 0 was not checked,
+// and a junction row to no row was written. The Rust suite checks the same
+// (test_create_refuses_zero_in_a_self_referential_list).
+void TestUndoRedo::testCreateRefusesZeroInSelfReferentialList()
+{
+    auto s = createScaffold();
+    int first = createTask(s.projectId, u"First"_s);
+    const auto before = projectTasks(s.projectId);
+    DA::Task::CreateTaskDto zero;
+    zero.title = u"T"_s;
+    zero.dueDate = QDateTime::currentDateTimeUtc();
+    zero.blockedBy = {0};
+    QVERIFY(QCoro::waitFor(m_taskCtrl->create({zero}, s.projectId)).isEmpty());
+    QCOMPARE(projectTasks(s.projectId), before);
+
+    DA::Task::CreateTaskDto real = zero;
+    real.blockedBy = {first};
+    const auto created = QCoro::waitFor(m_taskCtrl->create({real}, s.projectId));
+    QCOMPARE(created.size(), 1);
+    QCOMPARE(created.first().blockedBy, QList<int>({first}));
 }
 
 QTEST_MAIN(TestUndoRedo)

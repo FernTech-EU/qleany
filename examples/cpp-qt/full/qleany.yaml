@@ -226,6 +226,11 @@ entities:
         type: entity
         entity: Tag
         relationship: many_to_many
+      # Self-referential: the tasks this one waits for
+      - name: blocked_by
+        type: entity
+        entity: Task
+        relationship: many_to_many
   # Undoable entity without single_model
   - name: Comment
     inherits_from: EntityBase

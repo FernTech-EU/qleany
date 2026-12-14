@@ -286,9 +286,14 @@ void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::checkTargetsExis
             {%- endif %}
         }
         {%- if r.inner.right_entity == e %}
-        // Self-referential: a row of this very batch may point at another one of it
+        // Self-referential: a row of this very batch may point at another one of it, by the id
+        // it is given. A new row has no id yet (0), and 0 names no row: it is checked like any
+        // other target, and refused.
         for (const auto &entity : {{ ent.camel_plural_name }})
-            wanted.remove(entity.id);
+        {
+            if (entity.id != 0)
+                wanted.remove(entity.id);
+        }
         {%- endif %}
         if (!wanted.isEmpty())
         {

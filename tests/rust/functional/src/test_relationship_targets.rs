@@ -208,3 +208,47 @@ fn test_an_update_of_a_row_that_does_not_exist_writes_nothing() {
     tx.commit().unwrap();
     assert!(task_controller::get(&ctx.db, &MISSING).unwrap().is_none());
 }
+
+/// A self-referential list may name a row created in the same batch, by the
+/// id it is given; 0 is no id and names no row. The C++/Qt suite checks the
+/// same (testCreateRefusesZeroInSelfReferentialList).
+#[test]
+fn test_create_refuses_zero_in_a_self_referential_list() {
+    let (mut ctx, s) = setup();
+    let first = helpers::create_task(&mut ctx, s.project_id, "First");
+    let zero = CreateTaskDto {
+        title: "T".into(),
+        blocked_by: vec![0],
+        ..Default::default()
+    };
+    assert!(
+        task_controller::create(
+            &ctx.db,
+            &ctx.hub,
+            &mut ctx.undo,
+            None,
+            &zero,
+            s.project_id,
+            -1
+        )
+        .is_err()
+    );
+    assert_eq!(task_controller::get_all(&ctx.db).unwrap().len(), 1);
+
+    let real = CreateTaskDto {
+        title: "T".into(),
+        blocked_by: vec![first],
+        ..Default::default()
+    };
+    let created = task_controller::create(
+        &ctx.db,
+        &ctx.hub,
+        &mut ctx.undo,
+        None,
+        &real,
+        s.project_id,
+        -1,
+    )
+    .unwrap();
+    assert_eq!(created.blocked_by, vec![first]);
+}
