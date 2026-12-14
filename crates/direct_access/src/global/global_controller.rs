@@ -111,7 +111,10 @@ pub fn update(
     let entity_in: common::entities::Global = entity.into();
     let mut uc = use_cases::UndoableUpdateUseCase::new(uow_factory);
     let result = uc.execute(&entity_in)?;
-    undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    // An update that changed nothing leaves no entry to undo.
+    if uc.changed() {
+        undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    }
     Ok(result.into())
 }
 
@@ -127,7 +130,10 @@ pub fn update_multi(
         entities.iter().map(|dto| dto.into()).collect();
     let mut uc = use_cases::UndoableUpdateUseCase::new(uow_factory);
     let result = uc.execute_multi(&entities_in)?;
-    undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    // An update that changed nothing leaves no entry to undo.
+    if uc.changed() {
+        undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    }
     Ok(result.into_iter().map(|e| e.into()).collect())
 }
 
@@ -142,7 +148,10 @@ pub fn update_with_relationships(
     let entity_in: common::entities::Global = entity.into();
     let mut uc = use_cases::UndoableUpdateWithRelationshipsUseCase::new(uow_factory);
     let result = uc.execute(&entity_in)?;
-    undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    // An update that changed nothing leaves no entry to undo.
+    if uc.changed() {
+        undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    }
     Ok(result.into())
 }
 
@@ -158,7 +167,10 @@ pub fn update_with_relationships_multi(
         entities.iter().map(|dto| dto.into()).collect();
     let mut uc = use_cases::UndoableUpdateWithRelationshipsUseCase::new(uow_factory);
     let result = uc.execute_multi(&entities_in)?;
-    undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    // An update that changed nothing leaves no entry to undo.
+    if uc.changed() {
+        undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    }
     Ok(result.into_iter().map(|e| e.into()).collect())
 }
 

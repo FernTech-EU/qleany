@@ -60,9 +60,15 @@ class SetRelationshipIdsUseCase
             if (!m_uow->beginTransaction())
                 throw std::runtime_error("Failed to begin transaction");
 
+            // A write of the list the row holds changes nothing to undo. It is still a write (it is
+            // checked, announced and touches `updatedAt`, as before), and its command reaches the
+            // undo stack all the same (it is pushed before it runs), but its undo and redo do
+            // nothing: writing the old list back would undo a later write of that list.
+            const QList<int> before = m_uow->getRelationship(entityId, commonRel);
+            m_changed = before != relatedIds;
             if constexpr (IsUndoable)
             {
-                m_undoState.originalRelatedIds = m_uow->getRelationship(entityId, commonRel);
+                m_undoState.originalRelatedIds = before;
             }
 
             m_uow->setRelationship(entityId, commonRel, relatedIds);
@@ -91,6 +97,8 @@ class SetRelationshipIdsUseCase
     {
         if (!m_hasExecuted)
             return SCU::Result<void>("Cannot undo: no relationship was set"_L1);
+        if (!m_changed)
+            return SCU::Result<void>();
 
         try
         {
@@ -114,6 +122,8 @@ class SetRelationshipIdsUseCase
     {
         if (!m_hasExecuted)
             return SCU::Result<void>("Cannot redo: execute() must be called first"_L1);
+        if (!m_changed)
+            return SCU::Result<void>();
 
         try
         {
@@ -138,6 +148,7 @@ class SetRelationshipIdsUseCase
     RelFieldEnumT m_relationship{};
     QList<int> m_newRelatedIds;
     bool m_hasExecuted = false;
+    bool m_changed = false;
 
     struct UndoState
     {

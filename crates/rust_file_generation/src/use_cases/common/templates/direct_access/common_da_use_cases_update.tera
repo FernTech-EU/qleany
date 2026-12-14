@@ -53,7 +53,10 @@ pub struct UndoableUpdateUseCase<F: WriteUoWFactory> {
     redo_stack: VecDeque<Vec<F::Entity>>,
 }
 
-impl<F: WriteUoWFactory> UndoableUpdateUseCase<F> {
+impl<F: WriteUoWFactory> UndoableUpdateUseCase<F>
+where
+    F::Entity: PartialEq,
+{
     pub fn new(uow_factory: F) -> Self {
         UndoableUpdateUseCase {
             uow_factory,
@@ -90,10 +93,28 @@ impl<F: WriteUoWFactory> UndoableUpdateUseCase<F> {
         let updated = uow.update_multi(entities)?;
         uow.commit()?;
 
-        self.undo_stack.push_back(old_entities);
+        // Only the rows the call changed are recorded: the undo of a row it left as it was
+        // would write that row back over whatever was written to it since, on another stack.
+        let changed = changed_rows(old_entities, &updated);
+        if !changed.is_empty() {
+            self.undo_stack.push_back(changed);
+        }
         self.redo_stack.clear();
         Ok(updated)
     }
+
+    /// Whether [`execute`](Self::execute) changed a row. When it did not, there is nothing to
+    /// undo, and the command need not be given to the undo manager.
+    pub fn changed(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+}
+
+/// The rows of `old` that `updated` holds with other values: what an update changed.
+fn changed_rows<E: HasId + PartialEq>(old: Vec<E>, updated: &[E]) -> Vec<E> {
+    old.into_iter()
+        .filter(|before| updated.iter().find(|after| after.id() == before.id()) != Some(before))
+        .collect()
 }
 
 /// The rows of `wanted` whose id `current` holds: `current` is what the store has of them now.
@@ -200,7 +221,10 @@ pub struct UndoableUpdateWithRelationshipsUseCase<F: WriteUoWFactory> {
     redo_stack: VecDeque<Vec<F::Entity>>,
 }
 
-impl<F: WriteUoWFactory> UndoableUpdateWithRelationshipsUseCase<F> {
+impl<F: WriteUoWFactory> UndoableUpdateWithRelationshipsUseCase<F>
+where
+    F::Entity: PartialEq,
+{
     pub fn new(uow_factory: F) -> Self {
         UndoableUpdateWithRelationshipsUseCase {
             uow_factory,
@@ -237,9 +261,20 @@ impl<F: WriteUoWFactory> UndoableUpdateWithRelationshipsUseCase<F> {
         let updated = uow.update_with_relationships_multi(entities)?;
         uow.commit()?;
 
-        self.undo_stack.push_back(old_entities);
+        // Only the rows the call changed are recorded: the undo of a row it left as it was
+        // would write that row back over whatever was written to it since, on another stack.
+        let changed = changed_rows(old_entities, &updated);
+        if !changed.is_empty() {
+            self.undo_stack.push_back(changed);
+        }
         self.redo_stack.clear();
         Ok(updated)
+    }
+
+    /// Whether [`execute`](Self::execute) changed a row. When it did not, there is nothing to
+    /// undo, and the command need not be given to the undo manager.
+    pub fn changed(&self) -> bool {
+        !self.undo_stack.is_empty()
     }
 }
 

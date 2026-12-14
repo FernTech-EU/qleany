@@ -162,7 +162,10 @@ pub fn update(
 {%- if s.entities[e].inner.undoable %}
     let mut uc = use_cases::UndoableUpdateUseCase::new(uow_factory);
     let result = uc.execute(&entity_in)?;
-    undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    // An update that changed nothing leaves no entry to undo.
+    if uc.changed() {
+        undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    }
     Ok(result.into())
 {%- else %}
     let mut uc = use_cases::UpdateUseCase::new(uow_factory);
@@ -185,7 +188,10 @@ pub fn update_multi(
 {%- if s.entities[e].inner.undoable %}
     let mut uc = use_cases::UndoableUpdateUseCase::new(uow_factory);
     let result = uc.execute_multi(&entities_in)?;
-    undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    // An update that changed nothing leaves no entry to undo.
+    if uc.changed() {
+        undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    }
     Ok(result.into_iter().map(|e| e.into()).collect())
 {%- else %}
     let mut uc = use_cases::UpdateUseCase::new(uow_factory);
@@ -208,7 +214,10 @@ pub fn update_with_relationships(
 {%- if s.entities[e].inner.undoable %}
     let mut uc = use_cases::UndoableUpdateWithRelationshipsUseCase::new(uow_factory);
     let result = uc.execute(&entity_in)?;
-    undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    // An update that changed nothing leaves no entry to undo.
+    if uc.changed() {
+        undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    }
     Ok(result.into())
 {%- else %}
     let mut uc = use_cases::UpdateWithRelationshipsUseCase::new(uow_factory);
@@ -231,7 +240,10 @@ pub fn update_with_relationships_multi(
 {%- if s.entities[e].inner.undoable %}
     let mut uc = use_cases::UndoableUpdateWithRelationshipsUseCase::new(uow_factory);
     let result = uc.execute_multi(&entities_in)?;
-    undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    // An update that changed nothing leaves no entry to undo.
+    if uc.changed() {
+        undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    }
     Ok(result.into_iter().map(|e| e.into()).collect())
 {%- else %}
     let mut uc = use_cases::UpdateWithRelationshipsUseCase::new(uow_factory);
@@ -341,7 +353,10 @@ pub fn set_relationship(
 {%- if s.entities[e].inner.undoable %}
     let mut uc = use_cases::UndoableSetRelationshipUseCase::<{{ s.entities[e].pascal_name }}RelationshipField, _>::new(uow_factory);
     uc.execute(&dto.id, &dto.field, dto.right_ids.as_slice())?;
-    undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    // A write of the list the row holds leaves no entry to undo.
+    if uc.changed() {
+        undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
+    }
     Ok(())
 {%- else %}
     let mut uc = use_cases::SetRelationshipUseCase::<{{ s.entities[e].pascal_name }}RelationshipField, _>::new(uow_factory);

@@ -70,10 +70,21 @@ impl<RF: Clone, F: WriteRelUoWFactory<RF>> UndoableSetRelationshipUseCase<RF, F>
         let before = uow.get_relationship(id, field)?;
         uow.set_relationship(id, field, right_ids)?;
         uow.commit()?;
-        self.undo_stack.push_back((*id, field.clone(), before));
+        // A write of the list the row holds changes nothing to undo. It is still checked and
+        // announced, but nothing is recorded, so no undo of it can write that list back over a
+        // later one.
+        if before.as_slice() != right_ids {
+            self.undo_stack.push_back((*id, field.clone(), before));
+        }
         // Redo re-applies what undo found, so nothing is kept for it here.
         self.redo_stack.clear();
         Ok(())
+    }
+
+    /// Whether [`execute`](Self::execute) changed the list. When it did not, there is nothing
+    /// to undo, and the command need not be given to the undo manager.
+    pub fn changed(&self) -> bool {
+        !self.undo_stack.is_empty()
     }
 }
 

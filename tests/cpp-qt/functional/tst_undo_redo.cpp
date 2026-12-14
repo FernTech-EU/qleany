@@ -150,6 +150,9 @@ class TestUndoRedo : public QObject
     void testManyToManyWriteFailsWhenItsTableCannotBeWritten();
     void testSavepointStatementThatFailsThrows();
 
+    // A write that changed nothing
+    void testRelationshipWriteThatChangedNothingHasNothingToUndo();
+
   private:
     // Scaffold: Root → Workspace → Project (ready for tasks/tags)
     struct Scaffold
@@ -2180,6 +2183,37 @@ void TestUndoRedo::testSavepointStatementThatFailsThrows()
     QVERIFY_THROWS_EXCEPTION(std::runtime_error, sub.rollbackToSavepoint());
     QVERIFY_THROWS_EXCEPTION(std::runtime_error, sub.releaseSavepoint());
     sub.rollback();
+}
+
+// A task's tags are set to the tags it has, then another stack adds a tag. The undo of the first
+// write gave the task its old list back, dropping the tag added since. A write of the list a row
+// holds changes nothing to undo: its entry (recorded before it runs) undoes and redoes nothing.
+// The Rust suite checks the same in test_no_op_writes.rs.
+void TestUndoRedo::testRelationshipWriteThatChangedNothingHasNothingToUndo()
+{
+    using TaskEvents = FullCppQtApp::Common::DirectAccess::Task::TaskEvents;
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"T"_s);
+    int a = createTag(s.workspaceId, u"a"_s, u"#111111"_s);
+    int b = createTag(s.workspaceId, u"b"_s, u"#222222"_s);
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {a}));
+    m_manager->clearAllStacks();
+    QSignalSpy changed(m_eventRegistry->taskEvents().data(), &TaskEvents::relationshipChanged);
+
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {a}));
+
+    DA::Task::TaskController otherTaskCtrl(this, 1);
+    QCoro::waitFor(otherTaskCtrl.setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {a, b}));
+    QTest::qWait(50);
+    changed.clear();
+    doUndo();
+    QTest::qWait(50);
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->getRelationshipIds(task, DA::Task::TaskRelationshipField::Tags)), QList<int>({a, b}));
+    QCOMPARE(changed.count(), 0);
+    doRedo();
+    QTest::qWait(50);
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->getRelationshipIds(task, DA::Task::TaskRelationshipField::Tags)), QList<int>({a, b}));
+    QCOMPARE(changed.count(), 0);
 }
 
 QTEST_MAIN(TestUndoRedo)
