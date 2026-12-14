@@ -1055,6 +1055,68 @@ void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Table::restoreRows(const Tab
     {%- endfor %}
 }
 
+
+void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Table::invalidateCache(const QList<int> &ids)
+{
+    {{ ent.pascal_name }}Cache::instance().invalidateEntities(ids);
+    {{ ent.pascal_name }}Cache::instance().invalidateRelationships(ids);
+}
+
+QList<QList<int>> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Table::getReferrerIds(const QList<int> &ids) const
+{
+    QList<QList<int>> referrers;
+    {%- set_global has_referrers = false %}
+    {%- for rid, r in s.entities[e].backward_relationships %}{% if ent.owner and r.field_pascal_name == ent.owner_relationship_field_pascal_name and s.entities[r.inner.left_entity].pascal_name == ent.owner_pascal_name %}{% else %}{% set_global has_referrers = true %}{% endif %}{% endfor %}
+    {%- if has_referrers %}
+    QSqlDatabase db = m_dbSubContext.getConnection();
+    {% for rid, r in s.entities[e].backward_relationships -%}
+    {%- if ent.owner and r.field_pascal_name == ent.owner_relationship_field_pascal_name and s.entities[r.inner.left_entity].pascal_name == ent.owner_pascal_name %}{% else %}
+    {
+        // {{ s.entities[r.inner.left_entity].pascal_name }}.{{ r.field_snake_name }}
+        QSet<int> leftIds;
+        if (!ids.isEmpty())
+        {
+    {%- if r.inner.relationship_type == "OrderedOneToMany" %}
+            const auto map = JunctionTableOps::OrderedOneToMany::getLeftIdMany(db, {{ s.entities[r.inner.left_entity].snake_name | upper }}_{{ r.field_snake_name | upper }}_JUNCTION_TABLE{% if r.inner.left_entity == e %}_BACKWARD{% endif %}, ids);
+            for (auto it = map.cbegin(); it != map.cend(); ++it)
+                leftIds.insert(it.value());
+    {%- elif r.inner.relationship_type == "OneToMany" %}
+            const auto map = JunctionTableOps::UnorderedOneToMany::getLeftIdMany(db, {{ s.entities[r.inner.left_entity].snake_name | upper }}_{{ r.field_snake_name | upper }}_JUNCTION_TABLE{% if r.inner.left_entity == e %}_BACKWARD{% endif %}, ids);
+            for (auto it = map.cbegin(); it != map.cend(); ++it)
+                leftIds.insert(it.value());
+    {%- elif r.inner.relationship_type == "OneToOne" %}
+            const auto map = JunctionTableOps::OneToOne::getLeftIdMany(db, {{ s.entities[r.inner.left_entity].snake_name | upper }}_{{ r.field_snake_name | upper }}_JUNCTION_TABLE{% if r.inner.left_entity == e %}_BACKWARD{% endif %}, ids);
+            for (auto it = map.cbegin(); it != map.cend(); ++it)
+                leftIds.insert(it.value());
+    {%- elif r.inner.relationship_type == "ManyToOne" %}
+            const auto map = JunctionTableOps::ManyToOne::getLeftIdsMany(db, {{ s.entities[r.inner.left_entity].snake_name | upper }}_{{ r.field_snake_name | upper }}_JUNCTION_TABLE{% if r.inner.left_entity == e %}_BACKWARD{% endif %}, ids);
+            for (auto it = map.cbegin(); it != map.cend(); ++it)
+                for (int id : it.value())
+                    leftIds.insert(id);
+    {%- elif r.inner.relationship_type == "ManyToMany" %}
+            const auto map = JunctionTableOps::UnorderedManyToMany::getLeftIdsMany(db, {{ s.entities[r.inner.left_entity].snake_name | upper }}_{{ r.field_snake_name | upper }}_JUNCTION_TABLE{% if r.inner.left_entity == e %}_BACKWARD{% endif %}, ids);
+            for (auto it = map.cbegin(); it != map.cend(); ++it)
+                for (int id : it.value())
+                    leftIds.insert(id);
+    {%- endif %}
+        }
+    {%- if r.inner.left_entity == e %}
+        // A row that is itself being removed has no list left to announce
+        for (int id : ids)
+            leftIds.remove(id);
+    {%- endif %}
+        QList<int> sorted = leftIds.values();
+        std::sort(sorted.begin(), sorted.end());
+        referrers.append(sorted);
+    }
+    {%- endif %}
+    {%- endfor %}
+    {%- else %}
+    Q_UNUSED(ids);
+    {%- endif %}
+    return referrers;
+}
+
 {%- if ent.owner %}
 
 QList<int> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Table::getOwnerIds(const QList<int> &childIds) const

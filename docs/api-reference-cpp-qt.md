@@ -91,6 +91,10 @@ QCoro::Task<QList<int>> remove(const QList<int> &carIds);
 
 Deletes entities by ID. Strong (owned) children are cascade-deleted. Returns the IDs that were actually removed.
 
+Every other entity that pointed at a removed one loses it from its relationship, and is told: its events emit `relationshipChanged(id, field, ids)` for each such row with the ids it has left, and one `updated` for all of them, and what the table cache held of those rows is dropped. The undo and the redo of a removal do the same, the owner included on undo.
+
+Undoing a removal puts the entity back where it was. A to-one field (`one_to_one`, `many_to_one`) holds one id, so a referrer that was given another target since the removal keeps it; an entity that comes back does not take a `one_to_one` or `one_to_many` target that another entity holds now. When the place of a strong `one_to_one` child is taken by another child, the undo fails (`commandFinished(false)`), and its transaction is rolled back.
+
 #### getCreateDto (static)
 
 ```cpp

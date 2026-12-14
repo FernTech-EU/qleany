@@ -77,6 +77,10 @@ class TestUndoRedo : public QObject
     void testUndoAndRedoMoveSkipItemRemovedSince();
     void testUndoOfRedoneMoveReturnsToTheOrderTheRedoFound();
 
+    // Removing a target tells the rows that pointed at it
+    void testRemovingTargetAnnouncesReferrers();
+    void testRemovingTargetAnnouncesListReferrers();
+
   private:
     // Scaffold: Root → Workspace → Project (ready for tasks/tags)
     struct Scaffold
@@ -882,6 +886,87 @@ void TestUndoRedo::testUndoOfRedoneMoveReturnsToTheOrderTheRedoFound()
     QCOMPARE(projectTasks(s.projectId), QList<int>({c, b, a}));
     doUndo();
     QCOMPARE(projectTasks(s.projectId), QList<int>({b, a, c}));
+}
+
+// ---------------------------------------------------------------------------
+// Removing a target tells the rows that pointed at it
+// ---------------------------------------------------------------------------
+
+// Removing a category clears the category of the tasks that had it. Neither
+// the removal nor its undo or redo said anything about those tasks, and a
+// task read before the removal was still served with the removed category.
+void TestUndoRedo::testRemovingTargetAnnouncesReferrers()
+{
+    using TaskEvents = FullCppQtApp::Common::DirectAccess::Task::TaskEvents;
+    using CommonField = FullCppQtApp::Common::DirectAccess::Task::TaskRelationshipField;
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"T"_s);
+    int category = createCategory(s.workspaceId, u"C"_s);
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Category, {category}));
+    // Read it once, as a view showing the task would have.
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->get({task})).first().category, std::optional<int>(category));
+
+    auto taskEvents = m_eventRegistry->taskEvents();
+    QSignalSpy changed(taskEvents.data(), &TaskEvents::relationshipChanged);
+    QSignalSpy updated(taskEvents.data(), &TaskEvents::updated);
+    auto expectAnnounced = [&](const QList<int> &expected) {
+        QTRY_COMPARE(changed.count(), 1);
+        QCOMPARE(changed.first().at(0).toInt(), task);
+        QCOMPARE(changed.first().at(1).value<CommonField>(), CommonField::Category);
+        QCOMPARE(changed.first().at(2).value<QList<int>>(), expected);
+        QTRY_COMPARE(updated.count(), 1);
+        QCOMPARE(updated.first().first().value<QList<int>>(), QList<int>({task}));
+        changed.clear();
+        updated.clear();
+    };
+
+    QCoro::waitFor(m_categoryCtrl->remove({category}));
+    expectAnnounced({});
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->get({task})).first().category, std::optional<int>());
+
+    doUndo();
+    expectAnnounced({category});
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->get({task})).first().category, std::optional<int>(category));
+
+    doRedo();
+    expectAnnounced({});
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->get({task})).first().category, std::optional<int>());
+}
+
+// The same for a list: every task that held the removed tag is announced,
+// with what it has left, in one `updated`; a task that did not hold it is not.
+void TestUndoRedo::testRemovingTargetAnnouncesListReferrers()
+{
+    using TaskEvents = FullCppQtApp::Common::DirectAccess::Task::TaskEvents;
+    auto s = createScaffold();
+    int t1 = createTask(s.projectId, u"T1"_s);
+    int t2 = createTask(s.projectId, u"T2"_s);
+    int untouched = createTask(s.projectId, u"T3"_s);
+    int gone = createTag(s.workspaceId, u"gone"_s, u"#000"_s);
+    int kept = createTag(s.workspaceId, u"kept"_s, u"#fff"_s);
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(t1, DA::Task::TaskRelationshipField::Tags, {gone, kept}));
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(t2, DA::Task::TaskRelationshipField::Tags, {gone}));
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(untouched, DA::Task::TaskRelationshipField::Tags, {kept}));
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->get({t1})).first().tags.size(), 2);
+
+    auto taskEvents = m_eventRegistry->taskEvents();
+    QSignalSpy changed(taskEvents.data(), &TaskEvents::relationshipChanged);
+    QSignalSpy updated(taskEvents.data(), &TaskEvents::updated);
+
+    QCoro::waitFor(m_tagCtrl->remove({gone}));
+
+    QTRY_COMPARE(changed.count(), 2);
+    QHash<int, QList<int>> announced;
+    for (const auto &call : changed)
+        announced.insert(call.at(0).toInt(), call.at(2).value<QList<int>>());
+    QCOMPARE(announced.value(t1), QList<int>({kept}));
+    QVERIFY(announced.contains(t2));
+    QCOMPARE(announced.value(t2), QList<int>());
+    QTRY_COMPARE(updated.count(), 1);
+    auto ids = updated.first().first().value<QList<int>>();
+    std::sort(ids.begin(), ids.end());
+    QCOMPARE(ids, QList<int>({t1, t2}));
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->get({t1})).first().tags, QList<int>({kept}));
 }
 
 QTEST_MAIN(TestUndoRedo)

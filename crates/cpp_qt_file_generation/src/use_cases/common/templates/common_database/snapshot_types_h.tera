@@ -10,6 +10,7 @@
 #include <QtSql/QSqlError>
 #include <QtSql/QSqlQuery>
 #include <QtSql/QSqlRecord>
+#include <algorithm>
 
 using namespace Qt::StringLiterals;
 
@@ -241,6 +242,17 @@ class SnapshotUtil
 
         // Insert snapshotted rows
         restoreRows(db, snap);
+    }
+
+    // The left ids of a junction snapshot, each once, in ascending order
+    static QList<int> extractLeftIds(const TableSnapshot &snap)
+    {
+        QSet<int> unique;
+        for (const QVariantMap &row : snap.rows)
+            unique.insert(row.value("left_id"_L1).toInt());
+        QList<int> ids = unique.values();
+        std::sort(ids.begin(), ids.end());
+        return ids;
     }
 
     static QList<int> extractIds(const TableSnapshot &snap)

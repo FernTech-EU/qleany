@@ -37,6 +37,8 @@ class {{ ent.pascal_name }}Table final : public I{{ ent.pascal_name }}Table
     // Snapshot / Restore (table level)
     Database::TableLevelSnapshot snapshotRows(const QList<int> &ids) override;
     void restoreRows(const Database::TableLevelSnapshot &snap) override;
+    void invalidateCache(const QList<int> &ids) override;
+    [[nodiscard]] QList<QList<int>> getReferrerIds(const QList<int> &ids) const override;
 
     {%- if ent.owner %}
     [[nodiscard]] QList<int> getOwnerIds(const QList<int> &childIds) const override;

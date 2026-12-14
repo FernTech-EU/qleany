@@ -176,8 +176,35 @@ QList<int> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::remove(con
         ownerRelBefore[ownerId] = getRelationshipsFromOwner(ownerId);
     {%- endif %}
 
+    {%- set_global has_referrers = false %}
+    {%- for rid, r in s.entities[e].backward_relationships %}{% if ent.owner and r.field_pascal_name == ent.owner_relationship_field_pascal_name and s.entities[r.inner.left_entity].pascal_name == ent.owner_pascal_name %}{% else %}{% set_global has_referrers = true %}{% endif %}{% endfor %}
+    {%- if has_referrers %}
+
+    // The rows of other entities that point at these, read before the removal takes the ids out
+    // of their lists
+    const auto referrers = m_table->getReferrerIds({{ ent.camel_name }}Ids);
+    {%- endif %}
+
     auto removed = m_table->removeMany({{ ent.camel_name }}Ids);
     emitRemoved(removed);
+    {%- if has_referrers %}
+
+    // Tell those rows: their relationship changed, and what is cached of them is stale
+    if (!removed.isEmpty())
+    {
+        {%- set_global referrer_index = 0 %}
+        {%- for rid, r in s.entities[e].backward_relationships %}
+        {%- if ent.owner and r.field_pascal_name == ent.owner_relationship_field_pascal_name and s.entities[r.inner.left_entity].pascal_name == ent.owner_pascal_name %}{% else %}
+        if (const auto &leftIds = referrers.at({{ referrer_index }}); !leftIds.isEmpty())
+        {
+            auto repo = RepositoryFactory::create{{ s.entities[r.inner.left_entity].pascal_name }}Repository(m_dbSubContext, m_eventRegistry, m_signalBuffer);
+            repo->announceRelationshipChanged({{ s.entities[r.inner.left_entity].pascal_name }}::{{ s.entities[r.inner.left_entity].pascal_name }}RelationshipField::{{ r.field_pascal_name }}, leftIds);
+        }
+        {%- set_global referrer_index = referrer_index + 1 %}
+        {%- endif %}
+        {%- endfor %}
+    }
+    {%- endif %}
 
     {%- if ent.owner %}
     // Update each affected owner's relationship to exclude removed IDs (emits relationshipChanged)
@@ -201,6 +228,17 @@ QList<int> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::remove(con
 }
 
 {%- if ent.forward_relationships %}
+
+void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::announceRelationshipChanged({{ ent.pascal_name }}RelationshipField relationship, const QList<int> &{{ ent.camel_name }}Ids)
+{
+    if ({{ ent.camel_name }}Ids.isEmpty())
+        return;
+    m_table->invalidateCache({{ ent.camel_name }}Ids);
+    const auto relatedIds = m_table->getRelationshipIdsMany({{ ent.camel_name }}Ids, relationship);
+    for (int id : {{ ent.camel_name }}Ids)
+        emitRelationshipChanged(id, relationship, relatedIds.value(id));
+    emitUpdated({{ ent.camel_name }}Ids);
+}
 
 void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::setRelationshipIds(int {{ ent.camel_name }}Id, {{ ent.pascal_name }}RelationshipField relationship, QList<int> relatedIds)
 {
@@ -324,6 +362,19 @@ void SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}Repository::restore(const SC
         }
         {%- endfor %}
     }
+    {%- endif %}
+
+    {%- if s.entities[e].backward_relationships %}
+
+    // Tell the rows that point at the restored ones, their owner included: the restore gave
+    // them back to their lists, and what is cached of those rows is stale
+    {%- for rid, r in s.entities[e].backward_relationships %}
+    if (const auto leftIds = SCDatabase::SnapshotUtil::extractLeftIds(snap.tableData.backwardJunctions.at({{ loop.index0 }})); !leftIds.isEmpty())
+    {
+        auto repo = RepositoryFactory::create{{ s.entities[r.inner.left_entity].pascal_name }}Repository(m_dbSubContext, m_eventRegistry, m_signalBuffer);
+        repo->announceRelationshipChanged({{ s.entities[r.inner.left_entity].pascal_name }}::{{ s.entities[r.inner.left_entity].pascal_name }}RelationshipField::{{ r.field_pascal_name }}, leftIds);
+    }
+    {%- endfor %}
     {%- endif %}
 }
 

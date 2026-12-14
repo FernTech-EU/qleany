@@ -24,7 +24,7 @@ use crate::{
     direct_access::repository_factory,
     entities::{{ s.entities[e].pascal_name }},
     event::{DirectAccessEntity, EntityEvent, Event, EventBuffer, Origin},
-{%- if has_relationship_field %}
+{%- if has_relationship_field or non_owner_backward %}
     event::relationship_update_data,
 {%- endif %}
     snapshot::EntityTreeSnapshot,
@@ -361,8 +361,10 @@ impl<'a> {{ s.entities[e].pascal_name }}Repository<'a> {
         {%- endif %}
 
         // remove entity
+        let referrers = self.referrers_of(std::slice::from_ref(id))?;
         self.table.remove(id)?;
         event_buffer.push(Event { origin: Origin::DirectAccess(DirectAccessEntity::{{ s.entities[e].pascal_name }}(EntityEvent::Removed)), ids: vec![*id], data: None });
+        self.announce_referrers(event_buffer, referrers)?;
 
         {%- if s.entities[e].owner %}
         // Update each affected owner's relationship to exclude removed ID (emits Updated event)
@@ -436,8 +438,10 @@ impl<'a> {{ s.entities[e].pascal_name }}Repository<'a> {
         }
         {%- endif %}
 
+        let referrers = self.referrers_of(ids)?;
         self.table.remove_multi(ids)?;
         event_buffer.push(Event { origin: Origin::DirectAccess(DirectAccessEntity::{{ s.entities[e].pascal_name }}(EntityEvent::Removed)), ids: ids.into(), data: None });
+        self.announce_referrers(event_buffer, referrers)?;
 
         {%- if s.entities[e].owner %}
         // Update each affected owner's relationship to exclude removed IDs (emits Updated event)
@@ -452,6 +456,63 @@ impl<'a> {{ s.entities[e].pascal_name }}Repository<'a> {
         }
         {%- endif %}
 
+        Ok(())
+    }
+
+    /// The rows of other entities that point at `ids`, per relationship, to
+    /// be read before `ids` are removed: the removal takes `ids` out of their
+    /// lists. The owner's list is left out, [`remove`](Self::remove) writes
+    /// and announces it itself; so is a row that is one of `ids`.
+    fn referrers_of(&self, {% if non_owner_backward %}ids{% else %}_ids{% endif %}: &[EntityId]) -> Result<Vec<Vec<EntityId>>, RepositoryError> {
+        {%- if non_owner_backward %}
+        let mut referrers = Vec::new();
+        {%- for rid, r in s.entities[e].backward_relationships %}
+        {%- if s.entities[e].owner and r.inner.left_entity == s.entities[e].owner and r.field_pascal_name == s.entities[e].owner_relationship_field_pascal_name %}{% else %}
+        {
+            let repo = repository_factory::write::create_{{ s.entities[r.inner.left_entity].snake_name }}_repository(self.transaction)?;
+            let mut left_ids: Vec<EntityId> = repo
+                .get_relationships_from_right_ids(&crate::direct_access::{{ s.entities[r.inner.left_entity].snake_name }}::{{ s.entities[r.inner.left_entity].pascal_name }}RelationshipField::{{ r.field_pascal_name }}, ids)?
+                .into_iter()
+                .map(|(left_id, _)| left_id)
+                {%- if r.inner.left_entity == e %}
+                .filter(|left_id| !ids.contains(left_id))
+                {%- endif %}
+                .collect();
+            left_ids.sort_unstable();
+            referrers.push(left_ids);
+        }
+        {%- endif %}
+        {%- endfor %}
+        Ok(referrers)
+        {%- else %}
+        Ok(Vec::new())
+        {%- endif %}
+    }
+
+    /// Announces the rows [`referrers_of`](Self::referrers_of) found, once
+    /// the removal has changed their lists: one `Updated` of the referring
+    /// entity per relationship, as
+    /// [`update_with_relationships_multi`](Self::update_with_relationships_multi)
+    /// sends for rows of which that relationship changed.
+    fn announce_referrers(&self, {% if non_owner_backward %}event_buffer{% else %}_event_buffer{% endif %}: &mut EventBuffer, referrers: Vec<Vec<EntityId>>) -> Result<(), RepositoryError> {
+        {%- if non_owner_backward %}
+        let mut referrers = referrers.into_iter();
+        {%- for rid, r in s.entities[e].backward_relationships %}
+        {%- if s.entities[e].owner and r.inner.left_entity == s.entities[e].owner and r.field_pascal_name == s.entities[e].owner_relationship_field_pascal_name %}{% else %}
+        if let Some(left_ids) = referrers.next()
+            && !left_ids.is_empty()
+        {
+            let field = crate::direct_access::{{ s.entities[r.inner.left_entity].snake_name }}::{{ s.entities[r.inner.left_entity].pascal_name }}RelationshipField::{{ r.field_pascal_name }};
+            let repo = repository_factory::write::create_{{ s.entities[r.inner.left_entity].snake_name }}_repository(self.transaction)?;
+            let now = repo.get_relationship_many(&left_ids, &field)?;
+            let rows: Vec<Vec<EntityId>> = left_ids.iter().map(|id| now.get(id).cloned().unwrap_or_default()).collect();
+            event_buffer.push(Event { origin: Origin::DirectAccess(DirectAccessEntity::{{ s.entities[r.inner.left_entity].pascal_name }}(EntityEvent::Updated)), ids: left_ids, data: Some(relationship_update_data(&field, &rows)) });
+        }
+        {%- endif %}
+        {%- endfor %}
+        {%- else %}
+        drop(referrers);
+        {%- endif %}
         Ok(())
     }
 

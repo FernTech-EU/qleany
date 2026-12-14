@@ -40,6 +40,105 @@ fn set_task(ctx: &mut TestContext, task: u64, field: TaskRelationshipField, ids:
     .unwrap();
 }
 
+/// Removing a category clears the category of the tasks that had it. The
+/// removal and its redo said nothing about those tasks; only the undo did.
+#[test]
+fn test_removing_a_target_announces_the_rows_that_pointed_at_it() {
+    let (mut ctx, s) = setup();
+    let task = helpers::create_task(&mut ctx, s.project_id, "T");
+    let category = helpers::create_category(&mut ctx, s.workspace_id, "C");
+    set_task(&mut ctx, task, TaskRelationshipField::Category, &[category]);
+    drain(&ctx);
+
+    category_controller::remove(&ctx.db, &ctx.hub, &mut ctx.undo, None, &category).unwrap();
+    assert_eq!(
+        task_updates(&drain(&ctx)),
+        vec![(vec![task], Some("Category:".to_string()))],
+        "the removal"
+    );
+
+    ctx.undo.undo(None).unwrap();
+    assert_eq!(
+        task_updates(&drain(&ctx)),
+        vec![(vec![task], Some(format!("Category:{category}")))],
+        "its undo"
+    );
+
+    ctx.undo.redo(None).unwrap();
+    assert_eq!(
+        task_updates(&drain(&ctx)),
+        vec![(vec![task], Some("Category:".to_string()))],
+        "its redo"
+    );
+}
+
+/// Several rows losing the same target share one event per field: the rows
+/// in `ids`, and in `data` each row's remaining ids in the same order.
+#[test]
+fn test_removing_a_target_announces_its_rows_in_one_event_per_field() {
+    let (mut ctx, s) = setup();
+    let t1 = helpers::create_task(&mut ctx, s.project_id, "T1");
+    let t2 = helpers::create_task(&mut ctx, s.project_id, "T2");
+    let untouched = helpers::create_task(&mut ctx, s.project_id, "T3");
+    let tag = helpers::create_tag(&mut ctx, s.workspace_id, "gone", "#000");
+    let kept = helpers::create_tag(&mut ctx, s.workspace_id, "kept", "#FFF");
+    set_task(&mut ctx, t1, TaskRelationshipField::Tags, &[tag, kept]);
+    set_task(&mut ctx, t2, TaskRelationshipField::Tags, &[tag]);
+    set_task(&mut ctx, untouched, TaskRelationshipField::Tags, &[kept]);
+    project_controller::set_relationship(
+        &ctx.db,
+        &ctx.hub,
+        &mut ctx.undo,
+        None,
+        &ProjectRelationshipDto {
+            id: s.project_id,
+            field: ProjectRelationshipField::Tags,
+            right_ids: vec![kept, tag],
+        },
+    )
+    .unwrap();
+    drain(&ctx);
+
+    tag_controller::remove_multi(&ctx.db, &ctx.hub, &mut ctx.undo, None, &[tag]).unwrap();
+    let events = drain(&ctx);
+    assert_eq!(
+        task_updates(&events),
+        vec![(vec![t1, t2], Some(format!("Tags:{kept};")))]
+    );
+    // The project pointed at it too, through its own field.
+    let project_updates: Vec<_> = events
+        .iter()
+        .filter(|e| {
+            e.origin == Origin::DirectAccess(DirectAccessEntity::Project(EntityEvent::Updated))
+        })
+        .map(|e| (e.ids.clone(), e.data.clone()))
+        .collect();
+    assert_eq!(
+        project_updates,
+        vec![(vec![s.project_id], Some(format!("Tags:{kept}")))]
+    );
+    // The owner's list is announced once, by the owner's own update.
+    let workspace_updates = events
+        .iter()
+        .filter(|e| {
+            e.origin == Origin::DirectAccess(DirectAccessEntity::Workspace(EntityEvent::Updated))
+        })
+        .count();
+    assert_eq!(workspace_updates, 1);
+}
+
+/// A row nothing points at is removed without any referrer event.
+#[test]
+fn test_removing_an_unreferenced_target_announces_no_referrer() {
+    let (mut ctx, s) = setup();
+    let _task = helpers::create_task(&mut ctx, s.project_id, "T");
+    let category = helpers::create_category(&mut ctx, s.workspace_id, "C");
+    drain(&ctx);
+
+    category_controller::remove(&ctx.db, &ctx.hub, &mut ctx.undo, None, &category).unwrap();
+    assert_eq!(task_updates(&drain(&ctx)), vec![]);
+}
+
 /// Four tasks given a tag and one a new title, in one call: one event for the
 /// retitled row and one for the tagged four, where each row and field had its
 /// own event.

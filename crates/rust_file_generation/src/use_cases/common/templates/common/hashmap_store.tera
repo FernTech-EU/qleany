@@ -642,13 +642,30 @@ pub(crate) fn junction_remove(junction: &RwLock<HashMapJunction>, id: &EntityId)
     write_or_recover(junction).remove(id);
 }
 
+/// The rows holding any of `right_ids`, as `(source, targets)`, in no particular order.
+///
+/// An exclusive junction answers from its reverse index, one lookup per id. A shared one has no
+/// index and is walked once, whatever the number of ids.
 pub(crate) fn junction_get_relationships_from_right_ids(
     junction: &RwLock<HashMapJunction>,
     right_ids: &[EntityId],
 ) -> Vec<(EntityId, Vec<EntityId>)> {
     let jn = read_or_recover(junction);
+    if jn.is_exclusive() {
+        let mut sources: Vec<EntityId> = right_ids
+            .iter()
+            .flat_map(|target| jn.sources_of(target))
+            .collect();
+        sources.sort_unstable();
+        sources.dedup();
+        return sources
+            .into_iter()
+            .filter_map(|source| jn.get(&source).map(|targets| (source, targets.clone())))
+            .collect();
+    }
+    let wanted: std::collections::HashSet<EntityId> = right_ids.iter().copied().collect();
     jn.iter()
-        .filter(|(_, rids)| right_ids.iter().any(|eid| rids.contains(eid)))
+        .filter(|(_, rids)| rids.iter().any(|eid| wanted.contains(eid)))
         .map(|(left_id, rids)| (*left_id, rids.clone()))
         .collect()
 }
@@ -1124,6 +1141,24 @@ mod junction_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_rows_holding_some_targets_are_the_same_with_and_without_the_index() {
+        let rows: [(EntityId, Vec<EntityId>); 4] = [(1, vec![10, 11]), (2, vec![12]), (3, vec![]), (4, vec![13])];
+        let mut answers = Vec::new();
+        for junction in [HashMapJunction::exclusive(), HashMapJunction::shared()] {
+            let junction = RwLock::new(junction);
+            for (source, targets) in &rows {
+                junction_set(&junction, *source, targets.clone());
+            }
+            let mut found = junction_get_relationships_from_right_ids(&junction, &[11, 10, 13, 99]);
+            found.sort();
+            answers.push(found);
+            assert!(junction_get_relationships_from_right_ids(&junction, &[]).is_empty());
+        }
+        assert_eq!(answers[0], vec![(1, vec![10, 11]), (4, vec![13])]);
+        assert_eq!(answers[0], answers[1]);
     }
 
     #[test]

@@ -356,12 +356,14 @@ impl<'a> RootRepository<'a> {
         }
 
         // remove entity
+        let referrers = self.referrers_of(std::slice::from_ref(id))?;
         self.table.remove(id)?;
         event_buffer.push(Event {
             origin: Origin::DirectAccess(DirectAccessEntity::Root(EntityEvent::Removed)),
             ids: vec![*id],
             data: None,
         });
+        self.announce_referrers(event_buffer, referrers)?;
 
         Ok(())
     }
@@ -394,13 +396,37 @@ impl<'a> RootRepository<'a> {
         repository_factory::write::create_system_repository(self.transaction)?
             .remove_multi(event_buffer, &system_ids)?;
 
+        let referrers = self.referrers_of(ids)?;
         self.table.remove_multi(ids)?;
         event_buffer.push(Event {
             origin: Origin::DirectAccess(DirectAccessEntity::Root(EntityEvent::Removed)),
             ids: ids.into(),
             data: None,
         });
+        self.announce_referrers(event_buffer, referrers)?;
 
+        Ok(())
+    }
+
+    /// The rows of other entities that point at `ids`, per relationship, to
+    /// be read before `ids` are removed: the removal takes `ids` out of their
+    /// lists. The owner's list is left out, [`remove`](Self::remove) writes
+    /// and announces it itself; so is a row that is one of `ids`.
+    fn referrers_of(&self, _ids: &[EntityId]) -> Result<Vec<Vec<EntityId>>, RepositoryError> {
+        Ok(Vec::new())
+    }
+
+    /// Announces the rows [`referrers_of`](Self::referrers_of) found, once
+    /// the removal has changed their lists: one `Updated` of the referring
+    /// entity per relationship, as
+    /// [`update_with_relationships_multi`](Self::update_with_relationships_multi)
+    /// sends for rows of which that relationship changed.
+    fn announce_referrers(
+        &self,
+        _event_buffer: &mut EventBuffer,
+        referrers: Vec<Vec<EntityId>>,
+    ) -> Result<(), RepositoryError> {
+        drop(referrers);
         Ok(())
     }
     pub fn get_relationship(

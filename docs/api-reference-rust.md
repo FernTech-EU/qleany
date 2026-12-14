@@ -193,6 +193,10 @@ pub fn remove(
 
 Deletes a single entity. Strong (owned) children are cascade-deleted.
 
+Every other entity that pointed at a removed one loses it from its relationship, and is told: next to the `CarRemoved` and the owner's `Updated`, each relationship that held a removed entity gets one `Updated` of the referring entity, with the referring rows in `ids` and what each has left in `data`, in the form `update_with_relationships_multi` uses. The redo of a removal sends the same events, and its undo an `Updated` per referring row with the ids it has again.
+
+Undoing a removal puts the entity back where it was: in its owner's list, and in the relationships that pointed at it. A to-one field (`one_to_one`, `many_to_one`) holds one id, so a referrer that was given another target since the removal keeps it. For the same reason an entity that comes back does not take a `one_to_one` or `one_to_many` target that another entity holds now. When the place of a strong `one_to_one` child is taken by another child, the undo fails with a `ConstraintViolation`, changes nothing, and stays on the stack: it works once the place is free.
+
 #### remove_multi
 
 ```rust

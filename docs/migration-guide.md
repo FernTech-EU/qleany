@@ -17,6 +17,33 @@ A manifest saved at v7 is rejected by Qleany 2.1.0 and older with *"Manifest
 schema version 7 is newer than supported version 6"*. Keep a v6 copy if an
 older generator still has to read it.
 
+### Fixed: removing an entity said nothing about the entities that pointed at it
+
+Rust and C++/Qt. Removing an entity takes it out of every relationship that
+pointed at it. Only the owner's list was announced. A task whose category was
+removed changed, and no event said so, on the removal or on its redo; in Rust
+the undo did announce the task.
+
+- Rust: `remove` and `remove_multi` now send, for each relationship that held a
+  removed entity, one `Updated` of the referring entity: the referring rows in
+  `ids`, and what each has left in `data`
+  ([the form below](#changed-a-multi-row-update-sends-one-event-per-changed-relationship)).
+  Regenerate `common/src/direct_access/*/*_repository.rs`,
+  `common/src/database/hashmap_store.rs` and `common/src/event.rs`.
+- C++/Qt: the referring entity's events emit `relationshipChanged` for each such
+  row and one `updated` for all, on the removal, its undo and its redo. The
+  table cache also kept serving those rows as they were before the removal or
+  the undo, for as long as its entries lived: a task read once still showed the
+  removed category, and after the undo did not show it again. Both are dropped
+  now. Regenerate `common/direct_access/*/*_repository.{h,cpp}` and
+  `*_table.{h,cpp}`. `I<Entity>Table` gains two pure virtual methods,
+  `invalidateCache` and `getReferrerIds`: a hand-written table has to implement
+  them.
+
+A listener that refreshes on these events runs once more per removal. One that
+took every `Updated` of an entity for a change the user made to it now also
+gets the ones a removal elsewhere causes; in Rust `data` tells them apart.
+
 ### Fixed: a group kept the name of a level cancelled around the one that gave it
 
 Rust. `begin_composite`, `begin_composite`, `begin_composite_labeled(x)`, a

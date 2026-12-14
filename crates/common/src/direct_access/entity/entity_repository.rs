@@ -429,12 +429,14 @@ impl<'a> EntityRepository<'a> {
         }
 
         // remove entity
+        let referrers = self.referrers_of(std::slice::from_ref(id))?;
         self.table.remove(id)?;
         event_buffer.push(Event {
             origin: Origin::DirectAccess(DirectAccessEntity::Entity(EntityEvent::Removed)),
             ids: vec![*id],
             data: None,
         });
+        self.announce_referrers(event_buffer, referrers)?;
         // Update each affected owner's relationship to exclude removed ID (emits Updated event)
         for owner_id in &affected_owner_ids {
             if let Some(rel_ids) = owner_rel_before.get(owner_id) {
@@ -499,12 +501,14 @@ impl<'a> EntityRepository<'a> {
             owner_rel_before.insert(*owner_id, self.get_relationships_from_owner(owner_id)?);
         }
 
+        let referrers = self.referrers_of(ids)?;
         self.table.remove_multi(ids)?;
         event_buffer.push(Event {
             origin: Origin::DirectAccess(DirectAccessEntity::Entity(EntityEvent::Removed)),
             ids: ids.into(),
             data: None,
         });
+        self.announce_referrers(event_buffer, referrers)?;
         // Update each affected owner's relationship to exclude removed IDs (emits Updated event)
         {
             let removed_set: std::collections::HashSet<EntityId> = ids.iter().copied().collect();
@@ -520,6 +524,210 @@ impl<'a> EntityRepository<'a> {
             }
         }
 
+        Ok(())
+    }
+
+    /// The rows of other entities that point at `ids`, per relationship, to
+    /// be read before `ids` are removed: the removal takes `ids` out of their
+    /// lists. The owner's list is left out, [`remove`](Self::remove) writes
+    /// and announces it itself; so is a row that is one of `ids`.
+    fn referrers_of(&self, ids: &[EntityId]) -> Result<Vec<Vec<EntityId>>, RepositoryError> {
+        let mut referrers = Vec::new();
+        {
+            let repo = repository_factory::write::create_use_case_repository(self.transaction)?;
+            let mut left_ids: Vec<EntityId> = repo
+                .get_relationships_from_right_ids(
+                    &crate::direct_access::use_case::UseCaseRelationshipField::Entities,
+                    ids,
+                )?
+                .into_iter()
+                .map(|(left_id, _)| left_id)
+                .collect();
+            left_ids.sort_unstable();
+            referrers.push(left_ids);
+        }
+        {
+            let repo = repository_factory::write::create_field_repository(self.transaction)?;
+            let mut left_ids: Vec<EntityId> = repo
+                .get_relationships_from_right_ids(
+                    &crate::direct_access::field::FieldRelationshipField::Entity,
+                    ids,
+                )?
+                .into_iter()
+                .map(|(left_id, _)| left_id)
+                .collect();
+            left_ids.sort_unstable();
+            referrers.push(left_ids);
+        }
+        {
+            let repo = repository_factory::write::create_file_repository(self.transaction)?;
+            let mut left_ids: Vec<EntityId> = repo
+                .get_relationships_from_right_ids(
+                    &crate::direct_access::file::FileRelationshipField::Entity,
+                    ids,
+                )?
+                .into_iter()
+                .map(|(left_id, _)| left_id)
+                .collect();
+            left_ids.sort_unstable();
+            referrers.push(left_ids);
+        }
+        {
+            let repo = repository_factory::write::create_entity_repository(self.transaction)?;
+            let mut left_ids: Vec<EntityId> = repo
+                .get_relationships_from_right_ids(
+                    &crate::direct_access::entity::EntityRelationshipField::InheritsFrom,
+                    ids,
+                )?
+                .into_iter()
+                .map(|(left_id, _)| left_id)
+                .filter(|left_id| !ids.contains(left_id))
+                .collect();
+            left_ids.sort_unstable();
+            referrers.push(left_ids);
+        }
+        {
+            let repo = repository_factory::write::create_relationship_repository(self.transaction)?;
+            let mut left_ids: Vec<EntityId> = repo
+                .get_relationships_from_right_ids(
+                    &crate::direct_access::relationship::RelationshipRelationshipField::LeftEntity,
+                    ids,
+                )?
+                .into_iter()
+                .map(|(left_id, _)| left_id)
+                .collect();
+            left_ids.sort_unstable();
+            referrers.push(left_ids);
+        }
+        {
+            let repo = repository_factory::write::create_relationship_repository(self.transaction)?;
+            let mut left_ids: Vec<EntityId> = repo
+                .get_relationships_from_right_ids(
+                    &crate::direct_access::relationship::RelationshipRelationshipField::RightEntity,
+                    ids,
+                )?
+                .into_iter()
+                .map(|(left_id, _)| left_id)
+                .collect();
+            left_ids.sort_unstable();
+            referrers.push(left_ids);
+        }
+        Ok(referrers)
+    }
+
+    /// Announces the rows [`referrers_of`](Self::referrers_of) found, once
+    /// the removal has changed their lists: one `Updated` of the referring
+    /// entity per relationship, as
+    /// [`update_with_relationships_multi`](Self::update_with_relationships_multi)
+    /// sends for rows of which that relationship changed.
+    fn announce_referrers(
+        &self,
+        event_buffer: &mut EventBuffer,
+        referrers: Vec<Vec<EntityId>>,
+    ) -> Result<(), RepositoryError> {
+        let mut referrers = referrers.into_iter();
+        if let Some(left_ids) = referrers.next()
+            && !left_ids.is_empty()
+        {
+            let field = crate::direct_access::use_case::UseCaseRelationshipField::Entities;
+            let repo = repository_factory::write::create_use_case_repository(self.transaction)?;
+            let now = repo.get_relationship_many(&left_ids, &field)?;
+            let rows: Vec<Vec<EntityId>> = left_ids
+                .iter()
+                .map(|id| now.get(id).cloned().unwrap_or_default())
+                .collect();
+            event_buffer.push(Event {
+                origin: Origin::DirectAccess(DirectAccessEntity::UseCase(EntityEvent::Updated)),
+                ids: left_ids,
+                data: Some(relationship_update_data(&field, &rows)),
+            });
+        }
+        if let Some(left_ids) = referrers.next()
+            && !left_ids.is_empty()
+        {
+            let field = crate::direct_access::field::FieldRelationshipField::Entity;
+            let repo = repository_factory::write::create_field_repository(self.transaction)?;
+            let now = repo.get_relationship_many(&left_ids, &field)?;
+            let rows: Vec<Vec<EntityId>> = left_ids
+                .iter()
+                .map(|id| now.get(id).cloned().unwrap_or_default())
+                .collect();
+            event_buffer.push(Event {
+                origin: Origin::DirectAccess(DirectAccessEntity::Field(EntityEvent::Updated)),
+                ids: left_ids,
+                data: Some(relationship_update_data(&field, &rows)),
+            });
+        }
+        if let Some(left_ids) = referrers.next()
+            && !left_ids.is_empty()
+        {
+            let field = crate::direct_access::file::FileRelationshipField::Entity;
+            let repo = repository_factory::write::create_file_repository(self.transaction)?;
+            let now = repo.get_relationship_many(&left_ids, &field)?;
+            let rows: Vec<Vec<EntityId>> = left_ids
+                .iter()
+                .map(|id| now.get(id).cloned().unwrap_or_default())
+                .collect();
+            event_buffer.push(Event {
+                origin: Origin::DirectAccess(DirectAccessEntity::File(EntityEvent::Updated)),
+                ids: left_ids,
+                data: Some(relationship_update_data(&field, &rows)),
+            });
+        }
+        if let Some(left_ids) = referrers.next()
+            && !left_ids.is_empty()
+        {
+            let field = crate::direct_access::entity::EntityRelationshipField::InheritsFrom;
+            let repo = repository_factory::write::create_entity_repository(self.transaction)?;
+            let now = repo.get_relationship_many(&left_ids, &field)?;
+            let rows: Vec<Vec<EntityId>> = left_ids
+                .iter()
+                .map(|id| now.get(id).cloned().unwrap_or_default())
+                .collect();
+            event_buffer.push(Event {
+                origin: Origin::DirectAccess(DirectAccessEntity::Entity(EntityEvent::Updated)),
+                ids: left_ids,
+                data: Some(relationship_update_data(&field, &rows)),
+            });
+        }
+        if let Some(left_ids) = referrers.next()
+            && !left_ids.is_empty()
+        {
+            let field =
+                crate::direct_access::relationship::RelationshipRelationshipField::LeftEntity;
+            let repo = repository_factory::write::create_relationship_repository(self.transaction)?;
+            let now = repo.get_relationship_many(&left_ids, &field)?;
+            let rows: Vec<Vec<EntityId>> = left_ids
+                .iter()
+                .map(|id| now.get(id).cloned().unwrap_or_default())
+                .collect();
+            event_buffer.push(Event {
+                origin: Origin::DirectAccess(DirectAccessEntity::Relationship(
+                    EntityEvent::Updated,
+                )),
+                ids: left_ids,
+                data: Some(relationship_update_data(&field, &rows)),
+            });
+        }
+        if let Some(left_ids) = referrers.next()
+            && !left_ids.is_empty()
+        {
+            let field =
+                crate::direct_access::relationship::RelationshipRelationshipField::RightEntity;
+            let repo = repository_factory::write::create_relationship_repository(self.transaction)?;
+            let now = repo.get_relationship_many(&left_ids, &field)?;
+            let rows: Vec<Vec<EntityId>> = left_ids
+                .iter()
+                .map(|id| now.get(id).cloned().unwrap_or_default())
+                .collect();
+            event_buffer.push(Event {
+                origin: Origin::DirectAccess(DirectAccessEntity::Relationship(
+                    EntityEvent::Updated,
+                )),
+                ids: left_ids,
+                data: Some(relationship_update_data(&field, &rows)),
+            });
+        }
         Ok(())
     }
     pub fn get_relationship(

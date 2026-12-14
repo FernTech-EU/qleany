@@ -404,12 +404,14 @@ impl<'a> FieldRepository<'a> {
         }
 
         // remove entity
+        let referrers = self.referrers_of(std::slice::from_ref(id))?;
         self.table.remove(id)?;
         event_buffer.push(Event {
             origin: Origin::DirectAccess(DirectAccessEntity::Field(EntityEvent::Removed)),
             ids: vec![*id],
             data: None,
         });
+        self.announce_referrers(event_buffer, referrers)?;
         // Update each affected owner's relationship to exclude removed ID (emits Updated event)
         for owner_id in &affected_owner_ids {
             if let Some(rel_ids) = owner_rel_before.get(owner_id) {
@@ -452,12 +454,14 @@ impl<'a> FieldRepository<'a> {
             owner_rel_before.insert(*owner_id, self.get_relationships_from_owner(owner_id)?);
         }
 
+        let referrers = self.referrers_of(ids)?;
         self.table.remove_multi(ids)?;
         event_buffer.push(Event {
             origin: Origin::DirectAccess(DirectAccessEntity::Field(EntityEvent::Removed)),
             ids: ids.into(),
             data: None,
         });
+        self.announce_referrers(event_buffer, referrers)?;
         // Update each affected owner's relationship to exclude removed IDs (emits Updated event)
         {
             let removed_set: std::collections::HashSet<EntityId> = ids.iter().copied().collect();
@@ -473,6 +477,58 @@ impl<'a> FieldRepository<'a> {
             }
         }
 
+        Ok(())
+    }
+
+    /// The rows of other entities that point at `ids`, per relationship, to
+    /// be read before `ids` are removed: the removal takes `ids` out of their
+    /// lists. The owner's list is left out, [`remove`](Self::remove) writes
+    /// and announces it itself; so is a row that is one of `ids`.
+    fn referrers_of(&self, ids: &[EntityId]) -> Result<Vec<Vec<EntityId>>, RepositoryError> {
+        let mut referrers = Vec::new();
+        {
+            let repo = repository_factory::write::create_file_repository(self.transaction)?;
+            let mut left_ids: Vec<EntityId> = repo
+                .get_relationships_from_right_ids(
+                    &crate::direct_access::file::FileRelationshipField::Field,
+                    ids,
+                )?
+                .into_iter()
+                .map(|(left_id, _)| left_id)
+                .collect();
+            left_ids.sort_unstable();
+            referrers.push(left_ids);
+        }
+        Ok(referrers)
+    }
+
+    /// Announces the rows [`referrers_of`](Self::referrers_of) found, once
+    /// the removal has changed their lists: one `Updated` of the referring
+    /// entity per relationship, as
+    /// [`update_with_relationships_multi`](Self::update_with_relationships_multi)
+    /// sends for rows of which that relationship changed.
+    fn announce_referrers(
+        &self,
+        event_buffer: &mut EventBuffer,
+        referrers: Vec<Vec<EntityId>>,
+    ) -> Result<(), RepositoryError> {
+        let mut referrers = referrers.into_iter();
+        if let Some(left_ids) = referrers.next()
+            && !left_ids.is_empty()
+        {
+            let field = crate::direct_access::file::FileRelationshipField::Field;
+            let repo = repository_factory::write::create_file_repository(self.transaction)?;
+            let now = repo.get_relationship_many(&left_ids, &field)?;
+            let rows: Vec<Vec<EntityId>> = left_ids
+                .iter()
+                .map(|id| now.get(id).cloned().unwrap_or_default())
+                .collect();
+            event_buffer.push(Event {
+                origin: Origin::DirectAccess(DirectAccessEntity::File(EntityEvent::Updated)),
+                ids: left_ids,
+                data: Some(relationship_update_data(&field, &rows)),
+            });
+        }
         Ok(())
     }
     pub fn get_relationship(

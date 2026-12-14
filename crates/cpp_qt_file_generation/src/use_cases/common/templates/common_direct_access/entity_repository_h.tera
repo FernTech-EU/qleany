@@ -51,6 +51,13 @@ class I{{ ent.pascal_name }}Table
     virtual Database::TableLevelSnapshot snapshotRows(const QList<int> &ids) = 0;
     virtual void restoreRows(const Database::TableLevelSnapshot &snap) = 0;
 
+    // Drop what is cached of these rows: something outside this table changed their relationships
+    virtual void invalidateCache(const QList<int> &ids) = 0;
+
+    // Reverse lookup: the rows of other entities that point at the given ids, one list per
+    // backward relationship in declaration order, the owner's relationship left out
+    [[nodiscard]] virtual QList<QList<int>> getReferrerIds(const QList<int> &ids) const = 0;
+
     {%- if ent.owner %}
     // Reverse lookup: find owner IDs that reference the given child IDs via the owner junction
     [[nodiscard]] virtual QList<int> getOwnerIds(const QList<int> &childIds) const = 0;
@@ -83,6 +90,11 @@ class {{ ent.pascal_name }}Repository : public I{{ ent.pascal_name }}Repository
     void restore(const Database::EntityTreeSnapshot &snap) override;
 
 {%- if ent.forward_relationships %}
+
+    // Announce rows whose relationship was changed from outside this repository, by the removal
+    // or the restore of the rows it points at: drops what is cached of them, then emits
+    // relationshipChanged for each with the ids it holds now, and one updated for all.
+    void announceRelationshipChanged({{ ent.pascal_name }}RelationshipField relationship, const QList<int> &{{ ent.camel_name }}Ids);
 
     // Relationships
     void setRelationshipIds(int {{ ent.camel_name }}Id, {{ ent.pascal_name }}RelationshipField relationship, QList<int> relatedId) override;
