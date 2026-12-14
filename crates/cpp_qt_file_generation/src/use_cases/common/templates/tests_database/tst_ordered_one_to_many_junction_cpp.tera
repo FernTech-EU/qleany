@@ -9,6 +9,7 @@
 #include <QSqlQuery>
 #include <QString>
 #include <QTest>
+#include <stdexcept>
 #include <QThread>
 #include <memory>
 
@@ -487,17 +488,21 @@ void TestOrderedOneToManyJunction::testMoveRightIds()
     QCOMPARE(JUNCTIONOPS::OrderedOneToMany::getRightIds(m_db, 1, m_junctionTableName), QList<int>({40, 10, 20, 30}));
 }
 
-// A move reorders the list: an id the list does not hold is not added to it,
-// and an id named twice is placed once.
+// A move reorders the list: an id the list does not hold, or an id named twice, is refused, and
+// the list is left as it was. A move never adds an id.
 void TestOrderedOneToManyJunction::testMoveRightIdsMovesOnlyWhatTheListHolds()
 {
     JUNCTIONOPS::OrderedOneToMany::upsertRightIds(m_db, 1, m_junctionTableName, {10, 20, 30});
 
-    QCOMPARE(JUNCTIONOPS::OrderedOneToMany::moveRightIds(m_db, 1, m_junctionTableName, {99, 30, 30}, 0),
+    QVERIFY_THROWS_EXCEPTION(std::invalid_argument,
+                             JUNCTIONOPS::OrderedOneToMany::moveRightIds(m_db, 1, m_junctionTableName, {99, 30}, 0));
+    QVERIFY_THROWS_EXCEPTION(std::invalid_argument,
+                             JUNCTIONOPS::OrderedOneToMany::moveRightIds(m_db, 1, m_junctionTableName, {30, 30}, 0));
+    QVERIFY_THROWS_EXCEPTION(std::invalid_argument,
+                             JUNCTIONOPS::OrderedOneToMany::moveRightIds(m_db, 1, m_junctionTableName, {99}, 0));
+    QCOMPARE(JUNCTIONOPS::OrderedOneToMany::getRightIds(m_db, 1, m_junctionTableName), QList<int>({10, 20, 30}));
+    QCOMPARE(JUNCTIONOPS::OrderedOneToMany::moveRightIds(m_db, 1, m_junctionTableName, {30}, 0),
              QList<int>({30, 10, 20}));
-    QCOMPARE(JUNCTIONOPS::OrderedOneToMany::moveRightIds(m_db, 1, m_junctionTableName, {99}, 0),
-             QList<int>({30, 10, 20}));
-    QCOMPARE(JUNCTIONOPS::OrderedOneToMany::getRightIds(m_db, 1, m_junctionTableName), QList<int>({30, 10, 20}));
 }
 
 void TestOrderedOneToManyJunction::testCacheInvalidation()

@@ -5,6 +5,7 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QSqlDriver>
+#include <stdexcept>
 
 namespace {{ s.global.application_pascal_name }}::Common::Database::JunctionTableOps
 {
@@ -413,8 +414,18 @@ QList<int> OrderedOneToMany::moveRightIds(QSqlDatabase &db, int leftId, const QS
     // Get current ordered list
     auto currentIds = getRightIdsMany(db, {leftId}, junctionTableName).value(leftId);
 
+    // A move reorders the list: every id it names must be in it, once. Otherwise it is refused
+    // and nothing is written, as in the Rust store.
+    const QSet<int> currentSet(currentIds.begin(), currentIds.end());
+    QSet<int> moveSet;
+    for (int id : idsToMove)
+    {
+        if (!currentSet.contains(id) || moveSet.contains(id))
+            throw std::invalid_argument("move requires distinct existing relationship members");
+        moveSet.insert(id);
+    }
+
     // Remove the IDs to move from their current positions
-    QSet<int> moveSet(idsToMove.begin(), idsToMove.end());
     QList<int> remaining;
     remaining.reserve(currentIds.size());
     for (int id : currentIds)
@@ -427,15 +438,10 @@ QList<int> OrderedOneToMany::moveRightIds(QSqlDatabase &db, int leftId, const QS
     if (newIndex < 0 || newIndex > remaining.size())
         newIndex = remaining.size();
 
-    // Insert at new position the ids the list holds: a move reorders, it adds nothing
-    const QSet<int> currentSet(currentIds.begin(), currentIds.end());
-    QSet<int> placed;
+    // Insert at new position
     int offset = 0;
     for (int id : idsToMove)
     {
-        if (!currentSet.contains(id) || placed.contains(id))
-            continue;
-        placed.insert(id);
         remaining.insert(newIndex + offset, id);
         ++offset;
     }

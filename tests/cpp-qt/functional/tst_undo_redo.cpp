@@ -132,6 +132,9 @@ class TestUndoRedo : public QObject
     void testUndoUpdateWithRelationshipsFailsWhileOldTargetIsGone();
     void testRedoUpdateWithRelationshipsFailsWhileTargetIsGone();
 
+    // A move of ids the list does not hold
+    void testMoveRequiresDistinctMembersOfTheList();
+
   private:
     // Scaffold: Root → Workspace → Project (ready for tasks/tags)
     struct Scaffold
@@ -1874,6 +1877,43 @@ void TestUndoRedo::testRedoUpdateWithRelationshipsFailsWhileTargetIsGone()
         QVERIFY(m_manager->canRedo(0));
         QVERIFY(!m_manager->canUndo(0));
     }
+}
+
+// ---------------------------------------------------------------------------
+// A move of ids the list does not hold
+// ---------------------------------------------------------------------------
+
+// A move of an id the list does not hold, or of one id twice, is refused and writes nothing, as
+// in Rust (moves_require_ordered_relationships_and_distinct_existing_members). It used to skip
+// such ids and move the others.
+void TestUndoRedo::testMoveRequiresDistinctMembersOfTheList()
+{
+    using ProjectEvents = FullCppQtApp::Common::DirectAccess::Project::ProjectEvents;
+    auto s = createScaffold();
+    int first = createTask(s.projectId, u"First"_s);
+    int second = createTask(s.projectId, u"Second"_s);
+    int other = createProject(s.workspaceId, u"Other"_s);
+    int foreign = createTask(other, u"Foreign"_s);
+    m_manager->clearAllStacks();
+    QTest::qWait(50);
+    auto projectEvents = m_eventRegistry->projectEvents();
+    QSignalSpy changed(projectEvents.data(), &ProjectEvents::relationshipChanged);
+
+    for (const QList<int> &ids : {QList<int>{Missing}, QList<int>{foreign}, QList<int>{second, second},
+                                  QList<int>{Missing, second}})
+    {
+        QVERIFY(QCoro::waitFor(
+                    m_projCtrl->moveRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Tasks, ids, 0))
+                    .isEmpty());
+        QCOMPARE(projectTasks(s.projectId), QList<int>({first, second}));
+        QVERIFY(!m_manager->canUndo(0));
+    }
+    QTest::qWait(50);
+    QCOMPARE(changed.count(), 0);
+
+    QCOMPARE(QCoro::waitFor(
+                 m_projCtrl->moveRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Tasks, {second}, 0)),
+             QList<int>({second, first}));
 }
 
 QTEST_MAIN(TestUndoRedo)

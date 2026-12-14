@@ -267,10 +267,9 @@ Regenerate `common/src/direct_access/*/*_table.rs` and
 ### Changed: a move that changes nothing is not a change
 
 Rust and C++/Qt. `move_relationship` (`moveRelationshipIds`) of an item to the
-place it has, or of ids the list does not hold, sent an `Updated`
-(`relationshipChanged` and `updated`) with the unchanged list, as did the redo
-of a move already in place; in C++/Qt it also set `updatedAt`. It now sends
-nothing and writes nothing. In Rust it leaves no entry on the undo stack
+place it has sent an `Updated` (`relationshipChanged` and `updated`) with the
+unchanged list, as did the redo of a move already in place; in C++/Qt it also
+set `updatedAt`. It now sends nothing and writes nothing. In Rust it leaves no entry on the undo stack
 either (`MoveRelationshipUseCase::moved()` tells the controller). In C++/Qt
 the entry is still recorded, because the command is given to the undo system
 before it runs: undoing it does nothing. Regenerate
@@ -343,11 +342,25 @@ the move had left 3, 9, 1, 2. It gives 3, 9, 1, 2 now. One consequence is
 deliberate: when another stack reorders the moved items between the undo and
 the redo, the redo puts them back in the order the undo found, as the undo puts
 them back in the order the move found whatever was done between the move and
-the undo. In C++/Qt
-`OrderedOneToMany::moveRightIds` also ignores an id the list does not hold.
-Regenerate `common/src/direct_access/use_cases/move_relationship.rs` (Rust), or
+the undo. Regenerate `common/src/direct_access/use_cases/move_relationship.rs` (Rust), or
 `common/direct_access/use_case_helpers/move_relationship_ids_uc.h` and
 `common/database/junction_table_ops/ordered_one_to_many.cpp` (C++/Qt).
+
+### Changed (C++/Qt): a move of an id the list does not hold is refused
+
+C++/Qt. `moveRelationshipIds` of an id its ordered list does not hold, or of
+one id twice, inserted the missing id into the list (2.1.0), then, in a first
+version of the fixes above, skipped it and moved the others. It is now refused,
+as Rust has refused it since 2.0.0 and as the manifest reference states
+(*"`move_relationship` requires distinct IDs already in that ordered
+relationship"*): `OrderedOneToMany::moveRightIds` throws
+`std::invalid_argument("move requires distinct existing relationship
+members")`, the command fails, nothing is written, nothing is announced and no
+entry is left on the stack. A caller that moved a selection holding ids since
+removed should filter it against `getRelationshipIds` first, or attach and
+detach with `setRelationshipIds`. The undo and the redo of a move never ask
+for an id the list no longer holds: they reorder the items still there (see
+above). Regenerate `common/database/junction_table_ops/ordered_one_to_many.cpp`.
 
 ### Changed: a multi-row update sends one event per changed relationship
 

@@ -208,7 +208,7 @@ QCoro::Task<QList<int>> moveRelationshipIds(
 );
 ```
 
-Moves specific related IDs to a new position within an ordered relationship. Returns the reordered list of IDs. Supports undo/redo. An ID the relationship does not hold is ignored: a move adds nothing.
+Moves specific related IDs to a new position within an ordered relationship. Returns the reordered list of IDs. Supports undo/redo. Every moved ID must already belong to this source and occur only once in the request; otherwise the command fails without writing anything, as in Rust. Use `setRelationshipIds` to attach or detach targets.
 
 The undo and the redo of a move reorder the list as they find it, and only the items the move found in it, among the places those items fill. The undo puts them back in the order the move found them; the redo puts them back in the order the undo found them, which is the order the move produced unless they were reordered since. A target attached since, on another stack, stays in the list at its place, and one detached since is not brought back. An undo followed at once by a redo, or a redo followed at once by an undo, gives back the list it started from.
 
