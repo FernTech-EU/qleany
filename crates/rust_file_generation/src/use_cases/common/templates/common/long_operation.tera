@@ -167,9 +167,9 @@ pub enum OperationError {
     /// No operation of this id was ever started.
     #[error("unknown operation: {0}")]
     NotFound(String),
-    /// The operation ended, and how it ended has been forgotten since: more
-    /// than [`LongOperationManager::finished_retention`] operations finished
-    /// after it.
+    /// The operation ended, and how it ended has been forgotten since: as
+    /// many operations as [`LongOperationManager::finished_retention`], or
+    /// more, finished after it.
     #[error("forgotten operation: {0}")]
     Forgotten(String),
 }
@@ -292,10 +292,14 @@ pub fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// re-checking it on a timer. A worker marks its id finished here as the very
 /// last thing it does — after the result is stored, the event emitted, and the
 /// final status set — so a waiter woken by it is guaranteed to observe all
-/// three. In particular, `is_finished(id) == true` implies
-/// [`LongOperationManager::get_operation_result`] already has the result (for a
-/// `Completed` operation), which is what makes an event-free blocking wait
-/// correct.
+/// three. In particular, `is_finished(id) == true` implies that the result of
+/// a `Completed` operation was stored before the signal, which is what makes
+/// an event-free blocking wait correct. The result may have been forgotten
+/// since: once [`LongOperationManager::finished_retention`] operations have
+/// finished after this one, `is_finished` stays true and the result is gone.
+/// [`LongOperationManager::get_operation_outcome`] tells which;
+/// [`LongOperationManager::get_operation_result`] answers `None` in both
+/// cases, as for an operation that failed or was cancelled.
 ///
 /// Obtain one via [`LongOperationManager::completion_signal`] and block on it
 /// **after** releasing any lock guarding the manager — see that method.
@@ -734,7 +738,7 @@ impl LongOperationManager {
     /// listener handles an end. An operation is never forgotten by the end
     /// that recorded it, and its final event is sent before the next end can
     /// be recorded; but events are queued, and a listener that handles one
-    /// after more than this many other ends reads `Forgotten`. A listener
+    /// after this many other ends, or more, reads `Forgotten`. A listener
     /// that needs the result takes it when it handles the event; a caller
     /// that polls polls within that window.
     pub fn finished_retention(&self) -> usize {
@@ -1010,9 +1014,9 @@ impl LongOperationManager {
     ///   Until it has, a cancel request leaves it running here.
     /// - `Err(OperationError::NotFound(id))`: no operation of this id was
     ///   ever started.
-    /// - `Err(OperationError::Forgotten(id))`: it ended, and more than
-    ///   [`finished_retention`](Self::finished_retention) operations finished
-    ///   after it, so how it ended is no longer known.
+    /// - `Err(OperationError::Forgotten(id))`: it ended, and as many
+    ///   operations as [`finished_retention`](Self::finished_retention), or
+    ///   more, finished after it, so how it ended is no longer known.
     ///
     /// An answer other than "running" is final, until the operation is
     /// forgotten: every later call gives the same one,
@@ -1073,7 +1077,9 @@ impl LongOperationManager {
     /// let completion = ctx.long_operation_manager.lock().completion_signal();
     /// // manager lock released here
     /// completion.wait_for(&op_id, Some(Duration::from_secs(30)));
-    /// let result = ctx.long_operation_manager.lock().get_operation_result(&op_id);
+    /// // How it ended: its result, or that it failed, was cancelled, or has
+    /// // been forgotten. `get_operation_result` answers `None` for all three.
+    /// let outcome = ctx.long_operation_manager.lock().get_operation_outcome(&op_id);
     /// ```
     pub fn completion_signal(&self) -> Arc<OperationCompletion> {
         Arc::clone(&self.completion)
@@ -2053,6 +2059,33 @@ mod tests {
         assert_eq!(lock_or_recover(&manager.results).len(), 1);
     }
 
+    /// Where the bound falls, as the docs word it: with a retention of n, an
+    /// end is still known after n - 1 later ends and forgotten at the n-th.
+    /// A forgotten end still reads finished, and its result is gone.
+    #[test]
+    fn an_end_is_forgotten_once_as_many_others_as_the_retention_follow_it() {
+        for retention in 1..=3 {
+            let manager = LongOperationManager::with_finished_retention(retention);
+            let first = completed(&manager);
+            for later in 1..=retention {
+                assert_eq!(
+                    manager.get_operation_outcome(&first),
+                    Ok(Some("42".to_string())),
+                    "retention {retention}, after {} later ends",
+                    later - 1
+                );
+                completed(&manager);
+            }
+            assert_eq!(
+                manager.get_operation_outcome(&first),
+                Err(OperationError::Forgotten(first.clone())),
+                "retention {retention}, after {retention} later ends"
+            );
+            assert!(manager.completion_signal().is_finished(&first));
+            assert_eq!(manager.get_operation_result(&first), None);
+        }
+    }
+
     /// 0 is taken as 1: the operation that has just ended is always known to
     /// whoever answers its final event.
     #[test]
@@ -2136,8 +2169,8 @@ mod tests {
     }
 
     /// The contract of the bound, at its smallest: events are queued, so a
-    /// listener that handles an end after more than the retention of other
-    /// ends reads `Forgotten`. Here two operations end before anything is
+    /// listener that handles an end after as many other ends as the
+    /// retention reads `Forgotten`. Here two operations end before anything is
     /// read; the first one's `Completed` is in the queue, its result is not.
     #[test]
     fn at_retention_one_a_late_reader_of_the_first_end_reads_forgotten() {

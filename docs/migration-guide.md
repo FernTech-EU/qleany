@@ -402,7 +402,7 @@ The bridge reads the operation's state in one call, `get_operation_outcome()`,
 because the manager forgets a status and its result together and two reads
 could fall on either side of that. An operation the manager has forgotten is
 `OperationNotFound`, as one it never issued: a caller polling long after the
-end, with more than the retention finished since, gets that instead of the
+end, with as many as the retention finished since, gets that instead of the
 answer it would have had. The bridge itself never calls the cleanup.
 
 A long operation with no output DTO made the bridge fail to compile, since

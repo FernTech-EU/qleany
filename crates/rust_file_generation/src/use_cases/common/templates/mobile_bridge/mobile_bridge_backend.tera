@@ -541,8 +541,8 @@ mod tests {
         }
     }
 
-    /// An operation the manager has forgotten (more than its retention of
-    /// finished operations ended after it) is one it does not know.
+    /// An operation the manager has forgotten (as many operations as its
+    /// retention, or more, ended after it) is one it does not know.
     #[test]
     fn a_forgotten_operation_is_not_found() {
         for getter in GETTERS {
