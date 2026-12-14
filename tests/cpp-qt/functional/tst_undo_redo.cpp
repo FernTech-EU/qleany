@@ -165,6 +165,9 @@ class TestUndoRedo : public QObject
     // A float is the same value when its bits are
     void testSingleEntityTellsSignedZerosApartAndNaNsNot();
 
+    // A write that changed nothing leaves the redo branch alone
+    void testWriteThatChangedNothingKeepsTheRedoBranch();
+
   private:
     // Scaffold: Root → Workspace → Project (ready for tasks/tags)
     struct Scaffold
@@ -1659,10 +1662,18 @@ void TestUndoRedo::testSharedOrderedListScenarios()
         else if (op == "move"_L1)
             QCoro::waitFor(m_projCtrl->moveRelationshipIds(s.projectId, Field::Tasks, idsOf(step.value("items"_L1)),
                                                            step.value("to"_L1).toInt()));
+        // As in Rust, an undo or redo with nothing to undo or redo does nothing: a move that
+        // changed nothing leaves no entry
         else if (op == "undo"_L1)
-            doUndo();
+        {
+            if (m_manager->canUndo(0))
+                doUndo();
+        }
         else if (op == "redo"_L1)
-            doRedo();
+        {
+            if (m_manager->canRedo(0))
+                doRedo();
+        }
         else if (op == "other_add"_L1)
         {
             DA::Task::CreateTaskDto dto;
@@ -2199,8 +2210,8 @@ void TestUndoRedo::testSavepointStatementThatFailsThrows()
 
 // A task's tags are set to the tags it has, then another stack adds a tag. The undo of the first
 // write gave the task its old list back, dropping the tag added since. A write of the list a row
-// holds changes nothing to undo: its entry (recorded before it runs) undoes and redoes nothing.
-// The Rust suite checks the same in test_no_op_writes.rs.
+// holds changes nothing to undo: its command is dropped from the stack once it has run, as Rust
+// never pushes it. The Rust suite checks the same in test_no_op_writes.rs.
 void TestUndoRedo::testRelationshipWriteThatChangedNothingHasNothingToUndo()
 {
     using TaskEvents = FullCppQtApp::Common::DirectAccess::Task::TaskEvents;
@@ -2213,17 +2224,15 @@ void TestUndoRedo::testRelationshipWriteThatChangedNothingHasNothingToUndo()
     QSignalSpy changed(m_eventRegistry->taskEvents().data(), &TaskEvents::relationshipChanged);
 
     QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {a}));
+    QTest::qWait(50);
+    // Nothing changed: no entry is left, as in Rust
+    QVERIFY(!m_manager->canUndo(0));
 
     DA::Task::TaskController otherTaskCtrl(this, 1);
     QCoro::waitFor(otherTaskCtrl.setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {a, b}));
     QTest::qWait(50);
     changed.clear();
-    doUndo();
-    QTest::qWait(50);
-    QCOMPARE(QCoro::waitFor(m_taskCtrl->getRelationshipIds(task, DA::Task::TaskRelationshipField::Tags)), QList<int>({a, b}));
-    QCOMPARE(changed.count(), 0);
-    doRedo();
-    QTest::qWait(50);
+    QVERIFY(!m_manager->canUndo(0));
     QCOMPARE(QCoro::waitFor(m_taskCtrl->getRelationshipIds(task, DA::Task::TaskRelationshipField::Tags)), QList<int>({a, b}));
     QCOMPARE(changed.count(), 0);
 }
@@ -2284,6 +2293,32 @@ void TestUndoRedo::testSingleEntityTellsSignedZerosApartAndNaNsNot()
     QCOMPARE(changed.count(), 2);
     single.setWeight(std::numeric_limits<float>::quiet_NaN());
     QCOMPARE(changed.count(), 2);
+}
+
+// A relationship write that changed nothing, made after an undo, discarded the redo branch: its
+// command was pushed (which clears the redo stack) before it ran. Rust never pushes such a command.
+// It is now dropped from the stack once it has run and changed nothing, and the redo branch it had
+// set aside comes back. The Rust suite checks the same
+// (test_a_write_that_changed_nothing_keeps_the_redo_branch).
+void TestUndoRedo::testWriteThatChangedNothingKeepsTheRedoBranch()
+{
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"T"_s);
+    int a = createTag(s.workspaceId, u"a"_s, u"#111111"_s);
+    int b = createTag(s.workspaceId, u"b"_s, u"#222222"_s);
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {a}));
+    m_manager->clearAllStacks();
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {a, b}));
+    doUndo();
+    QVERIFY(m_manager->canRedo(0));
+
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {a}));
+    QCoro::waitFor(m_projCtrl->moveRelationshipIds(s.projectId, DA::Project::ProjectRelationshipField::Tasks, {task}, 0));
+    QTest::qWait(50);
+    QVERIFY(m_manager->canRedo(0));
+    QVERIFY(!m_manager->canUndo(0));
+    doRedo();
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->getRelationshipIds(task, DA::Task::TaskRelationshipField::Tags)), QList<int>({a, b}));
 }
 
 QTEST_MAIN(TestUndoRedo)

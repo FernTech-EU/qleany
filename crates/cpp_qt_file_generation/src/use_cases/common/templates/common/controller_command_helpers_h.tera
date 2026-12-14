@@ -154,6 +154,10 @@ template <typename ResultT, typename UseCaseT, typename... ExecArgs>
         return useCase->undo();
     });
 
+    // A use case that can tell it changed nothing lets the stack drop its command once it ran
+    if constexpr (requires { useCase->changed(); })
+        command->setChangedFunction([useCase]() { return useCase->changed(); });
+
     std::optional<bool> success =
         co_await undoRedoSystem->executeCommandAsync(command, timeoutMs, undoRedoStackId);
 
@@ -216,6 +220,10 @@ template <typename UseCaseT, typename... ExecArgs>
     command->setUndoFunction([useCase]() -> SCUndoRedo::Result<void> {
         return useCase->undo();
     });
+
+    // A use case that can tell it changed nothing lets the stack drop its command once it ran
+    if constexpr (requires { useCase->changed(); })
+        command->setChangedFunction([useCase]() { return useCase->changed(); });
 
     std::optional<bool> success =
         co_await undoRedoSystem->executeCommandAsync(command, timeoutMs, undoRedoStackId);
@@ -467,6 +475,10 @@ executeDeferredCommand(
         return useCase->undo();
     });
 
+    // A use case that can tell it changed nothing lets the stack drop its command once it ran
+    if constexpr (requires { useCase->changed(); })
+        command->setChangedFunction([useCase]() { return useCase->changed(); });
+
     // Execute directly — not through any stack
     command->asyncExecute();
     auto success =
@@ -529,6 +541,10 @@ executeDeferredCommandVoid(
     command->setUndoFunction([useCase]() -> SCUndoRedo::Result<void> {
         return useCase->undo();
     });
+
+    // A use case that can tell it changed nothing lets the stack drop its command once it ran
+    if constexpr (requires { useCase->changed(); })
+        command->setChangedFunction([useCase]() { return useCase->changed(); });
 
     // Execute directly — not through any stack
     command->asyncExecute();

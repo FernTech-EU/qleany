@@ -18,7 +18,11 @@ void UndoRedoStack::push(std::shared_ptr<UndoRedoCommand> command)
 
     QMutexLocker locker(&m_mutex);
 
-    // Clear redo stack when pushing a new command
+    // A new command ends the redo branch. The branch is set aside rather than dropped: a command
+    // that turns out to have changed nothing, or that fails, gives it back once it has run
+    // (onCommandFinished). Anything else done to the stack before then drops it for good.
+    m_setAsideRedo = m_redoStack;
+    m_setAsideFor = command;
     m_redoStack.clear();
 
     // Try to merge with the top command if possible
@@ -28,6 +32,7 @@ void UndoRedoStack::push(std::shared_ptr<UndoRedoCommand> command)
         if (topCommand->canMergeWith(command))
         {
             topCommand->mergeWith(command);
+            dropSetAsideRedo();
             updateState(); // Update to reflect the merged command text
             return;
         }
@@ -92,6 +97,7 @@ void UndoRedoStack::execute()
 void UndoRedoStack::undo()
 {
     QMutexLocker locker(&m_mutex);
+    dropSetAsideRedo();
 
     if (m_undoStack.isEmpty())
     {
@@ -117,6 +123,7 @@ void UndoRedoStack::undo()
 void UndoRedoStack::redo()
 {
     QMutexLocker locker(&m_mutex);
+    dropSetAsideRedo();
 
     if (m_redoStack.isEmpty())
     {
@@ -142,6 +149,7 @@ void UndoRedoStack::redo()
 void UndoRedoStack::clear()
 {
     QMutexLocker locker(&m_mutex);
+    dropSetAsideRedo();
 
     m_undoStack.clear();
     m_redoStack.clear();
@@ -259,6 +267,10 @@ bool UndoRedoStack::isAutoCleanupEnabled() const
 
 void UndoRedoStack::onCommandFinished(bool success)
 {
+    // The command emits finishedWithResult after this: keep it alive until it has, even when the
+    // stack lets go of it here and no one else holds it (executeCommand of a dropped pointer)
+    const auto finishing = m_currentCommand;
+
     if (!success)
     {
         if (m_currentStep == Step::Undo && !m_redoStack.isEmpty() && m_redoStack.top() == m_currentCommand)
@@ -275,13 +287,40 @@ void UndoRedoStack::onCommandFinished(bool success)
         }
         else if (m_currentStep == Step::Execute && !m_undoStack.isEmpty() && m_undoStack.top() == m_currentCommand)
         {
-            // Execute failed: drop command from undo stack
+            // Execute failed: drop command from undo stack, and give back the redo branch its
+            // push set aside: nothing was done
             m_undoStack.pop();
+            restoreSetAsideRedo(finishing);
         }
     }
+    else if (m_currentStep == Step::Execute && m_currentCommand && !m_currentCommand->changedSomething() &&
+             !m_undoStack.isEmpty() && m_undoStack.top() == m_currentCommand)
+    {
+        // The command ran and changed nothing: there is nothing to undo. It leaves the stack, and
+        // the redo branch its push set aside comes back, as if it had never been pushed
+        m_undoStack.pop();
+        restoreSetAsideRedo(finishing);
+    }
+    if (m_currentStep == Step::Execute)
+        dropSetAsideRedo();
     m_currentCommand.reset();
     updateState();
     Q_EMIT commandFinished(success);
+    if (finishing)
+        QMetaObject::invokeMethod(this, [finishing]() {}, Qt::QueuedConnection);
+}
+
+void UndoRedoStack::restoreSetAsideRedo(const std::shared_ptr<UndoRedoCommand> &command)
+{
+    if (command && m_setAsideFor == command)
+        m_redoStack = m_setAsideRedo;
+    dropSetAsideRedo();
+}
+
+void UndoRedoStack::dropSetAsideRedo()
+{
+    m_setAsideRedo.clear();
+    m_setAsideFor.reset();
 }
 
 void UndoRedoStack::onCommandFinishedWithResult(const Result<void> &result)

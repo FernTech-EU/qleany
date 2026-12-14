@@ -54,6 +54,8 @@ class UndoRedoStack : public QObject
 
   private:
     void updateState();
+    void restoreSetAsideRedo(const std::shared_ptr<UndoRedoCommand> &command);
+    void dropSetAsideRedo();
 
     mutable QRecursiveMutex m_mutex;
     QStack<std::shared_ptr<UndoRedoCommand>> m_undoStack;
@@ -67,6 +69,9 @@ class UndoRedoStack : public QObject
         Redo
     };
     Step m_currentStep = Step::Execute;
+    // The redo branch the last push set aside, and the command it was set aside for
+    QStack<std::shared_ptr<UndoRedoCommand>> m_setAsideRedo;
+    std::shared_ptr<UndoRedoCommand> m_setAsideFor;
     int m_maxStackSize = -1; // -1 means unlimited
     bool m_autoCleanupEnabled = false;
     friend class UndoRedoManager;

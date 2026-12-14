@@ -32,6 +32,16 @@ void UndoRedoCommand::setRedoFunction(const std::function<Result<void>()> &funct
     m_redoFunction = function;
 }
 
+void UndoRedoCommand::setChangedFunction(const std::function<bool()> &function)
+{
+    m_changedFunction = function;
+}
+
+bool UndoRedoCommand::changedSomething() const
+{
+    return !m_changedFunction || m_changedFunction();
+}
+
 void UndoRedoCommand::asyncExecute()
 {
     if (m_wasAlreadyExecuted)

@@ -375,24 +375,25 @@ void UndoRedoManager::onStackRedoTextChanged(const QString &redoText)
 
 void UndoRedoManager::onStackCommandFinished(bool success)
 {
+    const int stackId = stackIdOf(sender());
     Q_EMIT commandFinished(success);
+    Q_EMIT commandFinishedOnStack(stackId, success);
+}
+
+int UndoRedoManager::stackIdOf(const QObject *stack) const
+{
+    QMutexLocker locker(&m_mutex);
+    for (auto it = m_stacks.cbegin(); it != m_stacks.cend(); ++it)
+    {
+        if (it.value().get() == stack)
+            return it.key();
+    }
+    return m_currentStackId;
 }
 
 void UndoRedoManager::onStackCommandFinishedWithResult(const Result<void> &result)
 {
-    int stackId = m_currentStackId;
-    {
-        QMutexLocker locker(&m_mutex);
-        for (auto it = m_stacks.cbegin(); it != m_stacks.cend(); ++it)
-        {
-            if (it.value().get() == sender())
-            {
-                stackId = it.key();
-                break;
-            }
-        }
-    }
-    Q_EMIT commandFinishedWithResult(stackId, result);
+    Q_EMIT commandFinishedWithResult(stackIdOf(sender()), result);
 }
 
 UndoRedoStack *UndoRedoManager::getOrCreateStack(int stackId)

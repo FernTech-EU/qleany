@@ -359,3 +359,28 @@ fn test_a_write_that_recorded_nothing_names_no_entry() {
 fn row_of(ctx: &TestContext, task: u64) -> TaskDto {
     task_controller::get(&ctx.db, &task).unwrap().unwrap()
 }
+
+/// A write that changed nothing, made after an undo, keeps the redo branch:
+/// it pushes nothing. The C++/Qt suite checks the same
+/// (testWriteThatChangedNothingKeepsTheRedoBranch).
+#[test]
+fn test_a_write_that_changed_nothing_keeps_the_redo_branch() {
+    let (mut ctx, s) = setup();
+    let task = helpers::create_task(&mut ctx, s.project_id, "T");
+    let a = helpers::create_tag(&mut ctx, s.workspace_id, "a", "#111");
+    let b = helpers::create_tag(&mut ctx, s.workspace_id, "b", "#222");
+    set_tags(&mut ctx, None, task, &[a]);
+    ctx.undo.clear_all_stacks();
+    set_tags(&mut ctx, None, task, &[a, b]);
+    ctx.undo.undo(None).unwrap();
+    assert!(ctx.undo.can_redo(None));
+
+    set_tags(&mut ctx, None, task, &[a]);
+    assert!(ctx.undo.can_redo(None));
+    assert!(!ctx.undo.can_undo(None));
+    ctx.undo.redo(None).unwrap();
+    assert_eq!(
+        task_controller::get_relationship(&ctx.db, &task, &TaskRelationshipField::Tags).unwrap(),
+        vec![a, b]
+    );
+}

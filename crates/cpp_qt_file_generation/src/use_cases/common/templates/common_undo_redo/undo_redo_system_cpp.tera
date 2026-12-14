@@ -16,8 +16,9 @@ UndoRedoSystem::UndoRedoSystem(QObject *parent)
       m_queryHandler(std::make_unique<QueryHandler>(this))
 {
     // Connect signals for forwarding
-    connect(m_manager.get(), &UndoRedoManager::commandFinished, this,
-            [this](bool success) { Q_EMIT commandExecuted(m_manager->currentStackId(), success); });
+    // commandExecuted, then commandExecutedWithResult (and commandErrorOccurred on a failure), all
+    // naming the stack the command ran on
+    connect(m_manager.get(), &UndoRedoManager::commandFinishedOnStack, this, &UndoRedoSystem::onCommandFinished);
     connect(m_manager.get(), &UndoRedoManager::commandFinishedWithResult, this,
             &UndoRedoSystem::onCommandFinishedWithResult);
     connect(m_queryHandler.get(), &QueryHandler::queryFinished, this, &UndoRedoSystem::onQueryFinished);

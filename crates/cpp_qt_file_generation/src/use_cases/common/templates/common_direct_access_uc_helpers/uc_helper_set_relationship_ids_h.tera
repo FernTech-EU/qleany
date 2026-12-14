@@ -92,6 +92,12 @@ class SetRelationshipIdsUseCase
         }
     }
 
+    // Whether the write changed the list. One that did not is dropped from the stack once it ran.
+    [[nodiscard]] bool changed() const
+    {
+        return m_changed;
+    }
+
     SCU::Result<void> undo()
         requires(IsUndoable)
     {

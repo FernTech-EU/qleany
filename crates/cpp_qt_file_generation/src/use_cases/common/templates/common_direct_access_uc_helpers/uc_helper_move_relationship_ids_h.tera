@@ -104,6 +104,13 @@ class MoveRelationshipIdsUseCase
     // permutes only the move's items, among the places they fill, so the two are inverses: an
     // undo followed at once by a redo, or a redo followed at once by an undo, gives back the list
     // it started from.
+    // Whether the move changed the order. One that did not is dropped from the stack once it ran.
+    [[nodiscard]] bool changed() const
+        requires(IsUndoable)
+    {
+        return m_undoState.changed;
+    }
+
     SCU::Result<void> undo()
         requires(IsUndoable)
     {
