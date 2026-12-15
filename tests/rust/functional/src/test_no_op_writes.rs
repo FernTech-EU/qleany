@@ -384,3 +384,43 @@ fn test_a_write_that_changed_nothing_keeps_the_redo_branch() {
         vec![a, b]
     );
 }
+
+/// An optional float, and a float reached only through an enum that names
+/// another enum (`TaskMark::Wrap(TaskScore::Score(f64))`), compare by their
+/// bits too: the enums implement `SameValues` field by field.
+#[test]
+fn test_optional_and_nested_floats_compare_by_their_bits() {
+    use common::entities::{TaskMark, TaskScore};
+    let (mut ctx, s) = setup();
+    let task = helpers::create_task(&mut ctx, s.project_id, "T");
+    let write = |ctx: &mut TestContext, estimate: Option<f64>, mark: TaskMark| {
+        let mut row = row_of(ctx, task);
+        row.estimate = estimate;
+        row.mark = mark;
+        task_controller::update(&ctx.db, &ctx.hub, &mut ctx.undo, None, &row.into()).unwrap();
+    };
+    write(
+        &mut ctx,
+        Some(f64::NAN),
+        TaskMark::Wrap(TaskScore::Score(f64::NAN)),
+    );
+    ctx.undo.clear_all_stacks();
+
+    write(
+        &mut ctx,
+        Some(f64::NAN),
+        TaskMark::Wrap(TaskScore::Score(f64::NAN)),
+    );
+    assert!(
+        !ctx.undo.can_undo(None),
+        "NaNs rewritten, through Option and two enums, changed nothing"
+    );
+
+    write(&mut ctx, Some(0.0), TaskMark::Wrap(TaskScore::Score(0.0)));
+    ctx.undo.clear_all_stacks();
+    write(&mut ctx, Some(-0.0), TaskMark::Wrap(TaskScore::Score(0.0)));
+    assert!(ctx.undo.can_undo(None), "an optional -0.0 is not 0.0");
+    ctx.undo.clear_all_stacks();
+    write(&mut ctx, Some(-0.0), TaskMark::Wrap(TaskScore::Score(-0.0)));
+    assert!(ctx.undo.can_undo(None), "a -0.0 two enums down is not 0.0");
+}

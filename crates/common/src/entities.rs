@@ -187,6 +187,14 @@ pub enum FieldType {
     Entity,
     Enum,
 }
+
+impl crate::types::SameValues for FieldType {
+    /// Field by field; a float, directly or through what it names, with `same_f64`
+    #[allow(unreachable_patterns)]
+    fn same_values(&self, other: &Self) -> bool {
+        self == other
+    }
+}
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 pub enum FieldRelationshipType {
     #[default]
@@ -195,6 +203,14 @@ pub enum FieldRelationshipType {
     OrderedOneToMany,
     OneToMany,
     ManyToMany,
+}
+
+impl crate::types::SameValues for FieldRelationshipType {
+    /// Field by field; a float, directly or through what it names, with `same_f64`
+    #[allow(unreachable_patterns)]
+    fn same_values(&self, other: &Self) -> bool {
+        self == other
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -282,12 +298,28 @@ pub enum FileStatus {
     Modified,
     New,
 }
+
+impl crate::types::SameValues for FileStatus {
+    /// Field by field; a float, directly or through what it names, with `same_f64`
+    #[allow(unreachable_patterns)]
+    fn same_values(&self, other: &Self) -> bool {
+        self == other
+    }
+}
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 pub enum FileNature {
     #[default]
     Infrastructure,
     Aggregate,
     Scaffold,
+}
+
+impl crate::types::SameValues for FileNature {
+    /// Field by field; a float, directly or through what it names, with `same_f64`
+    #[allow(unreachable_patterns)]
+    fn same_values(&self, other: &Self) -> bool {
+        self == other
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -401,6 +433,14 @@ pub enum DtoFieldType {
     Enum,
 }
 
+impl crate::types::SameValues for DtoFieldType {
+    /// Field by field; a float, directly or through what it names, with `same_f64`
+    #[allow(unreachable_patterns)]
+    fn same_values(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Global {
     pub id: EntityId,
@@ -481,17 +521,41 @@ pub enum RelationshipType {
     OrderedOneToMany,
     ManyToMany,
 }
+
+impl crate::types::SameValues for RelationshipType {
+    /// Field by field; a float, directly or through what it names, with `same_f64`
+    #[allow(unreachable_patterns)]
+    fn same_values(&self, other: &Self) -> bool {
+        self == other
+    }
+}
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 pub enum Strength {
     #[default]
     Weak,
     Strong,
 }
+
+impl crate::types::SameValues for Strength {
+    /// Field by field; a float, directly or through what it names, with `same_f64`
+    #[allow(unreachable_patterns)]
+    fn same_values(&self, other: &Self) -> bool {
+        self == other
+    }
+}
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 pub enum Direction {
     #[default]
     Forward,
     Backward,
+}
+
+impl crate::types::SameValues for Direction {
+    /// Field by field; a float, directly or through what it names, with `same_f64`
+    #[allow(unreachable_patterns)]
+    fn same_values(&self, other: &Self) -> bool {
+        self == other
+    }
 }
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 pub enum Cardinality {
@@ -501,11 +565,27 @@ pub enum Cardinality {
     ZeroOrMore,
     OneOrMore,
 }
+
+impl crate::types::SameValues for Cardinality {
+    /// Field by field; a float, directly or through what it names, with `same_f64`
+    #[allow(unreachable_patterns)]
+    fn same_values(&self, other: &Self) -> bool {
+        self == other
+    }
+}
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 pub enum Order {
     #[default]
     Ordered,
     Unordered,
+}
+
+impl crate::types::SameValues for Order {
+    /// Field by field; a float, directly or through what it names, with `same_f64`
+    #[allow(unreachable_patterns)]
+    fn same_values(&self, other: &Self) -> bool {
+        self == other
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

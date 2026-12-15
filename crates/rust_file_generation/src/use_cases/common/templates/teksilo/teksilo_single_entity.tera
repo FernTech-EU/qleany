@@ -7,6 +7,42 @@
 
 //! `Single{{ ent.pascal_name }}` -- a reactive handle over one `{{ ent.pascal_name }}`.
 
+{%- set_global has_float = false %}
+{%- for f in ent.normal_fields %}
+{%- if f.inner.field_type == "Float" or (f.inner.field_type == "Enum" and f.enum_needs_float) %}{% set_global has_float = true %}{% endif %}
+{%- endfor %}
+{%- if has_float %}
+
+/// Write `value` unless the signal holds the same value. `Signal::set_if_changed` decides by
+/// `==`, which holds that a NaN differs from itself (every refresh would wake the observers of a
+/// field holding one) and that -0.0 equals 0.0 (a sign flip would not be shown).
+fn set_unless_same<T: Clone + frontend::common::types::SameValues + 'static>(
+    signal: &teksilo::prelude::Signal<T>,
+    value: T,
+) {
+    if !signal.get().same_values(&value) {
+        signal.set(value);
+    }
+}
+
+/// The same for the whole row: compared as the entity it holds.
+fn set_dto_unless_same(
+    signal: &teksilo::prelude::Signal<Option<frontend::direct_access::{{ ent.pascal_name }}Dto>>,
+    value: Option<frontend::direct_access::{{ ent.pascal_name }}Dto>,
+) {
+    use frontend::common::types::SameValues;
+    let same = match (signal.get().as_ref(), value.as_ref()) {
+        (Some(a), Some(b)) => frontend::common::entities::{{ ent.pascal_name }}::from(a)
+            .same_values(&frontend::common::entities::{{ ent.pascal_name }}::from(b)),
+        (None, None) => true,
+        _ => false,
+    };
+    if !same {
+        signal.set(value);
+    }
+}
+{%- endif %}
+
 #[cfg(not(feature = "mocks"))]
 mod imp {
     use std::cell::{Cell, RefCell};
@@ -235,7 +271,7 @@ mod imp {
                 &dto,
             ) {
                 Ok(updated) => {
-                    self.inner.dto.set_if_changed(Some(updated));
+                    {% if has_float %}super::set_dto_unless_same(&self.inner.dto, Some(updated));{% else %}self.inner.dto.set_if_changed(Some(updated));{% endif %}
                     self.inner.dirty.set(false);
                     self.inner.loading_status.set(LoadingStatus::Loaded);
                 }
@@ -256,9 +292,9 @@ mod imp {
                     // so editing one field must not wake the observers of all
                     // the others.
                     {%- for f in ent.normal_fields %}
-                    self.inner.{{ f.snake_name }}.set_if_changed(dto.{{ f.snake_name }}{% if f.is_list or f.inner.field_type == "String" or f.inner.field_type == "Enum" %}.clone(){% endif %});
+                    {% if f.inner.field_type == "Float" or (f.inner.field_type == "Enum" and f.enum_needs_float) %}super::set_unless_same(&self.inner.{{ f.snake_name }}, dto.{{ f.snake_name }}{% if f.is_list or f.inner.field_type == "Enum" %}.clone(){% endif %});{% else %}self.inner.{{ f.snake_name }}.set_if_changed(dto.{{ f.snake_name }}{% if f.is_list or f.inner.field_type == "String" or f.inner.field_type == "Enum" %}.clone(){% endif %});{% endif %}
                     {%- endfor %}
-                    self.inner.dto.set_if_changed(Some(dto));
+                    {% if has_float %}super::set_dto_unless_same(&self.inner.dto, Some(dto));{% else %}self.inner.dto.set_if_changed(Some(dto));{% endif %}
                     self.inner.is_refreshing.set(false);
                     self.inner.dirty.set(false);
                     self.inner.error_message.set(String::new());
@@ -273,9 +309,9 @@ mod imp {
         pub fn clear(&self) {
             self.inner.is_refreshing.set(true);
             {%- for f in ent.normal_fields %}
-            self.inner.{{ f.snake_name }}.set_if_changed(Default::default());
+            {% if f.inner.field_type == "Float" or (f.inner.field_type == "Enum" and f.enum_needs_float) %}super::set_unless_same(&self.inner.{{ f.snake_name }}, Default::default());{% else %}self.inner.{{ f.snake_name }}.set_if_changed(Default::default());{% endif %}
             {%- endfor %}
-            self.inner.dto.set_if_changed(None);
+            {% if has_float %}super::set_dto_unless_same(&self.inner.dto, None);{% else %}self.inner.dto.set_if_changed(None);{% endif %}
             self.inner.is_refreshing.set(false);
             self.inner.dirty.set(false);
             self.inner.error_message.set(String::new());
@@ -369,13 +405,13 @@ mod imp {
                 Some(id) => {
                     let dto = mock_dto(id);
                     {%- for f in ent.normal_fields %}
-                    self.inner.{{ f.snake_name }}.set_if_changed(dto.{{ f.snake_name }}{% if f.is_list or f.inner.field_type == "String" or f.inner.field_type == "Enum" %}.clone(){% endif %});
+                    {% if f.inner.field_type == "Float" or (f.inner.field_type == "Enum" and f.enum_needs_float) %}super::set_unless_same(&self.inner.{{ f.snake_name }}, dto.{{ f.snake_name }}{% if f.is_list or f.inner.field_type == "Enum" %}.clone(){% endif %});{% else %}self.inner.{{ f.snake_name }}.set_if_changed(dto.{{ f.snake_name }}{% if f.is_list or f.inner.field_type == "String" or f.inner.field_type == "Enum" %}.clone(){% endif %});{% endif %}
                     {%- endfor %}
-                    self.inner.dto.set_if_changed(Some(dto));
+                    {% if has_float %}super::set_dto_unless_same(&self.inner.dto, Some(dto));{% else %}self.inner.dto.set_if_changed(Some(dto));{% endif %}
                     self.inner.loading_status.set(LoadingStatus::Loaded);
                 }
                 None => {
-                    self.inner.dto.set_if_changed(None);
+                    {% if has_float %}super::set_dto_unless_same(&self.inner.dto, None);{% else %}self.inner.dto.set_if_changed(None);{% endif %}
                     self.inner.loading_status.set(LoadingStatus::Unloaded);
                 }
             }
@@ -428,7 +464,7 @@ mod imp {
         pub fn refresh(&self) {}
 
         pub fn clear(&self) {
-            self.inner.dto.set_if_changed(None);
+            {% if has_float %}super::set_dto_unless_same(&self.inner.dto, None);{% else %}self.inner.dto.set_if_changed(None);{% endif %}
             self.inner.loading_status.set(LoadingStatus::Unloaded);
         }
     }

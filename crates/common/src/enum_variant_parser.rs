@@ -343,6 +343,81 @@ pub fn type_needs_float(vft: &VariantFieldType) -> bool {
     }
 }
 
+/// Check if a variant type tree holds a float anywhere, following a reference to another enum or to
+/// an entity through `float_carrying`: the names of the enums and entities that hold one.
+pub fn type_needs_float_through(
+    vft: &VariantFieldType,
+    float_carrying: &std::collections::HashSet<std::string::String>,
+) -> bool {
+    match vft {
+        VariantFieldType::Scalar(s) => s == "f32" || s == "f64",
+        VariantFieldType::EnumRef(name) => float_carrying.contains(name),
+        VariantFieldType::Option(inner) | VariantFieldType::Vec(inner) => {
+            type_needs_float_through(inner, float_carrying)
+        }
+        _ => false,
+    }
+}
+
+/// [`variant_needs_float`], following references as [`type_needs_float_through`] does.
+pub fn variant_needs_float_through(
+    variant: &ParsedEnumVariant,
+    float_carrying: &std::collections::HashSet<std::string::String>,
+) -> bool {
+    variant_fields_iter(&variant.kind).any(|f| type_needs_float_through(f, float_carrying))
+}
+
+/// The match arm that compares two values of one variant field by field, for a generated
+/// `SameValues` impl: a field that holds a float (directly or through a reference) with
+/// `SameValues::same_values`, any other with `==`. `trait_path` names the trait.
+pub fn variant_same_values_arm(
+    variant: &ParsedEnumVariant,
+    float_carrying: &std::collections::HashSet<std::string::String>,
+    trait_path: &str,
+) -> std::string::String {
+    let compare = |a: &str, b: &str, f: &VariantFieldType| {
+        if type_needs_float_through(f, float_carrying) {
+            format!("{trait_path}::same_values({a}, {b})")
+        } else {
+            format!("{a} == {b}")
+        }
+    };
+    match &variant.kind {
+        EnumVariantKind::Simple => format!("(Self::{0}, Self::{0}) => true", variant.name),
+        EnumVariantKind::Tuple(fields) => {
+            let a: Vec<_> = (0..fields.len()).map(|i| format!("a{i}")).collect();
+            let b: Vec<_> = (0..fields.len()).map(|i| format!("b{i}")).collect();
+            let checks: Vec<_> = fields
+                .iter()
+                .enumerate()
+                .map(|(i, f)| compare(&a[i], &b[i], f))
+                .collect();
+            format!(
+                "(Self::{0}({1}), Self::{0}({2})) => {3}",
+                variant.name,
+                a.join(", "),
+                b.join(", "),
+                if checks.is_empty() { "true".to_string() } else { checks.join(" && ") }
+            )
+        }
+        EnumVariantKind::Struct(fields) => {
+            let a: Vec<_> = fields.iter().map(|(n, _)| format!("{n}: a_{n}")).collect();
+            let b: Vec<_> = fields.iter().map(|(n, _)| format!("{n}: b_{n}")).collect();
+            let checks: Vec<_> = fields
+                .iter()
+                .map(|(n, f)| compare(&format!("a_{n}"), &format!("b_{n}"), f))
+                .collect();
+            format!(
+                "(Self::{0} {{ {1} }}, Self::{0} {{ {2} }}) => {3}",
+                variant.name,
+                a.join(", "),
+                b.join(", "),
+                if checks.is_empty() { "true".to_string() } else { checks.join(" && ") }
+            )
+        }
+    }
+}
+
 /// Check if a whole variant needs uuid/chrono/entity_id imports.
 pub fn variant_needs_uuid(variant: &ParsedEnumVariant) -> bool {
     variant_fields_iter(&variant.kind).any(type_needs_uuid)

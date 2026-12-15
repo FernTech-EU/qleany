@@ -190,6 +190,8 @@ struct ParsedVariantVM {
     pub mobile_to_core_construct: String,
     /// Construction expression for Core-to-Mobile From impl body
     pub core_to_mobile_construct: String,
+    /// The match arm of the enum's `SameValues` impl for this variant
+    pub same_values_arm: String,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -368,6 +370,7 @@ fn strip_trailing_whitespace(code: &str) -> String {
 /// Build parsed variant VMs from raw enum_values strings.
 fn build_parsed_variants(
     enum_values: &[String],
+    float_carrying: &HashSet<String>,
 ) -> (
     Vec<String>,
     Vec<ParsedVariantVM>,
@@ -411,9 +414,15 @@ fn build_parsed_variants(
                 if enum_variant_parser::variant_needs_entity_id(&variant) {
                     needs_entity_id = true;
                 }
-                if enum_variant_parser::variant_needs_float(&variant) {
+                // A float reached through another enum, or an entity, counts too
+                if enum_variant_parser::variant_needs_float_through(&variant, float_carrying) {
                     needs_float = true;
                 }
+                let same_values_arm = enum_variant_parser::variant_same_values_arm(
+                    &variant,
+                    float_carrying,
+                    "crate::types::SameValues",
+                );
 
                 // Collect external enum references from complex variants
                 for r in enum_variant_parser::collect_references(&variant) {
@@ -433,6 +442,7 @@ fn build_parsed_variants(
                     match_pattern,
                     mobile_to_core_construct: m2c,
                     core_to_mobile_construct: c2m,
+                    same_values_arm,
                 });
             }
             Err(_) => {
@@ -448,6 +458,7 @@ fn build_parsed_variants(
                     match_pattern: val.clone(),
                     mobile_to_core_construct: val.clone(),
                     core_to_mobile_construct: val.clone(),
+                    same_values_arm: format!("(Self::{0}, Self::{0}) => true", val),
                 });
             }
         }
@@ -490,6 +501,10 @@ impl SnapshotBuilder {
         if !entity.fields.is_empty() {
             fields_vec.extend(uow.get_field_multi(&entity.fields)?.into_iter().flatten());
         }
+
+        // The enums and entities that hold a float, so that a float reached through a reference
+        // counts as one
+        let float_carrying = Self::float_carrying_names(uow)?;
 
         // Build FieldVMs with the same Rust type mapping as used elsewhere
         let mut fields_vm_vec: Vec<FieldVM> = Vec::new();
@@ -547,7 +562,7 @@ impl SnapshotBuilder {
                 enum_needs_float,
                 _external_refs,
             ) = if f.field_type == FieldType::Enum {
-                build_parsed_variants(&f.enum_values)
+                build_parsed_variants(&f.enum_values, &float_carrying)
             } else {
                 (vec![], vec![], false, false, false, false, vec![])
             };
@@ -757,6 +772,69 @@ impl SnapshotBuilder {
         })
     }
 
+    /// The names of the entity enums and of the entities that hold a float, directly or through
+    /// another enum or entity they name: what decides that a value is compared with
+    /// `SameValues` (and is not `Eq`).
+    fn float_carrying_names(uow: &dyn GenerationOps) -> anyhow::Result<HashSet<String>> {
+        let entity_ids = uow.get_workspace_relationship(
+            &tools::get_workspace_id(uow)?,
+            &common::direct_access::workspace::WorkspaceRelationshipField::Entities,
+        )?;
+        let entities: Vec<_> = uow.get_entity_multi(&entity_ids)?.into_iter().flatten().collect();
+        // name -> (holds a float itself, the names it refers to)
+        let mut nodes: Vec<(String, bool, Vec<String>)> = Vec::new();
+        for entity in &entities {
+            let mut field_ids = entity.fields.clone();
+            let mut parent = entity.inherits_from;
+            while let Some(parent_id) = parent {
+                match uow.get_entity(&parent_id)? {
+                    Some(p) => {
+                        field_ids.extend(p.fields.iter().copied());
+                        parent = p.inherits_from;
+                    }
+                    None => break,
+                }
+            }
+            let mut direct = false;
+            let mut refs = Vec::new();
+            for f in uow.get_field_multi(&field_ids)?.into_iter().flatten() {
+                match f.field_type {
+                    FieldType::Float => direct = true,
+                    FieldType::Enum => {
+                        let Some(enum_name) = f.enum_name.clone() else {
+                            continue;
+                        };
+                        refs.push(enum_name.clone());
+                        let mut enum_direct = false;
+                        let mut enum_refs = Vec::new();
+                        for raw in &f.enum_values {
+                            if let Ok(variant) = enum_variant_parser::parse_enum_variant(raw) {
+                                enum_direct |= enum_variant_parser::variant_needs_float(&variant);
+                                enum_refs.extend(enum_variant_parser::collect_references(&variant));
+                            }
+                        }
+                        nodes.push((enum_name, enum_direct, enum_refs));
+                    }
+                    _ => {}
+                }
+            }
+            nodes.push((heck::AsPascalCase(&entity.name).to_string(), direct, refs));
+        }
+        let mut float_carrying: HashSet<String> = HashSet::new();
+        loop {
+            let before = float_carrying.len();
+            for (name, direct, refs) in &nodes {
+                if *direct || refs.iter().any(|r| float_carrying.contains(r)) {
+                    float_carrying.insert(name.clone());
+                }
+            }
+            if float_carrying.len() == before {
+                break;
+            }
+        }
+        Ok(float_carrying)
+    }
+
     fn get_dto_field_rust_type(dto_field: &DtoField) -> String {
         let base_type = Self::get_dto_field_rust_base_type(dto_field);
         if dto_field.optional {
@@ -793,7 +871,7 @@ impl SnapshotBuilder {
             enum_needs_float,
             external_enum_references,
         ) = if df.field_type == DtoFieldType::Enum {
-            build_parsed_variants(&df.enum_values)
+            build_parsed_variants(&df.enum_values, &HashSet::new())
         } else {
             (vec![], vec![], false, false, false, false, vec![])
         };

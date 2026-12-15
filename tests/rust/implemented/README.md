@@ -15,3 +15,7 @@ rely on.
 A file here keeps the traits and the constructor of its scaffold, since the
 generated controller and unit of work are written against them. If a template
 changes those, the copy stops compiling and says so.
+
+`crates/teksilo_ui/tests/list_model_floats.rs` is not a use case: it is a test
+of a generated Teksilo list model on the example's own entities (a project's
+`budget`), which a generated test cannot know. It is copied the same way.

@@ -259,6 +259,23 @@ entities:
         type: entity
         entity: Tag
         relationship: many_to_many
+      # Floats the derived PartialEq cannot compare: an optional one, and one reached only
+      # through an enum that names another enum (TaskMark::Wrap(TaskScore::Score(f64)))
+      - name: estimate
+        type: float
+        optional: true
+      - name: score
+        type: enum
+        enum_name: TaskScore
+        enum_values:
+          - Unscored
+          - "Score(f64)"
+      - name: mark
+        type: enum
+        enum_name: TaskMark
+        enum_values:
+          - Unmarked
+          - "Wrap(TaskScore)"
       # Self-referential: the tasks this one waits for
       - name: blocked_by
         type: entity

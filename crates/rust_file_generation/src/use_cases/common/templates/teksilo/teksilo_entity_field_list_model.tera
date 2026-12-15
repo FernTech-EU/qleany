@@ -46,23 +46,9 @@ impl frontend::common::types::SameValues for {{ ent.pascal_name }}{{ lf.pascal_n
     fn same_values(&self, other: &Self) -> bool {
         self.id == other.id
         {%- for f in target.normal_fields %}
-        {%- if f.inner.field_type == "Float" %}
-            {%- if f.is_list %}
-            && self.{{ f.snake_name }}.len() == other.{{ f.snake_name }}.len()
-            && self.{{ f.snake_name }}.iter().zip(&other.{{ f.snake_name }}).all(|(a, b)| frontend::common::types::same_f64(*a, *b))
-            {%- elif f.optional %}
-            && match (self.{{ f.snake_name }}, other.{{ f.snake_name }}) {
-                (Some(a), Some(b)) => frontend::common::types::same_f64(a, b),
-                (None, None) => true,
-                _ => false,
-            }
-            {%- else %}
-            && frontend::common::types::same_f64(self.{{ f.snake_name }}, other.{{ f.snake_name }})
-            {%- endif %}
-        {%- elif f.inner.field_type == "Enum" and f.enum_needs_float %}
-            // A float inside an enum: compared by its `Debug` text, which tells NaN and -0.0
-            // apart as `same_f64` does
-            && format!("{:?}", self.{{ f.snake_name }}) == format!("{:?}", other.{{ f.snake_name }})
+        {%- if f.inner.field_type == "Float" or (f.inner.field_type == "Enum" and f.enum_needs_float) %}
+            // A float, or an enum holding one: compared as values, field by field
+            && frontend::common::types::SameValues::same_values(&self.{{ f.snake_name }}, &other.{{ f.snake_name }})
         {%- else %}
             && self.{{ f.snake_name }} == other.{{ f.snake_name }}
         {%- endif %}

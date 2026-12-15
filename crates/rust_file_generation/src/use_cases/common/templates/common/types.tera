@@ -10,8 +10,9 @@ pub trait HasId {
 /// Whether two rows hold the same values: what a write compares to tell "changed" from "left as
 /// it was". The derived `PartialEq` cannot say it for a float, since it holds that a NaN differs
 /// from itself and that -0.0 equals 0.0: a rewrite of a NaN would count as a change, and a sign
-/// flip of a zero as none. Every generated entity implements this, comparing its floats with
-/// [`same_f64`] and its other fields with `==`.
+/// flip of a zero as none. Every generated entity and entity enum implements this, field by
+/// field: a float with [`same_f64`] (through `Option`, `Vec` and the enums and entities it is
+/// reached through), any other field with `==`.
 pub trait SameValues {
     fn same_values(&self, other: &Self) -> bool;
 }
@@ -19,4 +20,32 @@ pub trait SameValues {
 /// Whether two floats are the same value: the same bits, every NaN being the same value.
 pub fn same_f64(a: f64, b: f64) -> bool {
     a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+}
+
+impl SameValues for f64 {
+    fn same_values(&self, other: &Self) -> bool {
+        same_f64(*self, *other)
+    }
+}
+
+impl SameValues for f32 {
+    fn same_values(&self, other: &Self) -> bool {
+        same_f64(f64::from(*self), f64::from(*other))
+    }
+}
+
+impl<T: SameValues> SameValues for Option<T> {
+    fn same_values(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Some(a), Some(b)) => a.same_values(b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl<T: SameValues> SameValues for Vec<T> {
+    fn same_values(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().zip(other).all(|(a, b)| a.same_values(b))
+    }
 }

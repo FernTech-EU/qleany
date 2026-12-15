@@ -39,23 +39,9 @@ impl crate::types::SameValues for {{ ent.pascal_name }} {
     fn same_values(&self, other: &Self) -> bool {
         self.id == other.id
         {%- for f in ent.fields %}
-        {%- if f.inner.field_type == "Float" %}
-            {%- if f.is_list %}
-            && self.{{ f.snake_name }}.len() == other.{{ f.snake_name }}.len()
-            && self.{{ f.snake_name }}.iter().zip(&other.{{ f.snake_name }}).all(|(a, b)| crate::types::same_f64(*a, *b))
-            {%- elif f.optional %}
-            && match (self.{{ f.snake_name }}, other.{{ f.snake_name }}) {
-                (Some(a), Some(b)) => crate::types::same_f64(a, b),
-                (None, None) => true,
-                _ => false,
-            }
-            {%- else %}
-            && crate::types::same_f64(self.{{ f.snake_name }}, other.{{ f.snake_name }})
-            {%- endif %}
-        {%- elif f.inner.field_type == "Enum" and f.enum_needs_float %}
-            // A float inside an enum: compared by its `Debug` text, which tells NaN and -0.0
-            // apart as `same_f64` does
-            && format!("{:?}", self.{{ f.snake_name }}) == format!("{:?}", other.{{ f.snake_name }})
+        {%- if f.inner.field_type == "Float" or (f.inner.field_type == "Enum" and f.enum_needs_float) %}
+            // A float, or an enum holding one: compared as values, field by field
+            && crate::types::SameValues::same_values(&self.{{ f.snake_name }}, &other.{{ f.snake_name }})
         {%- else %}
             && self.{{ f.snake_name }} == other.{{ f.snake_name }}
         {%- endif %}
@@ -74,6 +60,23 @@ pub enum {{ f.inner.enum_name }} {
     {{ ev }},
     {%- endfor %}
     {%- endif %}
+}
+
+impl crate::types::SameValues for {{ f.inner.enum_name }} {
+    /// Field by field; a float, directly or through what it names, with `same_f64`
+    #[allow(unreachable_patterns)]
+    fn same_values(&self, other: &Self) -> bool {
+        {%- if f.enum_needs_float %}
+        match (self, other) {
+            {%- for pv in f.parsed_variants %}
+            {{ pv.same_values_arm }},
+            {%- endfor %}
+            _ => false,
+        }
+        {%- else %}
+        self == other
+        {%- endif %}
+    }
 }
 
 {%- endif %}
