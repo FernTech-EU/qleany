@@ -458,6 +458,20 @@ features:
                 - Unchanged
                 - "StatusMoved { project_id: EntityId, from: ProjectStatus, to: Option<ProjectStatus> }"
                 - "Reviewed(Vec<ProjectStatus>, TaskMetadata)"
+            # A float reached only through enums: an entity enum that names another
+            # (TaskMark::Wrap(TaskScore::Score(f64))), then a DTO enum naming this one
+            - name: rating
+              type: enum
+              enum_name: ProjectRating
+              enum_values:
+                - Unrated
+                - "Marked(TaskMark)"
+            - name: verdict
+              type: enum
+              enum_name: ProjectVerdict
+              enum_values:
+                - Pending
+                - "Rated(ProjectRating)"
       # Regular command (no flags) with dto_in + dto_out
       # DTO covers: string optional, integer optional, boolean result, datetime result
       - name: archive_project

@@ -865,7 +865,46 @@ impl SnapshotBuilder {
         }
     }
 
-    fn build_dto_field_vm(df: &DtoField) -> DtoFieldVM {
+    /// `entity_names` (from `float_carrying_names`) with the feature DTO enums that hold a float,
+    /// directly or through another enum (an entity enum or a DTO enum) they name.
+    fn dto_float_carrying_names<'a>(
+        entity_names: &HashSet<String>,
+        dto_fields: impl Iterator<Item = &'a DtoField>,
+    ) -> HashSet<String> {
+        let mut nodes: Vec<(String, bool, Vec<String>)> = Vec::new();
+        for df in dto_fields {
+            if df.field_type != DtoFieldType::Enum {
+                continue;
+            }
+            let Some(enum_name) = df.enum_name.clone() else {
+                continue;
+            };
+            let mut direct = false;
+            let mut refs = Vec::new();
+            for raw in &df.enum_values {
+                if let Ok(variant) = enum_variant_parser::parse_enum_variant(raw) {
+                    direct |= enum_variant_parser::variant_needs_float(&variant);
+                    refs.extend(enum_variant_parser::collect_references(&variant));
+                }
+            }
+            nodes.push((enum_name, direct, refs));
+        }
+        let mut float_carrying = entity_names.clone();
+        loop {
+            let before = float_carrying.len();
+            for (name, direct, refs) in &nodes {
+                if *direct || refs.iter().any(|r| float_carrying.contains(r)) {
+                    float_carrying.insert(name.clone());
+                }
+            }
+            if float_carrying.len() == before {
+                break;
+            }
+        }
+        float_carrying
+    }
+
+    fn build_dto_field_vm(df: &DtoField, float_carrying: &HashSet<String>) -> DtoFieldVM {
         let (
             rust_enum_variants,
             parsed_variants,
@@ -875,7 +914,7 @@ impl SnapshotBuilder {
             enum_needs_float,
             external_enum_references,
         ) = if df.field_type == DtoFieldType::Enum {
-            build_parsed_variants(&df.enum_values, &HashSet::new())
+            build_parsed_variants(&df.enum_values, float_carrying)
         } else {
             (vec![], vec![], false, false, false, false, vec![])
         };
@@ -1347,6 +1386,11 @@ impl SnapshotBuilder {
             }
         }
 
+        // The DTO enums that hold a float, directly or through an entity enum or another DTO
+        // enum, are compared with SameValues and do not derive Eq
+        let dto_float_carrying =
+            Self::dto_float_carrying_names(&Self::float_carrying_names(uow)?, dto_fields.values());
+
         // Now wrap into snapshot similarly to adapter
         let mut entities_vm: IndexMap<EntityId, EntityVM> = IndexMap::new();
         let mut entity_keys: Vec<EntityId> = entities.keys().copied().collect();
@@ -1365,7 +1409,7 @@ impl SnapshotBuilder {
             let mut df_vec: Vec<DtoFieldVM> = Vec::new();
             for dfid in &d.fields {
                 if let Some(df) = dto_fields.get(dfid) {
-                    df_vec.push(SnapshotBuilder::build_dto_field_vm(df));
+                    df_vec.push(SnapshotBuilder::build_dto_field_vm(df, &dto_float_carrying));
                 }
             }
             dtos_vm.insert(
@@ -1453,7 +1497,7 @@ impl SnapshotBuilder {
                                                         let mut df_vec: Vec<DtoFieldVM> = Vec::new();
                                                         for dfid in &d.fields {
                                                             if let Some(df) = dto_fields.get(dfid) {
-                                                                df_vec.push(SnapshotBuilder::build_dto_field_vm(df));
+                                                                df_vec.push(SnapshotBuilder::build_dto_field_vm(df, &dto_float_carrying));
                                                             }
                                                         }
                                                         df_vec
@@ -1469,7 +1513,7 @@ impl SnapshotBuilder {
                                                         let mut df_vec: Vec<DtoFieldVM> = Vec::new();
                                                         for dfid in &d.fields {
                                                             if let Some(df) = dto_fields.get(dfid) {
-                                                                df_vec.push(SnapshotBuilder::build_dto_field_vm(df));
+                                                                df_vec.push(SnapshotBuilder::build_dto_field_vm(df, &dto_float_carrying));
                                                             }
                                                         }
                                                         df_vec
@@ -1544,7 +1588,10 @@ impl SnapshotBuilder {
                                     let mut df_vec: Vec<DtoFieldVM> = Vec::new();
                                     for dfid in &d.fields {
                                         if let Some(df) = dto_fields.get(dfid) {
-                                            df_vec.push(SnapshotBuilder::build_dto_field_vm(df));
+                                            df_vec.push(SnapshotBuilder::build_dto_field_vm(
+                                                df,
+                                                &dto_float_carrying,
+                                            ));
                                         }
                                     }
                                     df_vec
@@ -1559,7 +1606,10 @@ impl SnapshotBuilder {
                                     let mut df_vec: Vec<DtoFieldVM> = Vec::new();
                                     for dfid in &d.fields {
                                         if let Some(df) = dto_fields.get(dfid) {
-                                            df_vec.push(SnapshotBuilder::build_dto_field_vm(df));
+                                            df_vec.push(SnapshotBuilder::build_dto_field_vm(
+                                                df,
+                                                &dto_float_carrying,
+                                            ));
                                         }
                                     }
                                     df_vec
@@ -1736,6 +1786,46 @@ impl SnapshotBuilder {
 mod tests {
     use super::*;
     use common::entities::FileStatus;
+
+    fn dto_enum_field(id: EntityId, enum_name: &str, values: &[&str]) -> DtoField {
+        DtoField {
+            id,
+            name: heck::AsSnakeCase(enum_name).to_string(),
+            field_type: DtoFieldType::Enum,
+            enum_name: Some(enum_name.to_string()),
+            enum_values: values.iter().map(|v| v.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    // A feature DTO enum that reaches a float only through an entity enum, or through another
+    // DTO enum that does, derived Eq, which the entity enum (or the other DTO enum) lacks: the
+    // generated crate did not compile.
+    #[test]
+    fn dto_enum_reaching_a_float_through_other_enums_needs_float() {
+        let entity_float_carrying: HashSet<String> = ["TaskScore", "TaskMark"]
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        // The DTO enum naming another DTO enum comes first: the walk must not depend on order
+        let fields = [
+            dto_enum_field(1, "ProjectVerdict", &["Pending", "Rated(ProjectRating)"]),
+            dto_enum_field(2, "ProjectRating", &["Unrated", "Marked(TaskMark)"]),
+            dto_enum_field(3, "ProjectLabel", &["Plain", "Named(String)"]),
+        ];
+        let float_carrying =
+            SnapshotBuilder::dto_float_carrying_names(&entity_float_carrying, fields.iter());
+        assert!(float_carrying.contains("ProjectRating"));
+        assert!(float_carrying.contains("ProjectVerdict"));
+        assert!(!float_carrying.contains("ProjectLabel"));
+
+        let needs_float = |df: &DtoField| {
+            SnapshotBuilder::build_dto_field_vm(df, &float_carrying).enum_needs_float
+        };
+        assert!(needs_float(&fields[0]));
+        assert!(needs_float(&fields[1]));
+        assert!(!needs_float(&fields[2]));
+    }
 
     #[test]
     fn test_root_cargo_tera_template() {
