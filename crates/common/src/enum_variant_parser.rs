@@ -397,7 +397,11 @@ pub fn variant_same_values_arm(
                 variant.name,
                 a.join(", "),
                 b.join(", "),
-                if checks.is_empty() { "true".to_string() } else { checks.join(" && ") }
+                if checks.is_empty() {
+                    "true".to_string()
+                } else {
+                    checks.join(" && ")
+                }
             )
         }
         EnumVariantKind::Struct(fields) => {
@@ -412,7 +416,11 @@ pub fn variant_same_values_arm(
                 variant.name,
                 a.join(", "),
                 b.join(", "),
-                if checks.is_empty() { "true".to_string() } else { checks.join(" && ") }
+                if checks.is_empty() {
+                    "true".to_string()
+                } else {
+                    checks.join(" && ")
+                }
             )
         }
     }

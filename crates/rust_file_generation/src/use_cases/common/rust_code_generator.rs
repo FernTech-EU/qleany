@@ -780,7 +780,11 @@ impl SnapshotBuilder {
             &tools::get_workspace_id(uow)?,
             &common::direct_access::workspace::WorkspaceRelationshipField::Entities,
         )?;
-        let entities: Vec<_> = uow.get_entity_multi(&entity_ids)?.into_iter().flatten().collect();
+        let entities: Vec<_> = uow
+            .get_entity_multi(&entity_ids)?
+            .into_iter()
+            .flatten()
+            .collect();
         // name -> (holds a float itself, the names it refers to)
         let mut nodes: Vec<(String, bool, Vec<String>)> = Vec::new();
         for entity in &entities {
