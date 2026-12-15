@@ -20,6 +20,9 @@ pub fn create_orphan(
     entity: &CreateFeatureDto,
 ) -> Result<FeatureDto> {
     let uow_factory = FeatureWriteUoWFactory::new(db_context, event_hub);
+    // The register names the entry this call records, and none until it has recorded one: a
+    // call that fails, or that changes nothing, leaves it at None.
+    undo_redo_manager.note_nothing_recorded();
     let mut uc = use_cases::UndoableCreateOrphanUseCase::new(uow_factory);
     let entity_in: common::entities::Feature = entity.into();
     let result = uc.execute(&entity_in)?;
@@ -37,6 +40,9 @@ pub fn create_orphan_multi(
     let uow_factory = FeatureWriteUoWFactory::new(db_context, event_hub);
     let entities_in: Vec<common::entities::Feature> =
         entities.iter().map(|dto| dto.into()).collect();
+    // The register names the entry this call records, and none until it has recorded one: a
+    // call that fails, or that changes nothing, leaves it at None.
+    undo_redo_manager.note_nothing_recorded();
     let mut uc = use_cases::UndoableCreateOrphanUseCase::new(uow_factory);
     let result = uc.execute_multi(&entities_in)?;
     undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
@@ -55,6 +61,9 @@ pub fn create(
     let uow_factory = FeatureWriteUoWFactory::new(db_context, event_hub);
     let entity_in: common::entities::Feature = entity.into();
     let strategy = use_cases::OwnerStrategy::Appending;
+    // The register names the entry this call records, and none until it has recorded one: a
+    // call that fails leaves it at None.
+    undo_redo_manager.note_nothing_recorded();
     let mut uc = use_cases::UndoableCreateUseCase::new(uow_factory, strategy);
     let result = uc.execute(&entity_in, owner_id, index)?;
     undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
@@ -74,6 +83,9 @@ pub fn create_multi(
     let entities_in: Vec<common::entities::Feature> =
         entities.iter().map(|dto| dto.into()).collect();
     let strategy = use_cases::OwnerStrategy::Appending;
+    // The register names the entry this call records, and none until it has recorded one: a
+    // call that fails leaves it at None.
+    undo_redo_manager.note_nothing_recorded();
     let mut uc = use_cases::UndoableCreateUseCase::new(uow_factory, strategy);
     let result = uc.execute_multi(&entities_in, owner_id, index)?;
     undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
@@ -111,13 +123,14 @@ pub fn update(
 ) -> Result<FeatureDto> {
     let uow_factory = FeatureWriteUoWFactory::new(db_context, event_hub);
     let entity_in: common::entities::Feature = entity.into();
+    // The register names the entry this call records, and none until it has recorded one: a
+    // call that fails, or that changes nothing, leaves it at None.
+    undo_redo_manager.note_nothing_recorded();
     let mut uc = use_cases::UndoableUpdateUseCase::new(uow_factory);
     let result = uc.execute(&entity_in)?;
     // An update that changed nothing leaves no entry to undo.
     if uc.changed() {
         undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
-    } else {
-        undo_redo_manager.note_nothing_recorded();
     }
     Ok(result.into())
 }
@@ -132,13 +145,14 @@ pub fn update_multi(
     let uow_factory = FeatureWriteUoWFactory::new(db_context, event_hub);
     let entities_in: Vec<common::entities::Feature> =
         entities.iter().map(|dto| dto.into()).collect();
+    // The register names the entry this call records, and none until it has recorded one: a
+    // call that fails, or that changes nothing, leaves it at None.
+    undo_redo_manager.note_nothing_recorded();
     let mut uc = use_cases::UndoableUpdateUseCase::new(uow_factory);
     let result = uc.execute_multi(&entities_in)?;
     // An update that changed nothing leaves no entry to undo.
     if uc.changed() {
         undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
-    } else {
-        undo_redo_manager.note_nothing_recorded();
     }
     Ok(result.into_iter().map(|e| e.into()).collect())
 }
@@ -152,13 +166,14 @@ pub fn update_with_relationships(
 ) -> Result<FeatureDto> {
     let uow_factory = FeatureWriteUoWFactory::new(db_context, event_hub);
     let entity_in: common::entities::Feature = entity.into();
+    // The register names the entry this call records, and none until it has recorded one: a
+    // call that fails, or that changes nothing, leaves it at None.
+    undo_redo_manager.note_nothing_recorded();
     let mut uc = use_cases::UndoableUpdateWithRelationshipsUseCase::new(uow_factory);
     let result = uc.execute(&entity_in)?;
     // An update that changed nothing leaves no entry to undo.
     if uc.changed() {
         undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
-    } else {
-        undo_redo_manager.note_nothing_recorded();
     }
     Ok(result.into())
 }
@@ -173,13 +188,14 @@ pub fn update_with_relationships_multi(
     let uow_factory = FeatureWriteUoWFactory::new(db_context, event_hub);
     let entities_in: Vec<common::entities::Feature> =
         entities.iter().map(|dto| dto.into()).collect();
+    // The register names the entry this call records, and none until it has recorded one: a
+    // call that fails, or that changes nothing, leaves it at None.
+    undo_redo_manager.note_nothing_recorded();
     let mut uc = use_cases::UndoableUpdateWithRelationshipsUseCase::new(uow_factory);
     let result = uc.execute_multi(&entities_in)?;
     // An update that changed nothing leaves no entry to undo.
     if uc.changed() {
         undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
-    } else {
-        undo_redo_manager.note_nothing_recorded();
     }
     Ok(result.into_iter().map(|e| e.into()).collect())
 }
@@ -192,6 +208,9 @@ pub fn remove(
     id: &EntityId,
 ) -> Result<()> {
     let uow_factory = FeatureWriteUoWFactory::new(db_context, event_hub);
+    // The register names the entry this call records, and none until it has recorded one: a
+    // call that fails, or that changes nothing, leaves it at None.
+    undo_redo_manager.note_nothing_recorded();
     let mut uc = use_cases::UndoableRemoveUseCase::new(uow_factory);
     uc.execute(id)?;
     undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
@@ -206,6 +225,9 @@ pub fn remove_multi(
     ids: &[EntityId],
 ) -> Result<()> {
     let uow_factory = FeatureWriteUoWFactory::new(db_context, event_hub);
+    // The register names the entry this call records, and none until it has recorded one: a
+    // call that fails, or that changes nothing, leaves it at None.
+    undo_redo_manager.note_nothing_recorded();
     let mut uc = use_cases::UndoableRemoveUseCase::new(uow_factory);
     uc.execute_multi(ids)?;
     undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
@@ -264,14 +286,15 @@ pub fn set_relationship(
     dto: &FeatureRelationshipDto,
 ) -> Result<()> {
     let uow_factory = FeatureWriteUoWFactory::new(db_context, event_hub);
+    // The register names the entry this call records, and none until it has recorded one: a
+    // call that fails, or that changes nothing, leaves it at None.
+    undo_redo_manager.note_nothing_recorded();
     let mut uc =
         use_cases::UndoableSetRelationshipUseCase::<FeatureRelationshipField, _>::new(uow_factory);
     uc.execute(&dto.id, &dto.field, dto.right_ids.as_slice())?;
     // A write of the list the row holds leaves no entry to undo.
     if uc.changed() {
         undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
-    } else {
-        undo_redo_manager.note_nothing_recorded();
     }
     Ok(())
 }
@@ -291,14 +314,15 @@ pub fn move_relationship(
     new_index: i32,
 ) -> Result<Vec<EntityId>> {
     let uow_factory = FeatureWriteUoWFactory::new(db_context, event_hub);
+    // The register names the entry this call records, and none until it has recorded one: a
+    // call that fails, or that changes nothing, leaves it at None.
+    undo_redo_manager.note_nothing_recorded();
     let mut uc =
         use_cases::UndoableMoveRelationshipUseCase::<FeatureRelationshipField, _>::new(uow_factory);
     let result = uc.execute(id, field, ids_to_move, new_index)?;
     // A move that changed nothing leaves no entry to undo.
     if uc.moved() {
         undo_redo_manager.add_command_to_stack(Box::new(uc), stack_id)?;
-    } else {
-        undo_redo_manager.note_nothing_recorded();
     }
     Ok(result)
 }

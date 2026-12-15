@@ -424,3 +424,130 @@ fn test_optional_and_nested_floats_compare_by_their_bits() {
     write(&mut ctx, Some(-0.0), TaskMark::Wrap(TaskScore::Score(-0.0)));
     assert!(ctx.undo.can_undo(None), "a -0.0 two enums down is not 0.0");
 }
+
+/// A call that fails records nothing either, and says so: it returned before
+/// the register was cleared, which then still named the previous entry.
+#[test]
+fn test_a_write_that_failed_names_no_entry() {
+    const MISSING: u64 = 999_999;
+    let (mut ctx, s) = setup();
+    let task = helpers::create_task(&mut ctx, s.project_id, "T");
+    let real_write = |ctx: &mut TestContext| {
+        let mut row = row_of(ctx, task);
+        row.title = format!("{}+", row.title);
+        task_controller::update(&ctx.db, &ctx.hub, &mut ctx.undo, None, &row.into()).unwrap();
+        assert!(ctx.undo.last_pushed_seq().is_some());
+    };
+    let failing: Vec<(&str, Box<dyn Fn(&mut TestContext) -> bool>)> = vec![
+        (
+            "update",
+            Box::new(move |ctx: &mut TestContext| {
+                let mut row = row_of(ctx, task);
+                row.id = MISSING;
+                task_controller::update(&ctx.db, &ctx.hub, &mut ctx.undo, None, &row.into())
+                    .is_err()
+            }),
+        ),
+        (
+            "update_multi",
+            Box::new(move |ctx: &mut TestContext| {
+                let mut row = row_of(ctx, task);
+                row.id = MISSING;
+                task_controller::update_multi(&ctx.db, &ctx.hub, &mut ctx.undo, None, &[row.into()])
+                    .is_err()
+            }),
+        ),
+        (
+            "update_with_relationships",
+            Box::new(move |ctx: &mut TestContext| {
+                let mut row = row_of(ctx, task);
+                row.category = Some(MISSING);
+                task_controller::update_with_relationships(
+                    &ctx.db,
+                    &ctx.hub,
+                    &mut ctx.undo,
+                    None,
+                    &row,
+                )
+                .is_err()
+            }),
+        ),
+        (
+            "update_with_relationships_multi",
+            Box::new(move |ctx: &mut TestContext| {
+                let mut row = row_of(ctx, task);
+                row.category = Some(MISSING);
+                task_controller::update_with_relationships_multi(
+                    &ctx.db,
+                    &ctx.hub,
+                    &mut ctx.undo,
+                    None,
+                    &[row],
+                )
+                .is_err()
+            }),
+        ),
+        (
+            "set_relationship",
+            Box::new(move |ctx: &mut TestContext| {
+                task_controller::set_relationship(
+                    &ctx.db,
+                    &ctx.hub,
+                    &mut ctx.undo,
+                    None,
+                    &TaskRelationshipDto {
+                        id: task,
+                        field: TaskRelationshipField::Tags,
+                        right_ids: vec![MISSING],
+                    },
+                )
+                .is_err()
+            }),
+        ),
+        (
+            "move_relationship",
+            Box::new(move |ctx: &mut TestContext| {
+                project_controller::move_relationship(
+                    &ctx.db,
+                    &ctx.hub,
+                    &mut ctx.undo,
+                    None,
+                    &s.project_id,
+                    &ProjectRelationshipField::Tasks,
+                    &[MISSING],
+                    0,
+                )
+                .is_err()
+            }),
+        ),
+        (
+            "create",
+            Box::new(move |ctx: &mut TestContext| {
+                let dto = CreateTaskDto {
+                    title: "X".into(),
+                    category: Some(MISSING),
+                    ..Default::default()
+                };
+                task_controller::create(
+                    &ctx.db,
+                    &ctx.hub,
+                    &mut ctx.undo,
+                    None,
+                    &dto,
+                    s.project_id,
+                    -1,
+                )
+                .is_err()
+            }),
+        ),
+    ];
+    for (name, fail) in failing {
+        real_write(&mut ctx);
+        assert!(fail(&mut ctx), "{name}: the call fails");
+        assert_eq!(
+            ctx.undo.last_pushed_seq(),
+            None,
+            "{name}: a call that failed names no entry"
+        );
+    }
+}

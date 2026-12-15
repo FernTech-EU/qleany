@@ -99,6 +99,11 @@ pub fn {{ uc.snake_name }} (
     dto: &{{ uc.dto_in.pascal_name }},
 {%- endif %}
 ) -> Result<{% if uc.dto_out %}{{ uc.dto_out.pascal_name }}{% else %}(){% endif %}> {
+{%- if uc.inner.undoable and not uc.inner.read_only %}
+    // The register names the entry this call records, and none until it has: a call that fails
+    // leaves it at None.
+    undo_redo_manager.note_nothing_recorded();
+{%- endif %}
     let uow_context = {{ uc.pascal_name }}UnitOfWorkFactory::new(db_context, event_hub);
     let mut uc = {{ uc.pascal_name }}UseCase::new(Box::new(uow_context));
 {#- Binding the result only when there is one: a use case with no output DTO
