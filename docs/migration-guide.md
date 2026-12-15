@@ -341,9 +341,9 @@ by `setChangedFunction`, which the controllers set from the use case's new
 `changed()`, that function says so; a `GroupCommand` changed something when one
 of its applied commands did). Until then nothing of the stack changes: the redo
 branch, the size limit and `canUndo()` see nothing of it. A second command, an
-undo or a redo asked while one is in flight waits its turn, in order; a command
-abandoned on a timeout leaves the stack as it was, and its late finish records
-nothing. `push` keeps recording at once (a command already run, as the groups
+undo or a redo asked while one is in flight waits its turn, in order (what a
+timeout, a clear or a cancel does to a command in flight or waiting: see "A
+started C++/Qt command cannot be un-started", below). `push` keeps recording at once (a command already run, as the groups
 of deferred commands are, or one that `execute()` will run), except a command
 already run that changed nothing, which is not recorded. A group of deferred
 commands now counts them as applied (`appliedCount()`), so its undo undoes them
@@ -372,6 +372,112 @@ before the first load). Regenerate
 `common/direct_access/use_case_helpers/move_relationship_ids_uc.h` and
 `set_relationship_ids_uc.h` (C++/Qt); in Rust also
 `common/src/direct_access/use_cases/set_relationship.rs` and `update.rs`.
+
+### Changed (C++/Qt): a started command cannot be un-started
+
+C++/Qt. The undo stack follows one rule, stated in `UndoRedoStack`'s class
+comment: a command whose worker has started cannot be un-started, so when it
+finishes having changed something the change is recorded, whatever the stack or
+the caller decided meanwhile; a command that has not started can always be
+dropped, and its waiter is told at once (`finished(false)`, then
+`finishedWithResult` with an error of category `UserCancelledError`). Before, a
+timeout, a clear or `cancelAllCommands` could let a command commit with no undo
+entry and its caller told it failed (a retry then created a second row), and a
+queued command's waiter could sit out its whole timeout.
+
+- **Timeouts.** `UndoRedoSystem::executeCommandAsync`'s timeout starts when the
+  command starts, not while it waits behind another (a burst of calls no longer
+  times out everything after the first). When it elapses the result is
+  `std::nullopt` and the command goes on: it is recorded when it ends, if it
+  changed something, and its outcome reaches `commandExecuted` and
+  `commandExecutedWithResult`. It was dropped from the stack, and its commit
+  left no undo entry. The controller helpers (`executeUndoableCommand`,
+  `executeNotUndoableCommand`, `executeDeferredCommand`, their `Void` forms,
+  `rollbackDeferredCommands`) no longer report a timeout as a failure: they log
+  that the command is still running, wait for its outcome and return it. Their
+  `timeoutMs` is now the delay before that log line; a command whose worker
+  never ends keeps its caller waiting (it kept its stack busy before as well).
+  `stackSizeChanged` is emitted once the wait is over.
+- **`popCommand`** of the command in flight returns `false` and leaves it to be
+  recorded when it ends (it returned `true` and the command's finish was
+  ignored). A run still queued is dropped and its waiter told; a command on top
+  of the undo or redo side is removed, as before.
+- **`clear()`** drops every request still queued: a run's waiter is told at
+  once, and an undo, a redo or an execute is forgotten (queued runs used to
+  stay, run and be recorded on the cleared stack). The command in flight is
+  recorded on the emptied history when it ends, if it changed something.
+  `UndoRedoManager::clearStack`, `clearAllStacks` and `removeStack` clear the
+  same way, then destroy an idle stack; a stack with a command in flight is kept,
+  empty, so that what the command changes is recorded (it was destroyed, which
+  lost that change, and with it any queued command, whose caller waited out its
+  timeout). `cancelAllCommands()` is `clear()` on every stack and keeps the
+  stacks (it disconnected the command in flight, whose commit was then never
+  recorded, and dropped the queue without telling anyone).
+- **`isBusy()`** is true while a command is in flight or a request waits. In a
+  slot connected to `commandFinished` the command that finished no longer
+  counts, but one waiting does (it read `false` there). The stack emits
+  `commandFinished` and `commandFinishedWithResult` before it starts the next
+  request.
+- **Not-undoable commands** (`executeNotUndoableCommand`, used by feature use
+  cases neither `undoable` nor `read_only`) run off any stack, as
+  `executeDeferredCommand` does. They shared stack `-1` and cleared it on
+  success, which destroyed a second call queued behind the first (it never ran,
+  and its caller got a failure after its timeout). They no longer reach
+  `UndoRedoSystem::commandExecuted`.
+- **`UndoRedoCommand`** gains `executionState()` (`Idle`, `Queued`, `Running`,
+  `Done`), `executionStateChanged()`, `lastStepSucceeded()`, `markQueued()` and
+  `drop(reason)` (both called by a stack), and the protected `beginStep()` and
+  `endStep(result)`. A subclass that overrides `asyncExecute`, `asyncUndo` or
+  `asyncRedo` must end each step with `endStep`, which emits `finished`, then
+  `finishedWithResult`, then `executionStateChanged`: the stack now follows
+  `finishedWithResult`. `asyncUndo` of a command never executed finishes with
+  failure (it returned without finishing, and the stack stayed busy for ever,
+  for instance after a `push` of a command not yet executed followed by
+  `undo()`). `cancel()` now only stops a step whose worker has not started: it
+  cancelled the future, which dropped a finished worker's result.
+- **`GroupCommand`** covers every command it applied. Under
+  `ContinueOnFailure` the commands after a failure ran but were outside the
+  group's undo and redo, and outside `changedSomething()`; they are now covered.
+  `appliedCount()` counts the commands applied (not necessarily the oldest),
+  and the new `isApplied(index)` says which. An empty group counts as run, so
+  `push` no longer records it. A second `asyncExecute` of a group that ran is a
+  redo, as for any command (it ran every child again); `asyncUndo` of a group
+  that never ran fails. A failed execute's report names the command that failed
+  and says how many stay applied (an undo of the group undoes them), or that
+  they were undone (`RollbackAll`); one whose rollback failed has severity
+  `Critical`.
+
+`push` is unchanged and still records a command at once: one already executed,
+or one `execute()` will run. Recording ends the redo branch then, even if that
+later `execute()` fails. `run` (`UndoRedoManager::runCommand`) records only a
+command that ran and changed something; the generated controllers use it.
+
+Regenerate `common/undo_redo/*` and `common/controller_command_helpers.h`
+(which now includes `undo_redo/undo_redo_system.h` itself), and
+`tests/undo_redo/tst_enhanced_undo_redo.cpp`.
+
+### Fixed (C++/Qt): the SQLite store lost the sign of a zero and every NaN
+
+C++/Qt. A float column was declared `REAL`. SQLite stores a whole number
+written to a column of `REAL` affinity as an integer, so -0.0 read back as 0.0;
+and it has no NaN, so a NaN was bound as NULL and read back as 0.0 (`nullopt`
+for an optional float). A list of floats went through JSON, which has neither.
+A float column is now declared `BLOB` (no affinity): a number is stored as a
+`REAL`, -0.0 included, and a NaN as the 8 bytes of its double. In a list, NaN,
+the infinities and -0.0 are written as the strings `"NaN"`, `"Infinity"`,
+`"-Infinity"` and `"-0"`. Values already stored read back as before. A table
+created by an earlier version keeps its `REAL` columns (`CREATE TABLE IF NOT
+EXISTS`): a NaN is kept there too, a -0.0 still reads back as 0.0. The Rust
+store, in memory, always kept a float's bits. Regenerate
+`common/direct_access/*/*_table.cpp` and `table_definitions.h`.
+
+### Fixed (Rust): a feature DTO enum reaching a float through other enums
+
+Rust. A feature DTO enum whose variant names an entity enum that holds a float
+only through another enum (`Marked(TaskMark)`, `TaskMark::Wrap(TaskScore)`,
+`TaskScore::Score(f64)`), or names another DTO enum that does, derived `Eq`, and
+the generated crate did not compile. It now derives `PartialEq` alone, as one
+holding an `f64` itself did. Regenerate the feature's `dtos.rs`.
 
 ### Fixed: removing an entity said nothing about the entities that pointed at it
 

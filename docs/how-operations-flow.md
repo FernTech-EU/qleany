@@ -20,7 +20,7 @@ Commands are operations that modify data. There are two flavors:
 
 - **Undoable commands**: modify entities marked `undoable: true` in the manifest. They are executed through the undo/redo system, which keeps them on a named stack for later undo/redo. Each use case captures enough state to reverse itself.
 
-- **Not-undoable commands**: same machinery, same pipeline, but they live on a dedicated throwaway stack (size 1 in C++/Qt, `stack_id: None` maps to global stack 0 in Rust). After execution, the stack is cleared. You get the transactional safety without the history.
+- **Not-undoable commands**: same machinery, same pipeline, without the history. In C++/Qt they run off any stack, as a deferred command does, so two calls at once run side by side. In Rust, `UNTRACKED_STACK_ID` drops the command at the door (`stack_id: None` means the global stack 0). You get the transactional safety without the history.
 
 ### C++/Qt Command Flow
 
@@ -443,52 +443,23 @@ The exception thrown by the use case (after it has already rolled back its own t
 
 #### Undo/redo stack: failure recovery
 
-The `UndoRedoStack` moves commands between stacks *before* the async operation runs. On failure, `onCommandFinished(false)` restores the stacks:
+A stack runs one command at a time. A command the controllers run (`UndoRedoStack::run`) is recorded only once it has finished, and only if it changed something: a command that failed, which rolled its transaction back, leaves no trace. An undo moves its command to the redo side before it starts, and a redo to the undo side; when the step fails, the command goes back where it was, so the user can retry. A legacy `push` records at once, and an `execute()` that fails drops that entry.
 
-- **Execute fails:** The command was left at the top of `m_undoStack` (it was already pushed there). On failure, the stack **pops and drops it**. The command is gone, a failed execute should leave no trace.
-
-- **Undo fails:** The command was moved from `m_undoStack` to `m_redoStack` before `asyncUndo()`. On failure, the command is **moved back from redo to undo**, restoring the stack to its pre-undo state. The use case's catch block already rolled back the transaction, so the database is unchanged. The user can retry the undo.
-
-- **Redo fails:** The command was moved from `m_redoStack` to `m_undoStack` before `asyncRedo()`. On failure, the stack **pops and drops it**. Same as execute failure.
-
-```cpp
-void UndoRedoStack::onCommandFinished(bool success)
-{
-    if (!success)
-    {
-        if (!m_redoStack.isEmpty() && m_redoStack.top() == m_currentCommand)
-        {
-            // Undo failed: move command back from redo to undo stack
-            auto cmd = m_redoStack.pop();
-            m_undoStack.push(cmd);
-        }
-        else if (!m_undoStack.isEmpty() && m_undoStack.top() == m_currentCommand)
-        {
-            // Execute or redo failed: drop command from undo stack
-            m_undoStack.pop();
-        }
-    }
-    m_currentCommand.reset();
-    updateState();
-    Q_EMIT commandFinished(success);
-}
-```
+A command whose worker has started cannot be un-started: when it ends having changed something it is recorded, even after a timeout, a `clear()` or a `cancelAllCommands()`. A command still waiting its turn can be dropped, and its waiter is told at once.
 
 #### Controller level: defaults on failure + error signals
 
-The controller coroutine `co_await`s the undo/redo system with a timeout. Each command helper takes an `onError` callback that the controller wires to the appropriate event registry:
+The controller coroutine `co_await`s the undo/redo system. Each command helper takes an `onError` callback that the controller wires to the appropriate event registry:
 
 ```cpp
 std::optional<bool> success = co_await undoRedoSystem->executeCommandAsync(
     command, timeoutMs, undoRedoStackId);
 
-if (!success.has_value()) [[unlikely]]        // timeout
-{
-    QString msg = commandName + " timed out"_L1;
-    qWarning() << msg;
-    if (onError) onError(commandName, msg);   // signal-based error reporting
-    co_return ResultT{};                      // default-constructed result
-}
+// Still running after the timeout: it cannot be un-started, and it is
+// recorded when it ends if it changed something. Wait for its outcome.
+if (!success.has_value()) [[unlikely]]
+    success = co_await awaitStepOutcome(command, 0);
+
 if (!success.value()) [[unlikely]]            // execution failed
 {
     QString msg = "Failed to execute "_L1 + commandName;
@@ -499,7 +470,7 @@ if (!success.value()) [[unlikely]]            // execution failed
 co_return result;                             // success
 ```
 
-On timeout or failure, the controller returns a default-constructed result (empty list, default DTO) *and* invokes the `onError` callback. The callback is a lambda that calls `publishError()` on the appropriate event registry (`EventRegistry` for entity controllers, `FeatureEventRegistry` for feature controllers), which emits `errorOccurred(commandName, errorMessage)`. Both registries forward this signal to `ServiceLocator::errorOccurred`, giving the UI a single subscription point for all command errors:
+On failure, the controller returns a default-constructed result (empty list, default DTO) *and* invokes the `onError` callback. A timeout is not a failure: the command goes on, the controller logs that it is still running and returns its outcome when it ends. The callback is a lambda that calls `publishError()` on the appropriate event registry (`EventRegistry` for entity controllers, `FeatureEventRegistry` for feature controllers), which emits `errorOccurred(commandName, errorMessage)`. Both registries forward this signal to `ServiceLocator::errorOccurred`, giving the UI a single subscription point for all command errors:
 
 ```
 Controller onError lambda

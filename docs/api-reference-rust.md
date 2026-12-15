@@ -361,6 +361,8 @@ Feature controllers are free functions for custom use cases grouped by feature. 
 
 ### Generated Functions
 
+The DTOs of a feature derive `PartialEq`, and `Eq` unless they hold a float: an `f64` field, or an enum that reaches one, directly or through the entity enums, entities and feature DTO enums its variants name (`Marked(TaskMark)` where `TaskMark::Wrap(TaskScore)` and `TaskScore::Score(f64)`).
+
 For each use case defined in the manifest, the controller generates a function. The shape depends on the use case configuration:
 
 #### Standard use case (with input DTO, with output DTO)

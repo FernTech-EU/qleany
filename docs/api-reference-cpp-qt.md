@@ -26,6 +26,12 @@ int stackId = controller->undoRedoStackId();
 
 Dependencies (`DbContext`, `EventRegistry`, `UndoRedoSystem`) are resolved automatically from `ServiceLocator` at construction time.
 
+### Timeouts, clears and the undo stack
+
+A write runs on its stack one command at a time, and is recorded once it has run, if it changed something. A command whose worker has started cannot be un-started: a controller call returns the command's true outcome, however long it takes. Its timeout (`kDefaultCommandTimeoutMs`) only starts when the command starts, and when it elapses the call logs that the command is still running and keeps waiting; it reports no failure (`errorOccurred` is for a command that failed). `UndoRedoSystem::executeCommandAsync` itself returns `std::nullopt` then, and the command goes on: it is recorded when it ends, and `commandExecuted` / `commandExecutedWithResult` announce its outcome.
+
+`UndoRedoManager::clearStack`, `clearAllStacks`, `removeStack` and `cancelAllCommands` drop every request still waiting (a waiting call returns its failure at once) and empty the history. A command already running is recorded on the emptied stack when it ends, if it changed something; that stack is kept until then. `UndoRedoStack::isBusy()` says whether a command is running or waiting. A float, scalar, optional or in a list, reads back from the store as written: -0.0 stays negative and a NaN stays a NaN.
+
 ### CRUD Methods
 
 All CRUD methods return `QCoro::Task<T>`.
