@@ -47,6 +47,61 @@ bool UndoRedoCommand::wasExecuted() const
     return m_wasAlreadyExecuted;
 }
 
+UndoRedoCommand::ExecutionState UndoRedoCommand::executionState() const
+{
+    return m_state;
+}
+
+bool UndoRedoCommand::lastStepSucceeded() const
+{
+    return m_lastStepSucceeded;
+}
+
+void UndoRedoCommand::markQueued()
+{
+    if (m_state == ExecutionState::Running)
+        return;
+    m_state = ExecutionState::Queued;
+    Q_EMIT executionStateChanged();
+}
+
+void UndoRedoCommand::drop(const QString &reason)
+{
+    if (m_state == ExecutionState::Running)
+        return;
+    endStep(Result<void>(reason, ErrorCategory::UserCancelledError));
+}
+
+void UndoRedoCommand::beginStep()
+{
+    m_cancelRequested = std::make_shared<std::atomic<bool>>(false);
+    m_state = ExecutionState::Running;
+    Q_EMIT executionStateChanged();
+}
+
+void UndoRedoCommand::endStep(const Result<void> &result)
+{
+    m_state = ExecutionState::Done;
+    m_lastStepSucceeded = result.isSuccess();
+    Q_EMIT finished(result.isSuccess());
+    Q_EMIT finishedWithResult(result);
+    Q_EMIT executionStateChanged();
+}
+
+namespace
+{
+// The result of a watched step. A task that ran has a result, even if its future was cancelled
+// meanwhile (cancelling cannot stop a running task): that result is the truth. A future cancelled
+// before its task ran has none: that step failed and changed nothing, and still finishes, so that
+// whoever waits for it is told.
+Result<void> resultOf(QFutureWatcher<Result<void>> *watcher)
+{
+    if (watcher->future().resultCount() > 0)
+        return watcher->future().result();
+    return Result<void>("the step was cancelled before it ran"_L1, ErrorCategory::UserCancelledError);
+}
+} // namespace
+
 void UndoRedoCommand::asyncExecute()
 {
     if (m_wasAlreadyExecuted)
@@ -56,13 +111,19 @@ void UndoRedoCommand::asyncExecute()
         return;
     }
 
+    beginStep();
     if (m_executeFunction)
     {
         // Use QPointer to prevent use-after-free
         QPointer<UndoRedoCommand> safeThis(this);
         auto executeFunction = m_executeFunction; // Copy function to avoid capture issues
 
-        auto future = QtConcurrent::run([safeThis, executeFunction]() -> Result<void> {
+        auto cancelRequested = m_cancelRequested;
+        auto future = QtConcurrent::run([safeThis, executeFunction, cancelRequested]() -> Result<void> {
+            if (cancelRequested->load())
+            {
+                return Result<void>("the step was cancelled before it ran"_L1, ErrorCategory::UserCancelledError);
+            }
             if (safeThis.isNull())
             {
                 return Result<void>("Command object destroyed during execution"_L1, ErrorCategory::ExecutionError);
@@ -90,8 +151,7 @@ void UndoRedoCommand::asyncExecute()
         // No execute function, emit finished signal immediately
         m_wasAlreadyExecuted = true;
         m_executeSucceeded = true;
-        Q_EMIT finished(true);
-        Q_EMIT finishedWithResult(Result<void>());
+        endStep(Result<void>());
     }
 }
 
@@ -99,16 +159,26 @@ void UndoRedoCommand::asyncUndo()
 {
     if (!m_wasAlreadyExecuted)
     {
+        // Nothing to undo. The step still finishes, with failure: a stack waiting for it must not
+        // wait for ever.
         qCritical() << "Command not yet executed, cannot undo."_L1;
+        endStep(Result<void>("cannot undo a command that has not been executed"_L1, ErrorCategory::ValidationError));
         return;
     }
+
+    beginStep();
 
     if (m_undoFunction)
     {
         QPointer<UndoRedoCommand> safeThis(this);
         auto undoFunction = m_undoFunction;
 
-        auto future = QtConcurrent::run([safeThis, undoFunction]() -> Result<void> {
+        auto cancelRequested = m_cancelRequested;
+        auto future = QtConcurrent::run([safeThis, undoFunction, cancelRequested]() -> Result<void> {
+            if (cancelRequested->load())
+            {
+                return Result<void>("the step was cancelled before it ran"_L1, ErrorCategory::UserCancelledError);
+            }
             if (safeThis.isNull())
             {
                 return Result<void>("Command object destroyed during undo"_L1, ErrorCategory::ExecutionError);
@@ -132,8 +202,7 @@ void UndoRedoCommand::asyncUndo()
     else
     {
         // No undo function, emit finished signal immediately
-        Q_EMIT finished(true);
-        Q_EMIT finishedWithResult(Result<void>());
+        endStep(Result<void>());
     }
 }
 
@@ -146,12 +215,19 @@ void UndoRedoCommand::asyncRedo()
         return;
     }
 
+    beginStep();
+
     if (m_redoFunction)
     {
         QPointer<UndoRedoCommand> safeThis(this);
         auto redoFunction = m_redoFunction;
 
-        auto future = QtConcurrent::run([safeThis, redoFunction]() -> Result<void> {
+        auto cancelRequested = m_cancelRequested;
+        auto future = QtConcurrent::run([safeThis, redoFunction, cancelRequested]() -> Result<void> {
+            if (cancelRequested->load())
+            {
+                return Result<void>("the step was cancelled before it ran"_L1, ErrorCategory::UserCancelledError);
+            }
             if (safeThis.isNull())
             {
                 return Result<void>("Command object destroyed during redo"_L1, ErrorCategory::ExecutionError);
@@ -175,8 +251,7 @@ void UndoRedoCommand::asyncRedo()
     else
     {
         // No redo function, emit finished signal immediately
-        Q_EMIT finished(true);
-        Q_EMIT finishedWithResult(Result<void>());
+        endStep(Result<void>());
     }
 }
 
@@ -192,20 +267,10 @@ void UndoRedoCommand::setText(const QString &newText)
 
 void UndoRedoCommand::cancel()
 {
-    if (m_executeWatcher && m_executeWatcher->isRunning())
-    {
-        m_executeWatcher->cancel();
-    }
-
-    if (m_undoWatcher && m_undoWatcher->isRunning())
-    {
-        m_undoWatcher->cancel();
-    }
-
-    if (m_redoWatcher && m_redoWatcher->isRunning())
-    {
-        m_redoWatcher->cancel();
-    }
+    // Not QFuture::cancel(): a future cancelled while its task runs drops the task's result, and
+    // the truth about what the task changed would be lost. The flag is read by the task before it
+    // calls the step's function, never after.
+    m_cancelRequested->store(true);
 }
 
 bool UndoRedoCommand::canMergeWith(const std::shared_ptr<UndoRedoCommand> &other) const
@@ -224,7 +289,7 @@ void UndoRedoCommand::onExecuteFinished()
 {
     if (m_executeWatcher->isFinished())
     {
-        auto result = m_executeWatcher->result();
+        auto result = resultOf(m_executeWatcher);
 
         // Mark as executed regardless of success/failure - execute was attempted
         // and undo should be allowed to clean up any partial state
@@ -241,8 +306,7 @@ void UndoRedoCommand::onExecuteFinished()
                       << "Error Code:"_L1 << result.errorCode();
         }
         
-        Q_EMIT finished(result.isSuccess());
-        Q_EMIT finishedWithResult(result);
+        endStep(result);
     }
 }
 
@@ -250,7 +314,7 @@ void UndoRedoCommand::onRedoFinished()
 {
     if (m_redoWatcher->isFinished())
     {
-        auto result = m_redoWatcher->result();
+        auto result = resultOf(m_redoWatcher);
         
         // Log detailed error information if operation failed
         if (!result.isSuccess())
@@ -262,8 +326,7 @@ void UndoRedoCommand::onRedoFinished()
                       << "Error Code:"_L1 << result.errorCode();
         }
         
-        Q_EMIT finished(result.isSuccess());
-        Q_EMIT finishedWithResult(result);
+        endStep(result);
     }
 }
 
@@ -271,7 +334,7 @@ void UndoRedoCommand::onUndoFinished()
 {
     if (m_undoWatcher->isFinished())
     {
-        auto result = m_undoWatcher->result();
+        auto result = resultOf(m_undoWatcher);
 
         if (result.isSuccess())
         {
@@ -288,8 +351,7 @@ void UndoRedoCommand::onUndoFinished()
                       << "Error Code:"_L1 << result.errorCode();
         }
         
-        Q_EMIT finished(result.isSuccess());
-        Q_EMIT finishedWithResult(result);
+        endStep(result);
     }
 }
 

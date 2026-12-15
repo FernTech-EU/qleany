@@ -151,26 +151,45 @@ QCoro::Task<std::optional<bool>> UndoRedoSystem::executeCommandAsync(std::shared
     // Run first, record once it has finished and changed something
     m_manager->runCommand(command, stackId);
 
-    // Wait for the specific command to finish using QCoro
-    auto success =
-        co_await qCoro(command.get(), &UndoRedoCommand::finished, std::chrono::milliseconds(millisecondsTimeout));
+    // The timeout bounds the run, not the wait for its turn: while the command is queued behind
+    // others it is not timed. A command dropped before it starts (clear, popCommand,
+    // cancelAllCommands) finishes at once, with failure.
+    while (command->executionState() == UndoRedoCommand::ExecutionState::Queued)
+        co_await qCoro(command.get(), &UndoRedoCommand::executionStateChanged);
+
+    if (command->executionState() == UndoRedoCommand::ExecutionState::Running)
+    {
+        QElapsedTimer running;
+        running.start();
+        while (command->executionState() == UndoRedoCommand::ExecutionState::Running)
+        {
+            const qint64 left = millisecondsTimeout - running.elapsed();
+            if (left <= 0)
+                break;
+            co_await qCoro(command.get(), &UndoRedoCommand::executionStateChanged, std::chrono::milliseconds(left));
+        }
+    }
+
+    std::optional<bool> success;
+    if (command->executionState() == UndoRedoCommand::ExecutionState::Done)
+        success = command->lastStepSucceeded();
+    else if (command->executionState() == UndoRedoCommand::ExecutionState::Idle)
+        success = false;
 
     // Emit execution time signal
     qint64 executionTime = timer.elapsed();
     Q_EMIT commandExecutionTime(command->text(), executionTime);
 
-    // Emit stack size change signal
+    // Emit stack size change signal, once the wait is over
     Q_EMIT stackSizeChanged(stackId, m_manager->undoCount(stackId), m_manager->redoCount(stackId));
 
-    if (!success)
+    if (!success.has_value())
     {
-        qWarning() << "Timeout reached while waiting for command to finish:" << command->text();
-        qDebug() << "The command could not be completed in the allotted time.";
-
-        // Abandon the timed-out command: it was not recorded, and its late finish records
-        // nothing. The thread pool task may still be running; the database write lock prevents
-        // concurrent DB access.
-        m_manager->popCommand(command, stackId);
+        // Started and still running: it cannot be un-started. It goes on; when it finishes it is
+        // recorded if it changed something, and its outcome is announced by commandExecuted and
+        // commandExecutedWithResult. The caller gets no outcome (nullopt) and may keep waiting
+        // for the command's finished signal.
+        qWarning() << "Still running after the timeout:" << command->text() << millisecondsTimeout << "ms";
     }
 
     // decrementOnExit will automatically decrement m_activeOperations

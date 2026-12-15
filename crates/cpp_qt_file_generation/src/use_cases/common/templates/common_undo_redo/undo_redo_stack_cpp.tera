@@ -10,7 +10,9 @@ UndoRedoStack::UndoRedoStack(QObject *parent) : QObject(parent)
 {
 }
 
-// How the stack works with commands that take time.
+// How the stack works with commands that take time. The rule is the class comment's: a started
+// command cannot be un-started, and what it changed is recorded; one not started can be dropped,
+// and its waiter is told at once.
 //
 // A stack runs one command at a time. An undo, a redo, an execute or a run asked while a command
 // is in flight waits in a queue, in the order asked, and starts when the command before it has
@@ -19,8 +21,9 @@ UndoRedoStack::UndoRedoStack(QObject *parent) : QObject(parent)
 //
 // run() is how the generated controllers record a command: it executes first and is recorded
 // only once it has finished and changed something. Until then the stack is left as it is: the
-// redo branch, the size limit and canUndo() see nothing of it. One that changed nothing, failed
-// before changing anything, or was abandoned on a timeout (popCommand) leaves no trace.
+// redo branch, the size limit and canUndo() see nothing of it. One that changed nothing or
+// failed (a failed command changes nothing) leaves no trace; one dropped before it started never
+// ran.
 //
 // push() records a command at once, as it always has: one already executed (the commands of a
 // group run by executeDeferredCommand), or one execute() will run. A command that has already run
@@ -53,6 +56,7 @@ void UndoRedoStack::run(std::shared_ptr<UndoRedoCommand> command)
     }
 
     QMutexLocker locker(&m_mutex);
+    command->markQueued();
     m_queue.append(Request{Step::Run, command});
     startNext();
 }
@@ -72,7 +76,7 @@ bool UndoRedoStack::canRedo() const
 bool UndoRedoStack::isBusy() const
 {
     QMutexLocker locker(&m_mutex);
-    return m_busy;
+    return m_busy || !m_queue.isEmpty();
 }
 
 void UndoRedoStack::execute()
@@ -134,8 +138,7 @@ void UndoRedoStack::startNext()
         m_busy = true;
         m_currentCommand = command;
         m_currentStep = request.step;
-        connect(command.get(), &UndoRedoCommand::finished, this, &UndoRedoStack::onCommandFinished,
-                Qt::UniqueConnection);
+        m_currentEpoch = m_epoch;
         connect(command.get(), &UndoRedoCommand::finishedWithResult, this, &UndoRedoStack::onCommandFinishedWithResult,
                 Qt::UniqueConnection);
         updateState();
@@ -163,26 +166,22 @@ void UndoRedoStack::clear()
 
     m_undoStack.clear();
     m_redoStack.clear();
-    // Undos, redos and executes asked and not yet started have nothing left to act on. Runs are
-    // new history, and still run.
-    m_queue.erase(std::remove_if(m_queue.begin(), m_queue.end(),
-                                 [](const Request &request) { return request.step != Step::Run; }),
-                  m_queue.end());
+    ++m_epoch;
+
+    // Nothing waiting has started: all of it is dropped. A run's waiter is told at once; an undo,
+    // a redo or an execute has nothing left to act on. The command in flight goes on, and is
+    // recorded on the emptied history if it changes something (onCommandFinishedWithResult).
+    QList<std::shared_ptr<UndoRedoCommand>> dropped;
+    for (const Request &request : std::as_const(m_queue))
+    {
+        if (request.step == Step::Run)
+            dropped.append(request.command);
+    }
+    m_queue.clear();
 
     updateState();
-}
-
-void UndoRedoStack::cancelInFlight()
-{
-    QMutexLocker locker(&m_mutex);
-    if (m_currentCommand)
-    {
-        disconnect(m_currentCommand.get(), nullptr, this, nullptr);
-        m_currentCommand->cancel();
-        m_currentCommand.reset();
-    }
-    m_busy = false;
-    m_queue.clear();
+    for (const auto &command : std::as_const(dropped))
+        command->drop("\"%1\" was dropped before it started: its undo history was cleared"_L1.arg(command->text()));
 }
 
 bool UndoRedoStack::popCommand(const std::shared_ptr<UndoRedoCommand> &command)
@@ -194,43 +193,21 @@ bool UndoRedoStack::popCommand(const std::shared_ptr<UndoRedoCommand> &command)
         return false;
     }
 
-    // Disconnect the command so its late finished signal doesn't interfere
-    disconnect(command.get(), &UndoRedoCommand::finished, this, &UndoRedoStack::onCommandFinished);
-    disconnect(command.get(), &UndoRedoCommand::finishedWithResult, this, &UndoRedoStack::onCommandFinishedWithResult);
-
-    // A run abandoned (on a timeout): it was never recorded, so the stack is as it was. Its
-    // thread may still finish; nothing of it is recorded then either.
-    for (qsizetype i = 0; i < m_queue.size(); ++i)
-    {
-        if (m_queue.at(i).command == command)
-        {
-            m_queue.removeAt(i);
-            return true;
-        }
-    }
+    // Started: it cannot be un-started. It is recorded when it finishes, if it changed something.
     if (m_currentCommand == command)
     {
-        const bool wasRun = m_currentStep == Step::Run;
-        m_currentCommand.reset();
-        m_busy = false;
-        bool popped = wasRun;
-        if (!wasRun)
+        return false;
+    }
+
+    // A run waiting its turn: dropped, and its waiter told at once
+    for (qsizetype i = 0; i < m_queue.size(); ++i)
+    {
+        if (m_queue.at(i).step == Step::Run && m_queue.at(i).command == command)
         {
-            // An execute, undo or redo that timed out: its entry leaves the stack, as before
-            if (!m_undoStack.isEmpty() && m_undoStack.top() == command)
-            {
-                m_undoStack.pop();
-                popped = true;
-            }
-            else if (!m_redoStack.isEmpty() && m_redoStack.top() == command)
-            {
-                m_redoStack.pop();
-                popped = true;
-            }
+            m_queue.removeAt(i);
+            command->drop("\"%1\" was taken off its stack before it started"_L1.arg(command->text()));
+            return true;
         }
-        updateState();
-        startNext();
-        return popped;
     }
 
     // Remove from undo stack
@@ -241,7 +218,7 @@ bool UndoRedoStack::popCommand(const std::shared_ptr<UndoRedoCommand> &command)
         return true;
     }
 
-    // Remove from redo stack (in case undo was attempted and timed out)
+    // Remove from redo stack
     if (!m_redoStack.isEmpty() && m_redoStack.top() == command)
     {
         m_redoStack.pop();
@@ -322,52 +299,78 @@ bool UndoRedoStack::isAutoCleanupEnabled() const
     return m_autoCleanupEnabled;
 }
 
-void UndoRedoStack::onCommandFinished(bool success)
+void UndoRedoStack::onCommandFinishedWithResult(const Result<void> &result)
 {
-    // Only the command in flight speaks for the stack: a late finish of one abandoned on a
-    // timeout, or of one finishing outside the stack, changes nothing
+    QMutexLocker locker(&m_mutex);
+
+    // Only the command in flight speaks for the stack: a finish of one that ran outside the stack
+    // (a command recorded here and undone by hand, say) changes nothing
     if (!m_currentCommand || sender() != m_currentCommand.get())
         return;
 
-    // The command emits finishedWithResult after this: keep it alive until it has, even when the
-    // stack lets go of it here and no one else holds it (executeCommand of a dropped pointer)
+    // Keep the command alive until it has finished emitting (it announces its state change after
+    // this), even when the stack lets go of it here and no one else holds it
     const auto finishing = m_currentCommand;
+    const bool success = result.isSuccess();
+    // A clear() while it ran emptied the history: its entry is gone, and what it changed is
+    // recorded anew
+    const bool cleared = m_currentEpoch != m_epoch;
 
     switch (m_currentStep)
     {
     case Step::Undo:
-        if (!success && !m_redoStack.isEmpty() && m_redoStack.top() == m_currentCommand)
+        if (!success && !cleared && !m_redoStack.isEmpty() && m_redoStack.top() == finishing)
         {
-            // Undo failed: move command back from redo to undo stack
+            // Undo failed (or the command had never been executed): back to the undo stack
             m_undoStack.push(m_redoStack.pop());
+        }
+        else if (success && cleared)
+        {
+            // The undo is done: a redo can apply the command again
+            m_redoStack.push(finishing);
         }
         break;
     case Step::Redo:
-        if (!success && !m_undoStack.isEmpty() && m_undoStack.top() == m_currentCommand)
+        if (!success && !cleared && !m_undoStack.isEmpty() && m_undoStack.top() == finishing)
         {
             // Redo failed: move command back from undo to redo stack, where a later redo finds it
             m_redoStack.push(m_undoStack.pop());
         }
+        else if (success && cleared)
+        {
+            m_undoStack.push(finishing);
+        }
         break;
     case Step::Execute:
-        if (!success && !m_undoStack.isEmpty() && m_undoStack.top() == m_currentCommand)
+        if (!success && !cleared && !m_undoStack.isEmpty() && m_undoStack.top() == finishing)
         {
             // Execute failed: drop command from undo stack
             m_undoStack.pop();
+        }
+        else if (cleared && finishing->changedSomething())
+        {
+            record(finishing);
         }
         break;
     case Step::Run:
         // Recorded only now, and only if the store holds a change from it: one that succeeded and
         // changed something, or a group that failed after some of its commands were applied
-        if (m_currentCommand->changedSomething())
-            record(m_currentCommand);
+        if (finishing->changedSomething())
+            record(finishing);
         break;
     }
 
     m_currentCommand.reset();
     m_busy = false;
     updateState();
+
+    // A slot that asks for more (run, undo...) only queues it: it starts below, after both
+    // signals, so that no other command's finish is announced in between
+    const bool wasStarting = m_starting;
+    m_starting = true;
     Q_EMIT commandFinished(success);
+    Q_EMIT commandFinishedWithResult(result);
+    m_starting = wasStarting;
     QMetaObject::invokeMethod(this, [finishing]() {}, Qt::QueuedConnection);
     startNext();
 }
@@ -404,11 +407,6 @@ void UndoRedoStack::record(const std::shared_ptr<UndoRedoCommand> &command)
             m_undoStack.removeFirst();
         }
     }
-}
-
-void UndoRedoStack::onCommandFinishedWithResult(const Result<void> &result)
-{
-    Q_EMIT commandFinishedWithResult(result);
 }
 
 void UndoRedoStack::updateState()

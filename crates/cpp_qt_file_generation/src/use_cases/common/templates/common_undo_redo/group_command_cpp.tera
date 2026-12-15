@@ -6,26 +6,26 @@
 namespace {{ s.global.application_pascal_name }}::Common::UndoRedo
 {
 
-GroupCommand::GroupCommand(const QString &text, QObject *parent)
-    : UndoRedoCommand(text, parent), m_currentCommandIndex(-1), m_executionInProgress(false), m_successfulCommands(0)
+GroupCommand::GroupCommand(const QString &text, QObject *parent) : UndoRedoCommand(text, parent)
 {
 }
 
+// A command added already executed is covered and applied: an undo of the group undoes it. The
+// group has run when all its commands were added executed.
 void GroupCommand::addCommand(std::shared_ptr<UndoRedoCommand> command)
 {
-    if (command && !m_executionInProgress)
-    {
-        m_commands.append(command);
-        recountApplied();
-    }
+    insertCommand(m_commands.size(), std::move(command));
 }
 
 void GroupCommand::insertCommand(int index, std::shared_ptr<UndoRedoCommand> command)
 {
     if (command && !m_executionInProgress && index >= 0 && index <= m_commands.size())
     {
+        const bool executed = command->wasExecuted();
         m_commands.insert(index, command);
-        recountApplied();
+        m_covered.insert(index, executed);
+        m_applied.insert(index, executed);
+        m_hasRun = std::all_of(m_covered.cbegin(), m_covered.cend(), [](bool covered) { return covered; });
     }
 }
 
@@ -34,7 +34,8 @@ void GroupCommand::removeCommand(int index)
     if (!m_executionInProgress && index >= 0 && index < m_commands.size())
     {
         m_commands.removeAt(index);
-        recountApplied();
+        m_covered.removeAt(index);
+        m_applied.removeAt(index);
     }
 }
 
@@ -43,7 +44,9 @@ void GroupCommand::clearCommands()
     if (!m_executionInProgress)
     {
         m_commands.clear();
-        recountApplied();
+        m_covered.clear();
+        m_applied.clear();
+        m_hasRun = false;
     }
 }
 
@@ -78,91 +81,22 @@ FailureStrategy GroupCommand::failureStrategy() const
 {
     return m_failureStrategy;
 }
-void GroupCommand::asyncExecute()
-{
-    m_executionState = ExecutionState::Executing;
-    m_executionInProgress = true;
-    m_currentCommandIndex = 0; // Start from first command for execute
-    m_successfulCommands = 0;
-    m_applied = 0;
-    m_takeBackFailed = false;
-
-    executeNextExecuteCommand();
-}
-
-void GroupCommand::asyncUndo()
-{
-    if (m_executionInProgress || m_commands.isEmpty())
-    {
-        Q_EMIT finished(m_commands.isEmpty());
-        Q_EMIT finishedWithResult(m_commands.isEmpty() ? Result<void>()
-                                                       : Result<void>("group \"%1\" is already running"_L1.arg(text()),
-                                                                      ErrorCategory::ExecutionError));
-        return;
-    }
-
-    m_takeBackFailed = false;
-    m_callStart = m_applied;
-    if (m_applied == 0)
-    {
-        // Nothing is applied: nothing to undo
-        finishStep(true);
-        return;
-    }
-
-    m_executionState = ExecutionState::Undoing;
-    m_executionInProgress = true;
-    m_currentCommandIndex = m_applied - 1; // Start from the newest applied command
-    m_successfulCommands = 0;
-
-    executeNextUndoCommand();
-}
-
-void GroupCommand::asyncRedo()
-{
-    if (m_executionInProgress || m_commands.isEmpty())
-    {
-        Q_EMIT finished(m_commands.isEmpty());
-        Q_EMIT finishedWithResult(m_commands.isEmpty() ? Result<void>()
-                                                       : Result<void>("group \"%1\" is already running"_L1.arg(text()),
-                                                                      ErrorCategory::ExecutionError));
-        return;
-    }
-
-    m_takeBackFailed = false;
-    m_callStart = m_applied;
-    if (m_applied == m_commands.size())
-    {
-        // Nothing is undone: nothing to redo
-        finishStep(true);
-        return;
-    }
-
-    m_executionState = ExecutionState::Redoing;
-    m_executionInProgress = true;
-    m_currentCommandIndex = m_applied; // Start from the oldest undone command
-    m_successfulCommands = 0;
-
-    executeNextRedoCommand();
-}
 
 int GroupCommand::appliedCount() const
 {
-    return m_applied;
+    return static_cast<int>(std::count(m_applied.cbegin(), m_applied.cend(), true));
 }
 
-void GroupCommand::recountApplied()
+bool GroupCommand::isApplied(int index) const
 {
-    m_applied = 0;
-    while (m_applied < m_commands.size() && m_commands.at(m_applied)->wasExecuted())
-        ++m_applied;
+    return index >= 0 && index < m_applied.size() && m_applied.at(index);
 }
 
 bool GroupCommand::changedSomething() const
 {
-    for (int i = 0; i < m_applied && i < m_commands.size(); ++i)
+    for (int i = 0; i < m_commands.size(); ++i)
     {
-        if (m_commands.at(i)->changedSomething())
+        if (m_applied.at(i) && m_commands.at(i)->changedSomething())
             return true;
     }
     return false;
@@ -170,7 +104,7 @@ bool GroupCommand::changedSomething() const
 
 bool GroupCommand::wasExecuted() const
 {
-    return !m_commands.isEmpty() && m_applied == m_commands.size();
+    return m_hasRun || m_commands.isEmpty();
 }
 
 bool GroupCommand::takeBackFailed() const
@@ -178,217 +112,318 @@ bool GroupCommand::takeBackFailed() const
     return m_takeBackFailed;
 }
 
-void GroupCommand::onChildCommandFinished(bool success)
+void GroupCommand::refuseWhileRunning()
 {
-    // Disconnect from the finished command
-    auto *command = qobject_cast<UndoRedoCommand *>(sender());
-    if (command)
+    // Not a step of this group: its state stays Running for the step in flight
+    const Result<void> result("group \"%1\" is already running"_L1.arg(text()), ErrorCategory::ExecutionError);
+    Q_EMIT finished(false);
+    Q_EMIT finishedWithResult(result);
+}
+
+void GroupCommand::asyncExecute()
+{
+    if (m_executionInProgress)
     {
-        disconnect(command, &UndoRedoCommand::finished, this, &GroupCommand::onChildCommandFinished);
+        refuseWhileRunning();
+        return;
+    }
+    if (m_hasRun)
+    {
+        // Already executed: run again means redo, as for UndoRedoCommand
+        asyncRedo();
+        return;
     }
 
-    if (success)
+    beginStep();
+    m_executionInProgress = true;
+    m_takeBackFailed = false;
+    m_executeFailed.clear();
+    m_rollbackFailed.clear();
+
+    // The commands added already executed stay applied; the others execute, oldest first
+    QList<int> walk;
+    for (int i = 0; i < m_commands.size(); ++i)
     {
-        m_successfulCommands++;
+        if (!m_applied.at(i))
+            walk.append(i);
     }
-    switch (m_executionState)
+    startWalk(Phase::Executing, Action::Execute, walk);
+}
+
+void GroupCommand::asyncUndo()
+{
+    if (m_executionInProgress)
     {
-    case ExecutionState::Executing:
-        if (success && m_applied == m_currentCommandIndex)
-            m_applied = m_currentCommandIndex + 1;
-        if (success && m_currentCommandIndex < m_commands.size() - 1)
-        {
-            m_currentCommandIndex++;
-            executeNextExecuteCommand();
-        }
-        else if (!success && m_failureStrategy == FailureStrategy::ContinueOnFailure &&
-                 m_currentCommandIndex < m_commands.size() - 1)
-        {
-            // Continue to next command despite failure
-            m_currentCommandIndex++;
-            executeNextExecuteCommand();
-        }
-        else
-        {
-            // Finished or failed
-            finishExecution(success);
-        }
+        refuseWhileRunning();
+        return;
+    }
 
-        break;
-    case ExecutionState::Undoing:
-        if (!success)
-        {
-            m_failedCommandIndex = m_currentCommandIndex;
-            takeBackFailedUndoOrRedo();
-        }
-        else
-        {
-            m_applied = m_currentCommandIndex;
-            if (m_currentCommandIndex > 0)
-            {
-                m_currentCommandIndex--;
-                executeNextUndoCommand();
-            }
-            else
-            {
-                finishStep(true);
-            }
-        }
-        break;
-    case ExecutionState::Redoing:
-        if (!success)
-        {
-            m_failedCommandIndex = m_currentCommandIndex;
-            takeBackFailedUndoOrRedo();
-        }
-        else
-        {
-            m_applied = m_currentCommandIndex + 1;
-            if (m_currentCommandIndex < m_commands.size() - 1)
-            {
-                m_currentCommandIndex++;
-                executeNextRedoCommand();
-            }
-            else
-            {
-                finishStep(true);
-            }
-        }
-        break;
+    beginStep();
+    if (!wasExecuted())
+    {
+        endStep(Result<void>("cannot undo group \"%1\": it has not been executed"_L1.arg(text()),
+                             ErrorCategory::ValidationError));
+        return;
+    }
 
-    case ExecutionState::TakingBack:
-        // A failed undo or redo is being taken back. A step back that fails stops the walk: the
-        // group is left with its oldest m_applied commands applied and the others undone.
-        if (!success)
+    m_executionInProgress = true;
+    m_takeBackFailed = false;
+    m_undoing = true;
+    m_stepped.clear();
+    QList<int> walk;
+    for (int i = m_commands.size() - 1; i >= 0; --i)
+    {
+        if (m_applied.at(i))
+            walk.append(i);
+    }
+    startWalk(Phase::Undoing, Action::Undo, walk);
+}
+
+void GroupCommand::asyncRedo()
+{
+    if (m_executionInProgress)
+    {
+        refuseWhileRunning();
+        return;
+    }
+    if (!wasExecuted())
+    {
+        // Never executed: redo means execute, as for UndoRedoCommand
+        asyncExecute();
+        return;
+    }
+
+    beginStep();
+    m_executionInProgress = true;
+    m_takeBackFailed = false;
+    m_undoing = false;
+    m_stepped.clear();
+    QList<int> walk;
+    for (int i = 0; i < m_commands.size(); ++i)
+    {
+        if (m_covered.at(i) && !m_applied.at(i))
+            walk.append(i);
+    }
+    startWalk(Phase::Redoing, Action::Redo, walk);
+}
+
+void GroupCommand::startWalk(Phase phase, Action action, const QList<int> &walk)
+{
+    m_phase = phase;
+    m_action = action;
+    m_walk = walk;
+    m_walkPos = -1;
+    stepNext();
+}
+
+void GroupCommand::stepNext()
+{
+    // A command that ends inside its own start (one without a function) calls back into
+    // onChildCommandFinished, which calls stepNext again: the walk goes on from there
+    ++m_walkPos;
+    if (m_walkPos >= m_walk.size())
+    {
+        switch (m_phase)
         {
-            m_takeBackFailed = true;
+        case Phase::Executing:
+        case Phase::RollingBack:
+            finishExecution();
+            break;
+        case Phase::Undoing:
+        case Phase::Redoing:
+            finishStep(true);
+            break;
+        case Phase::TakingBack:
             finishStep(false);
+            break;
+        case Phase::Idle:
+            break;
         }
-        else if (m_rollbackRedoes)
-        {
-            // Taking back a failed undo: redo, oldest first, up to where the undo started
-            m_applied = m_currentCommandIndex + 1;
-            if (m_currentCommandIndex + 1 < m_callStart)
-            {
-                m_currentCommandIndex++;
-                executeNextRollbackCommand();
-            }
-            else
-            {
-                finishStep(false);
-            }
-        }
-        else
-        {
-            // Taking back a failed redo: undo, newest first, down to where the redo started
-            m_applied = m_currentCommandIndex;
-            if (m_currentCommandIndex > m_callStart)
-            {
-                m_currentCommandIndex--;
-                executeNextRollbackCommand();
-            }
-            else
-            {
-                finishStep(false);
-            }
-        }
-        break;
-
-    case ExecutionState::RollingBack:
-        if (success)
-            m_applied = std::min(m_applied, m_currentCommandIndex);
-        // We're rolling back - continue in reverse order until we reach target
-        // For RollbackAll: target is -1, meaning we go all the way to index 0
-        // For RollbackPartial: target equals the index we started at, so we stop after one
-        if (m_currentCommandIndex > 0 && m_currentCommandIndex - 1 >= m_rollbackTargetIndex &&
-            m_rollbackTargetIndex != m_currentCommandIndex)
-        {
-            m_currentCommandIndex--;
-            executeNextRollbackCommand();
-        }
-        else
-        {
-            // Rollback complete, finish with failure status
-            finishExecution(false);
-        }
-        break;
-
-    default:
-        qCritical() << "GroupCommand::onChildCommandFinished: Unknown execution state.";
-        break;
+        return;
     }
-}
 
-void GroupCommand::executeNextExecuteCommand()
-{
-    if (m_currentCommandIndex >= 0 && m_currentCommandIndex < m_commands.size())
+    const auto command = m_commands.at(m_walk.at(m_walkPos));
+    connect(command.get(), &UndoRedoCommand::finishedWithResult, this, &GroupCommand::onChildCommandFinished,
+            Qt::UniqueConnection);
+    switch (m_action)
     {
-        auto command = m_commands.at(m_currentCommandIndex);
-        connect(command.get(), &UndoRedoCommand::finished, this, &GroupCommand::onChildCommandFinished,
-                Qt::UniqueConnection);
+    case Action::Execute:
         command->asyncExecute();
-    }
-    else
-    {
-        finishExecution(false);
-    }
-}
-
-void GroupCommand::executeNextRedoCommand()
-{
-    if (m_currentCommandIndex >= 0 && m_currentCommandIndex < m_commands.size())
-    {
-        auto command = m_commands.at(m_currentCommandIndex);
-        connect(command.get(), &UndoRedoCommand::finished, this, &GroupCommand::onChildCommandFinished,
-                Qt::UniqueConnection);
-        command->asyncRedo();
-    }
-    else
-    {
-        finishStep(false);
-    }
-}
-
-void GroupCommand::executeNextUndoCommand()
-{
-    if (m_currentCommandIndex >= 0 && m_currentCommandIndex < m_commands.size())
-    {
-        auto command = m_commands.at(m_currentCommandIndex);
-        connect(command.get(), &UndoRedoCommand::finished, this, &GroupCommand::onChildCommandFinished,
-                Qt::UniqueConnection);
+        break;
+    case Action::Undo:
         command->asyncUndo();
-    }
-    else
-    {
-        finishStep(false);
+        break;
+    case Action::Redo:
+        command->asyncRedo();
+        break;
     }
 }
 
-void GroupCommand::finishExecution(bool success)
+void GroupCommand::onChildCommandFinished(const Result<void> &result)
 {
-    // Consider success if we executed all commands successfully
-    bool allSuccess = success && (m_successfulCommands == m_commands.size());
+    auto *child = qobject_cast<UndoRedoCommand *>(sender());
+    if (child)
+        disconnect(child, &UndoRedoCommand::finishedWithResult, this, &GroupCommand::onChildCommandFinished);
+    if (m_walkPos < 0 || m_walkPos >= m_walk.size() || !child || m_commands.at(m_walk.at(m_walkPos)).get() != child)
+        return;
 
-    // Handle cleanup strategy for failed executions
-    if (!allSuccess && !m_hadFailure)
+    const int index = m_walk.at(m_walkPos);
+    const bool success = result.isSuccess();
+
+    switch (m_phase)
     {
-        m_hadFailure = true;
-        handleFailureCleanup();
-        // If rollback was started, don't emit finished yet - wait for rollback to complete
-        if (m_executionState == ExecutionState::RollingBack)
+    case Phase::Executing:
+        if (success)
         {
+            m_covered[index] = true;
+            m_applied[index] = true;
+            stepNext();
+            return;
+        }
+        // A command that failed changed nothing: it is not covered
+        m_executeFailed.append(index);
+        if (m_failureStrategy == FailureStrategy::ContinueOnFailure)
+        {
+            stepNext();
+            return;
+        }
+        finishExecution();
+        return;
+
+    case Phase::RollingBack:
+        if (success)
+        {
+            if (m_applied.at(index))
+            {
+                m_applied[index] = false;
+                m_covered[index] = false;
+            }
+        }
+        else if (m_applied.at(index))
+        {
+            // An applied command that could not be undone stays applied, and covered
+            m_rollbackFailed.append(index);
+        }
+        else
+        {
+            qWarning().noquote() << "group \"%1\": the undo of \"%2\", which failed to execute, failed too"_L1.arg(
+                text(), m_commands.at(index)->text());
+        }
+        stepNext();
+        return;
+
+    case Phase::Undoing:
+    case Phase::Redoing:
+        if (success)
+        {
+            m_applied[index] = m_phase == Phase::Redoing;
+            m_stepped.append(index);
+            stepNext();
+            return;
+        }
+        {
+            // Take back what this step did: redo what the undo undid (oldest first), or undo
+            // what the redo redid (newest first)
+            m_failedCommandIndex = index;
+            QList<int> back(m_stepped.crbegin(), m_stepped.crend());
+            startWalk(Phase::TakingBack, m_phase == Phase::Undoing ? Action::Redo : Action::Undo, back);
+        }
+        return;
+
+    case Phase::TakingBack:
+        if (success)
+        {
+            m_applied[index] = m_action == Action::Redo;
+            stepNext();
+            return;
+        }
+        // A step back that fails stops the walk
+        m_takeBackFailed = true;
+        m_takeBackIndex = index;
+        finishStep(false);
+        return;
+
+    case Phase::Idle:
+        return;
+    }
+}
+
+void GroupCommand::finishExecution()
+{
+    if (m_phase == Phase::Executing && !m_executeFailed.isEmpty())
+    {
+        // A failed execute: clean up as the failure strategy says
+        const int failed = m_executeFailed.constLast();
+        if (m_failureStrategy == FailureStrategy::RollbackAll)
+        {
+            QList<int> walk;
+            for (int i = m_commands.size() - 1; i >= 0; --i)
+            {
+                if (m_applied.at(i))
+                    walk.append(i);
+            }
+            if (!walk.isEmpty())
+            {
+                startWalk(Phase::RollingBack, Action::Undo, walk);
+                return;
+            }
+        }
+        else if (m_failureStrategy == FailureStrategy::RollbackPartial)
+        {
+            // Undo the failed command alone, in case it left something behind; the commands
+            // applied before it stay
+            startWalk(Phase::RollingBack, Action::Undo, {failed});
             return;
         }
     }
 
+    m_hasRun = true;
     m_executionInProgress = false;
-    m_currentCommandIndex = -1;
-    m_rollbackTargetIndex = -1;
-    m_hadFailure = false;
-    Q_EMIT finished(allSuccess);
-    Q_EMIT finishedWithResult(allSuccess ? Result<void>()
-                                         : Result<void>("group \"%1\": a command failed to execute"_L1.arg(text()),
-                                                        ErrorCategory::ExecutionError));
+    m_phase = Phase::Idle;
+    m_walk.clear();
+    m_walkPos = -1;
+
+    if (m_executeFailed.isEmpty())
+    {
+        endStep(Result<void>());
+        return;
+    }
+
+    const int total = static_cast<int>(m_commands.size());
+    const int applied = appliedCount();
+    const auto failed = command(m_executeFailed.constFirst());
+    const QString failedText = failed ? failed->text() : QString();
+    QString message;
+    ErrorSeverity severity = ErrorSeverity::Error;
+    switch (m_failureStrategy)
+    {
+    case FailureStrategy::StopOnFailure:
+    case FailureStrategy::ContinueOnFailure:
+        message = "group \"%1\": %2 of %3 commands failed to execute (the first: \"%4\"); the %5 applied stay "
+                  "applied, and an undo of the group undoes them"_L1.arg(text())
+                      .arg(m_executeFailed.size())
+                      .arg(total)
+                      .arg(failedText)
+                      .arg(applied);
+        break;
+    case FailureStrategy::RollbackAll:
+        message = "group \"%1\": \"%2\" failed to execute; the commands applied before it were undone"_L1.arg(
+            text(), failedText);
+        break;
+    case FailureStrategy::RollbackPartial:
+        message = "group \"%1\": \"%2\" failed to execute and was undone; the %3 commands applied before it stay "
+                  "applied, and an undo of the group undoes them"_L1.arg(text(), failedText)
+                      .arg(applied);
+        break;
+    }
+    if (!m_rollbackFailed.isEmpty())
+    {
+        severity = ErrorSeverity::Critical;
+        message += QString("; %1 of them could not be undone, and %2 stay applied"_L1).arg(m_rollbackFailed.size())
+                       .arg(applied);
+        qCritical().noquote() << message;
+    }
+    endStep(Result<void>(message, ErrorCategory::ExecutionError, QVariant(), severity));
 }
 
 void GroupCommand::finishStep(bool success)
@@ -396,135 +431,37 @@ void GroupCommand::finishStep(bool success)
     Result<void> result;
     if (!success)
     {
-        const bool undoing = m_executionState == ExecutionState::Undoing || (m_executionState == ExecutionState::TakingBack && m_rollbackRedoes);
         const auto failed = command(m_failedCommandIndex);
         const QString failedText = failed ? failed->text() : QString();
         if (m_takeBackFailed)
         {
-            const auto back = command(m_currentCommandIndex);
+            const auto back = command(m_takeBackIndex);
             const QString message =
-                undoing ? "group \"%1\" is left partly undone: the undo of \"%2\" failed, and \"%3\", already "
-                          "undone, could not be redone"_L1
-                        : "group \"%1\" is left partly redone: the redo of \"%2\" failed, and \"%3\", already "
-                          "redone, could not be undone"_L1;
+                m_undoing ? "group \"%1\" is left partly undone: the undo of \"%2\" failed, and \"%3\", already "
+                            "undone, could not be redone"_L1
+                          : "group \"%1\" is left partly redone: the redo of \"%2\" failed, and \"%3\", already "
+                            "redone, could not be undone"_L1;
             result = Result<void>(message.arg(text(), failedText, back ? back->text() : QString()),
                                   ErrorCategory::ExecutionError, QVariant(), ErrorSeverity::Critical);
             qCritical().noquote() << result.error();
         }
         else
         {
-            result = Result<void>((undoing ? "group \"%1\": the undo of \"%2\" failed; the group is as it was"_L1
-                                           : "group \"%1\": the redo of \"%2\" failed; the group is as it was"_L1)
+            result = Result<void>((m_undoing ? "group \"%1\": the undo of \"%2\" failed; the group is as it was"_L1
+                                             : "group \"%1\": the redo of \"%2\" failed; the group is as it was"_L1)
                                       .arg(text(), failedText),
                                   ErrorCategory::ExecutionError);
         }
     }
 
     m_executionInProgress = false;
-    m_currentCommandIndex = -1;
+    m_phase = Phase::Idle;
+    m_walk.clear();
+    m_walkPos = -1;
+    m_stepped.clear();
     m_failedCommandIndex = -1;
-    m_rollbackRedoes = false;
-    m_executionState = ExecutionState::Idle;
-    Q_EMIT finished(success);
-    Q_EMIT finishedWithResult(result);
-}
-
-void GroupCommand::handleFailureCleanup()
-{
-    switch (m_failureStrategy)
-    {
-    case FailureStrategy::StopOnFailure:
-        // Default behavior: just stop, no additional cleanup needed
-        break;
-
-    case FailureStrategy::ContinueOnFailure:
-        // Continue with remaining commands (handled in onChildCommandFinished)
-        break;
-
-    case FailureStrategy::RollbackAll:
-        // Rollback all successfully executed commands in reverse order
-        if (m_successfulCommands > 0)
-        {
-            startRollback(m_successfulCommands - 1);
-        }
-        break;
-
-    case FailureStrategy::RollbackPartial:
-        // Only rollback the failed command (which may have partially executed)
-        // Unlike RollbackAll, successful commands remain intact
-        if (m_currentCommandIndex >= 0 && m_currentCommandIndex < m_commands.size())
-        {
-            // Set target to current index so we only undo this one command
-            startRollback(m_currentCommandIndex);
-            m_rollbackTargetIndex = m_currentCommandIndex; // Stop after this one
-        }
-        break;
-    }
-}
-
-void GroupCommand::takeBackFailedUndoOrRedo()
-{
-    // m_currentCommandIndex is the command that failed; it changed nothing
-    const int failed = m_currentCommandIndex;
-    if (m_executionState == ExecutionState::Undoing)
-    {
-        // The commands this undo undid come after it: redo them, oldest first
-        if (failed + 1 < m_callStart)
-        {
-            m_executionState = ExecutionState::TakingBack;
-            m_rollbackRedoes = true;
-            m_currentCommandIndex = failed + 1;
-            executeNextRollbackCommand();
-            return;
-        }
-    }
-    else if (failed > m_callStart)
-    {
-        // The commands this redo redid come before it: undo them, newest first
-        m_executionState = ExecutionState::TakingBack;
-        m_rollbackRedoes = false;
-        m_currentCommandIndex = failed - 1;
-        executeNextRollbackCommand();
-        return;
-    }
-    // Nothing was stepped before the failure
-    finishStep(false);
-}
-
-void GroupCommand::startRollback(int fromIndex)
-{
-    if (fromIndex < 0 || fromIndex >= m_commands.size())
-    {
-        return;
-    }
-
-    m_executionState = ExecutionState::RollingBack;
-    m_currentCommandIndex = fromIndex;
-    m_rollbackTargetIndex = -1; // Default: rollback all the way to index 0
-
-    executeNextRollbackCommand();
-}
-
-void GroupCommand::executeNextRollbackCommand()
-{
-    if (m_currentCommandIndex >= 0 && m_currentCommandIndex < m_commands.size())
-    {
-        auto command = m_commands.at(m_currentCommandIndex);
-        connect(command.get(), &UndoRedoCommand::finished, this, &GroupCommand::onChildCommandFinished,
-                Qt::UniqueConnection);
-        if (m_rollbackRedoes)
-            command->asyncRedo();
-        else
-            command->asyncUndo();
-    }
-    else
-    {
-        // Rollback complete, now finish with failure status
-        if (m_executionState == ExecutionState::TakingBack)
-            finishStep(false);
-        else
-            finishExecution(false);
-    }
+    m_takeBackIndex = -1;
+    endStep(result);
 }
 
 } // namespace {{ s.global.application_pascal_name }}::Common::UndoRedo

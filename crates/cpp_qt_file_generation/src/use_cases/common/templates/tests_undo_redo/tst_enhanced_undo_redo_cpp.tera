@@ -7,6 +7,9 @@
 #include <QSignalSpy>
 #include <QTest>
 #include <QTimer>
+#include <QElapsedTimer>
+#include <QScopeGuard>
+#include <QThreadPool>
 #include <atomic>
 
 #include "undo_redo/group_command_builder.h"
@@ -14,6 +17,7 @@
 #include "undo_redo/undo_redo_manager.h"
 #include "undo_redo/undo_redo_stack.h"
 #include "undo_redo/undo_redo_system.h"
+#include "controller_command_helpers.h"
 
 using namespace {{ s.global.application_pascal_name }}::Common::UndoRedo;
 
@@ -81,7 +85,21 @@ class TestEnhancedUndoRedo : public QObject
     void testSecondRunWaitsForTheFirstAndKeepsTheRedoBranch();
     void testSecondRunThatChangesEndsTheRedoBranch();
     void testUndoAskedWhileARunIsInFlightWaitsForIt();
-    void testRunAbandonedOnTimeoutLeavesTheStackAsItWas();
+    void testRunStillRunningAfterTheTimeoutIsRecordedWhenItEnds();
+    void testTimeoutStartsWhenTheCommandStarts();
+    void testPopCommandCannotUnstartACommand();
+    void testUndoOfAPushedCommandNotYetExecutedFails();
+    void testPushedNotExecutedThenQueuedUndoDoesNotStallTheStack();
+    void testPushWhileARunIsInFlight();
+    void testClearDuringARunDropsTheQueuedAndRecordsTheStarted();
+    void testClearStackKeepsAStackWithACommandInFlight();
+    void testCancelAllCommandsTellsWaitersAndRecordsTheStarted();
+    void testOverlappingNotUndoableCallsBothRun();
+    void testCancelOfAStartedCommandKeepsItsResult();
+    void testIsBusyInsideACommandFinishedSlot();
+    void testContinueOnFailureUndoCoversEveryAppliedCommand();
+    void testEmptyGroupIsNotRecordedByPush();
+    void testStopOnFailureReportSaysWhatStaysApplied();
     void testDeferredGroupThatChangedNothingIsNotRecorded();
     void testDeferredGroupIsRecordedAndUndoneWhole();
     void testGroupThatFailedAfterApplyingSomeIsRecorded();
@@ -1117,11 +1135,86 @@ void TestEnhancedUndoRedo::testUndoAskedWhileARunIsInFlightWaitsForIt()
     QCOMPARE(m_stack->redoText(), u"A"_s);
 }
 
-// A command abandoned on a timeout (popCommand) leaves the stack exactly as before: the redo
-// branch stays, and its late finish records nothing.
-void TestEnhancedUndoRedo::testRunAbandonedOnTimeoutLeavesTheStackAsItWas()
+namespace
+{
+// A gate a test opens: a gated command's worker waits behind it. `entered` says the worker has
+// started. No fixed sleep anywhere: the test decides when the worker goes on.
+struct Gate
+{
+    std::atomic<bool> open{false};
+    std::atomic<bool> entered{false};
+};
+
+// A command that, once started, waits for `gate`, then adds `value` to `total`; it says it
+// changed something when `changes` is set
+std::shared_ptr<UndoRedoCommand> gatedCommand(const QString &name, std::atomic<int> &total, int value, Gate &gate,
+                                              bool changes = true)
+{
+    auto command = std::make_shared<UndoRedoCommand>(name);
+    command->setExecuteFunction([&total, &gate, value](QPromise<Result<void>> &promise) {
+        Q_UNUSED(promise)
+        gate.entered = true;
+        while (!gate.open)
+            QThread::msleep(1);
+        total += value;
+    });
+    command->setUndoFunction([&total, value]() {
+        total -= value;
+        return Result<void>();
+    });
+    command->setRedoFunction([&total, value]() {
+        total += value;
+        return Result<void>();
+    });
+    command->setChangedFunction([changes]() { return changes; });
+    return command;
+}
+
+// Run `command` on its own and wait for it
+bool executeAloneNow(const std::shared_ptr<UndoRedoCommand> &command)
+{
+    QSignalSpy finished(command.get(), &UndoRedoCommand::finished);
+    command->asyncExecute();
+    return QTest::qWaitFor([&finished] { return finished.count() == 1; }, 5000) && finished.first().first().toBool();
+}
+
+// On leaving a test, even by a failed check: open the gate, and let every worker end before the
+// variables they use go
+auto openOnExit(Gate &gate)
+{
+    return qScopeGuard([&gate] {
+        gate.open = true;
+        QThreadPool::globalInstance()->waitForDone(5000);
+    });
+}
+
+// Wait until the worker behind `gate` runs
+bool entered(const Gate &gate)
+{
+    return QTest::qWaitFor([&gate] { return gate.entered.load(); }, 5000);
+}
+
+// A failing command, and a group of [adds 1, fails, adds 100]
+std::shared_ptr<UndoRedoCommand> failingCommand(const QString &name)
+{
+    auto failing = std::make_shared<UndoRedoCommand>(name);
+    failing->setExecuteFunction([](QPromise<Result<void>> &promise) {
+        Q_UNUSED(promise)
+        throw std::runtime_error("refused");
+    });
+    return failing;
+}
+} // namespace
+
+// A command still running when its caller's timeout elapsed was dropped from the stack, the caller
+// told it failed, and its worker then committed: a change with no undo entry. A started command
+// cannot be un-started: the caller gets no outcome (nullopt), and the command is recorded when it
+// ends, its outcome announced by the system's signals.
+void TestEnhancedUndoRedo::testRunStillRunningAfterTheTimeoutIsRecordedWhenItEnds()
 {
     std::atomic<int> total{0};
+    Gate gate;
+    auto openGate = openOnExit(gate);
     auto *manager = m_system->manager();
     SystemReport report;
     const auto connections = listen(*m_system, report);
@@ -1131,19 +1224,374 @@ void TestEnhancedUndoRedo::testRunAbandonedOnTimeoutLeavesTheStackAsItWas()
     manager->undo(0);
     QTRY_COMPARE(undone.count(), 1);
     QVERIFY(manager->canRedo(0));
+    QTRY_COMPARE(report.results, 2); // X's run and its undo
+    report = SystemReport{};
 
-    const auto result =
-        QCoro::waitFor(m_system->executeCommandAsync(timedCommand(u"Slow"_s, total, 10, 300, true), 50, 0));
-    QVERIFY(!result.has_value());
-    QVERIFY(manager->canRedo(0));
-    QVERIFY(!manager->canUndo(0));
-    QTest::qWait(500); // the late finish
-    QCOMPARE(total.load(), 10); // its thread did run
-    QVERIFY(manager->canRedo(0));
+    auto slow = gatedCommand(u"Slow"_s, total, 10, gate);
+    const auto result = QCoro::waitFor(m_system->executeCommandAsync(slow, 20, 0));
+    QVERIFY(!result.has_value()); // the gate is shut: it cannot have ended
+    QVERIFY(gate.entered.load());
+    QVERIFY(!manager->canUndo(0)); // not recorded before it ends
     QCOMPARE(manager->redoText(0), u"X"_s);
-    QVERIFY(!manager->canUndo(0));
+
+    gate.open = true;
+    QTRY_COMPARE(report.results, 1); // the late outcome is announced
+    QVERIFY(report.success);
+    QCOMPARE(total.load(), 10);
+    QTRY_VERIFY(manager->canUndo(0));
+    QCOMPARE(manager->undoText(0), u"Slow"_s);
+    QVERIFY(!manager->canRedo(0)); // a recorded change ends the redo branch
+    undone.clear();
+    manager->undo(0);
+    QTRY_COMPARE(undone.count(), 1);
+    QCOMPARE(total.load(), 0);
     for (const auto &c : connections)
         QObject::disconnect(c);
+}
+
+// The timeout started when the command was queued: one waiting behind a long command timed out
+// before it ran, and was dropped. It now starts when the command starts.
+void TestEnhancedUndoRedo::testTimeoutStartsWhenTheCommandStarts()
+{
+    std::atomic<int> total{0};
+    Gate gate;
+    auto openGate = openOnExit(gate);
+    auto *manager = m_system->manager();
+    manager->runCommand(gatedCommand(u"Long"_s, total, 1, gate), 0);
+    QVERIFY(entered(gate));
+
+    // The gate opens well after the queued command's 30 ms would have elapsed
+    QElapsedTimer waited;
+    waited.start();
+    QTimer::singleShot(300, [&gate] { gate.open = true; });
+    const auto result =
+        QCoro::waitFor(m_system->executeCommandAsync(timedCommand(u"Quick"_s, total, 10, 0, true), 30, 0));
+    QVERIFY(waited.elapsed() >= 250);
+    QVERIFY(result.has_value());
+    QVERIFY(result.value());
+    QCOMPARE(total.load(), 11);
+    QCOMPARE(manager->undoCount(0), 2);
+    QCOMPARE(manager->undoText(0), u"Quick"_s);
+}
+
+// popCommand of the command in flight claimed to remove it, and its finish was then ignored. It
+// cannot be un-started: false, and it is recorded when it ends.
+void TestEnhancedUndoRedo::testPopCommandCannotUnstartACommand()
+{
+    std::atomic<int> total{0};
+    Gate gate;
+    auto openGate = openOnExit(gate);
+    auto running = gatedCommand(u"Running"_s, total, 1, gate);
+    QSignalSpy finished(m_stack.get(), &UndoRedoStack::commandFinished);
+    m_stack->run(running);
+    QVERIFY(entered(gate));
+    QVERIFY(!m_stack->popCommand(running));
+    gate.open = true;
+    QTRY_COMPARE(finished.count(), 1);
+    QCOMPARE(m_stack->undoText(), u"Running"_s);
+}
+
+// push of a command not yet executed, then undo: the command never finished its undo, and the
+// stack stayed busy for ever. The undo now fails at once and the command stays where it was.
+void TestEnhancedUndoRedo::testUndoOfAPushedCommandNotYetExecutedFails()
+{
+    std::atomic<int> total{0};
+    for (bool asGroup : {false, true})
+    {
+        std::shared_ptr<UndoRedoCommand> pushed = timedCommand(u"Pushed"_s, total, 1, 0, true);
+        if (asGroup)
+            pushed = GroupCommandBuilder(u"Pushed"_s).addCommand(pushed).build();
+        m_stack->clear();
+        m_stack->push(pushed);
+        QSignalSpy finished(m_stack.get(), &UndoRedoStack::commandFinished);
+        m_stack->undo();
+        QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 1, 5000);
+        QVERIFY(!finished.first().first().toBool());
+        QVERIFY(!m_stack->isBusy());
+        QCOMPARE(m_stack->undoText(), u"Pushed"_s);
+        QVERIFY(!m_stack->canRedo());
+        QCOMPARE(total.load(), 0);
+
+        // The stack goes on
+        QVERIFY(runAndWait(*m_stack, timedCommand(u"Next"_s, total, 0, 0, false)));
+    }
+}
+
+// The same reached through a run in flight: an undo queued behind a run that changes nothing
+// lands on a pushed command not yet executed.
+void TestEnhancedUndoRedo::testPushedNotExecutedThenQueuedUndoDoesNotStallTheStack()
+{
+    std::atomic<int> total{0};
+    Gate gate;
+    auto openGate = openOnExit(gate);
+    QSignalSpy finished(m_stack.get(), &UndoRedoStack::commandFinished);
+    m_stack->run(gatedCommand(u"Nothing"_s, total, 0, gate, false));
+    QVERIFY(entered(gate));
+    m_stack->push(timedCommand(u"Pushed"_s, total, 1, 0, true));
+    m_stack->undo();
+    gate.open = true;
+    QTRY_COMPARE_WITH_TIMEOUT(finished.count(), 2, 5000);
+    QVERIFY(finished.at(0).first().toBool());
+    QVERIFY(!finished.at(1).first().toBool());
+    QVERIFY(!m_stack->isBusy());
+    QCOMPARE(m_stack->undoText(), u"Pushed"_s);
+    QVERIFY(runAndWait(*m_stack, timedCommand(u"Next"_s, total, 0, 0, false)));
+}
+
+// push records at once, in the order of completion: a command pushed (already executed) while a
+// run is in flight sits under that run, which is recorded when it ends; an undo then undoes the
+// run first.
+void TestEnhancedUndoRedo::testPushWhileARunIsInFlight()
+{
+    std::atomic<int> total{0};
+    Gate gate;
+    auto openGate = openOnExit(gate);
+    QSignalSpy finished(m_stack.get(), &UndoRedoStack::commandFinished);
+    m_stack->run(gatedCommand(u"Running"_s, total, 10, gate));
+    QVERIFY(entered(gate));
+    auto pushed = timedCommand(u"Pushed"_s, total, 1, 0, true);
+    QVERIFY(executeAloneNow(pushed));
+    m_stack->push(pushed);
+    QCOMPARE(m_stack->undoCount(), 1);
+    QCOMPARE(m_stack->undoText(), u"Pushed"_s);
+    gate.open = true;
+    QTRY_COMPARE(finished.count(), 1);
+    QCOMPARE(m_stack->undoCount(), 2);
+    QCOMPARE(m_stack->undoText(), u"Running"_s);
+    QVERIFY(stepAndWait(*m_stack, &UndoRedoStack::undo));
+    QCOMPARE(total.load(), 1);
+    QVERIFY(stepAndWait(*m_stack, &UndoRedoStack::undo));
+    QCOMPARE(total.load(), 0);
+}
+
+// clear() during a run kept the queued runs, which then ran and were recorded, and the queued
+// waiters were not told. The queued requests are dropped (a run's waiter told at once), and the
+// command in flight, which cannot be un-started, is recorded on the emptied history when it ends.
+void TestEnhancedUndoRedo::testClearDuringARunDropsTheQueuedAndRecordsTheStarted()
+{
+    std::atomic<int> total{0};
+    Gate gate;
+    auto openGate = openOnExit(gate);
+    QVERIFY(runAndWait(*m_stack, timedCommand(u"X"_s, total, 1, 0, true)));
+    QSignalSpy finished(m_stack.get(), &UndoRedoStack::commandFinished);
+    m_stack->run(gatedCommand(u"Running"_s, total, 10, gate));
+    QVERIFY(entered(gate));
+    auto queued = timedCommand(u"Queued"_s, total, 100, 0, true);
+    QSignalSpy queuedFinished(queued.get(), &UndoRedoCommand::finished);
+    QSignalSpy queuedResult(queued.get(), &UndoRedoCommand::finishedWithResult);
+    m_stack->run(queued);
+    m_stack->undo();
+
+    m_stack->clear();
+    QCOMPARE(queuedFinished.count(), 1); // told at once
+    QVERIFY(!queuedFinished.first().first().toBool());
+    QCOMPARE(queuedResult.first().first().value<Result<void>>().category(), ErrorCategory::UserCancelledError);
+    QVERIFY(!m_stack->canUndo());
+    QVERIFY(m_stack->isBusy()); // the run in flight
+
+    gate.open = true;
+    QTRY_COMPARE(finished.count(), 1);
+    QVERIFY(!m_stack->isBusy());
+    QCOMPARE(total.load(), 11); // the queued run never ran, nor the queued undo
+    QCOMPARE(m_stack->undoCount(), 1);
+    QCOMPARE(m_stack->undoText(), u"Running"_s);
+    QVERIFY(stepAndWait(*m_stack, &UndoRedoStack::undo));
+    QCOMPARE(total.load(), 1);
+}
+
+// clearStack destroyed a stack with a command in flight, whose change was then never recorded.
+// That stack stays, emptied, and the command is recorded on it; an idle stack is still destroyed.
+void TestEnhancedUndoRedo::testClearStackKeepsAStackWithACommandInFlight()
+{
+    std::atomic<int> total{0};
+    Gate gate;
+    auto openGate = openOnExit(gate);
+    auto *manager = m_system->manager();
+    const int busy = manager->createStack();
+    const int idle = manager->createStack();
+    QSignalSpy finished(manager, &UndoRedoManager::commandFinished);
+    manager->runCommand(gatedCommand(u"Running"_s, total, 10, gate), busy);
+    QVERIFY(entered(gate));
+    manager->clearStack(busy);
+    manager->clearStack(idle);
+    QVERIFY(manager->activeStackIds().contains(busy));
+    QVERIFY(!manager->activeStackIds().contains(idle));
+    gate.open = true;
+    QTRY_COMPARE(finished.count(), 1);
+    QVERIFY(manager->canUndo(busy));
+    QCOMPARE(manager->undoText(busy), u"Running"_s);
+}
+
+// cancelAllCommands dropped the queued requests without telling their waiters, who sat out their
+// timeout, and disconnected the command in flight, whose commit was then never recorded.
+void TestEnhancedUndoRedo::testCancelAllCommandsTellsWaitersAndRecordsTheStarted()
+{
+    std::atomic<int> total{0};
+    Gate gate;
+    auto openGate = openOnExit(gate);
+    auto *manager = m_system->manager();
+    QSignalSpy finished(manager, &UndoRedoManager::commandFinished);
+    manager->runCommand(gatedCommand(u"Running"_s, total, 10, gate), 0);
+    QVERIFY(entered(gate));
+    auto waiter = m_system->executeCommandAsync(timedCommand(u"Queued"_s, total, 100, 0, true), 10000, 0);
+
+    QElapsedTimer told;
+    told.start();
+    manager->cancelAllCommands();
+    const auto result = QCoro::waitFor(std::move(waiter));
+    QVERIFY(told.elapsed() < 5000);
+    QVERIFY(result.has_value());
+    QVERIFY(!result.value());
+
+    gate.open = true;
+    QTRY_COMPARE(finished.count(), 1);
+    QCOMPARE(total.load(), 10);
+    QVERIFY(manager->canUndo(0));
+    QCOMPARE(manager->undoText(0), u"Running"_s);
+}
+
+namespace
+{
+// A use case for the not-undoable helper: waits behind `gate` when it has one, then adds
+struct AddingUseCase
+{
+    std::atomic<int> *total;
+    Gate *gate;
+    void execute(int value)
+    {
+        if (gate)
+        {
+            gate->entered = true;
+            while (!gate->open)
+                QThread::msleep(1);
+        }
+        *total += value;
+    }
+};
+} // namespace
+
+// Two not-undoable calls at once shared stack -1, and the first to end destroyed it with the
+// second still queued: the second never ran, and its caller got a failure after its timeout. Not
+// undoable commands now run off any stack, side by side.
+void TestEnhancedUndoRedo::testOverlappingNotUndoableCallsBothRun()
+{
+    namespace Helpers = {{ s.global.application_pascal_name }}::Common::ControllerHelpers;
+    std::atomic<int> total{0};
+    Gate gate;
+    auto openGate = openOnExit(gate);
+    int errors = 0;
+    auto onError = [&errors](const QString &, const QString &) { ++errors; };
+    auto first = Helpers::executeNotUndoableCommandVoid(m_system.get(), u"First"_s,
+                                                         std::make_shared<AddingUseCase>(AddingUseCase{&total, &gate}),
+                                                         2000, onError, 1);
+    QVERIFY(entered(gate));
+    auto second = Helpers::executeNotUndoableCommandVoid(m_system.get(), u"Second"_s,
+                                                          std::make_shared<AddingUseCase>(AddingUseCase{&total, nullptr}),
+                                                          2000, onError, 10);
+    QTRY_COMPARE(total.load(), 10); // the second ran while the first waits
+    gate.open = true;
+    QVERIFY(QCoro::waitFor(std::move(first)));
+    QVERIFY(QCoro::waitFor(std::move(second)));
+    QCOMPARE(total.load(), 11);
+    QCOMPARE(errors, 0);
+    QVERIFY(!m_system->manager()->activeStackIds().contains(-1));
+}
+
+// cancel() of a command whose worker had started cancelled its future, which dropped the worker's
+// result: what the worker changed was not reported. The worker's result is now kept.
+void TestEnhancedUndoRedo::testCancelOfAStartedCommandKeepsItsResult()
+{
+    std::atomic<int> total{0};
+    Gate gate;
+    auto openGate = openOnExit(gate);
+    auto command = gatedCommand(u"Started"_s, total, 10, gate);
+    QSignalSpy finished(command.get(), &UndoRedoCommand::finished);
+    command->asyncExecute();
+    QVERIFY(entered(gate));
+    command->cancel();
+    gate.open = true;
+    QTRY_COMPARE(finished.count(), 1);
+    QVERIFY(finished.first().first().toBool());
+    QCOMPARE(total.load(), 10);
+    QVERIFY(command->changedSomething());
+}
+
+// isBusy() read false inside a slot connected to commandFinished while another request waited
+void TestEnhancedUndoRedo::testIsBusyInsideACommandFinishedSlot()
+{
+    std::atomic<int> total{0};
+    Gate gate;
+    auto openGate = openOnExit(gate);
+    QList<bool> busyInSlot;
+    const auto connection = connect(m_stack.get(), &UndoRedoStack::commandFinished, this,
+                                    [this, &busyInSlot](bool) { busyInSlot.append(m_stack->isBusy()); });
+    m_stack->run(gatedCommand(u"First"_s, total, 1, gate));
+    QVERIFY(entered(gate));
+    m_stack->run(timedCommand(u"Second"_s, total, 10, 0, true));
+    gate.open = true;
+    QTRY_COMPARE(busyInSlot.size(), 2);
+    QCOMPARE(busyInSlot, QList<bool>({true, false}));
+    disconnect(connection);
+}
+
+// Under ContinueOnFailure the commands after a failure ran, but the group counted as applied only
+// those before it: an undo left them in place, and a group whose first command changed nothing was
+// not recorded at all. Every command applied is covered.
+void TestEnhancedUndoRedo::testContinueOnFailureUndoCoversEveryAppliedCommand()
+{
+    for (bool firstChanges : {true, false})
+    {
+        std::atomic<int> total{0};
+        m_stack->clear();
+        auto group = GroupCommandBuilder(u"Holes"_s)
+                         .addCommand(timedCommand(u"C1"_s, total, firstChanges ? 1 : 0, 0, firstChanges))
+                         .addCommand(failingCommand(u"Failing"_s))
+                         .addCommand(timedCommand(u"C3"_s, total, 100, 0, true))
+                         .onFailure(FailureStrategy::ContinueOnFailure)
+                         .build();
+        QVERIFY(!runAndWait(*m_stack, group));
+        const int applied = firstChanges ? 101 : 100;
+        QCOMPARE(total.load(), applied);
+        QCOMPARE(group->appliedCount(), 2);
+        QVERIFY(group->changedSomething());
+        QCOMPARE(m_stack->undoText(), u"Holes"_s);
+        QVERIFY(stepAndWait(*m_stack, &UndoRedoStack::undo));
+        QCOMPARE(total.load(), 0);
+        QCOMPARE(group->appliedCount(), 0);
+        QVERIFY(stepAndWait(*m_stack, &UndoRedoStack::redo));
+        QCOMPARE(total.load(), applied);
+        QCOMPARE(group->appliedCount(), 2);
+    }
+}
+
+// An empty group was recorded by push, ending the redo branch with an entry that does nothing
+void TestEnhancedUndoRedo::testEmptyGroupIsNotRecordedByPush()
+{
+    std::atomic<int> total{0};
+    QVERIFY(runAndWait(*m_stack, timedCommand(u"X"_s, total, 1, 0, true)));
+    QVERIFY(stepAndWait(*m_stack, &UndoRedoStack::undo));
+    m_stack->push(GroupCommandBuilder(u"Empty"_s).build());
+    QVERIFY(!m_stack->canUndo());
+    QCOMPARE(m_stack->redoText(), u"X"_s);
+}
+
+// A StopOnFailure group that applied some commands before one failed is recorded; its report said
+// only "a command failed". It says which failed and that the applied ones stay applied.
+void TestEnhancedUndoRedo::testStopOnFailureReportSaysWhatStaysApplied()
+{
+    std::atomic<int> total{0};
+    auto group = GroupCommandBuilder(u"Half"_s)
+                     .addCommand(timedCommand(u"C1"_s, total, 1, 0, true))
+                     .addCommand(failingCommand(u"Failing"_s))
+                     .addCommand(timedCommand(u"C3"_s, total, 100, 0, true))
+                     .onFailure(FailureStrategy::StopOnFailure)
+                     .build();
+    QSignalSpy results(group.get(), &UndoRedoCommand::finishedWithResult);
+    QVERIFY(!runAndWait(*m_stack, group));
+    QCOMPARE(total.load(), 1);
+    QCOMPARE(results.count(), 1);
+    const QString error = results.first().first().value<Result<void>>().error();
+    QVERIFY2(error.contains(u"\"Failing\""_s) && error.contains(u"the 1 applied stay applied"_s), qPrintable(error));
 }
 
 namespace

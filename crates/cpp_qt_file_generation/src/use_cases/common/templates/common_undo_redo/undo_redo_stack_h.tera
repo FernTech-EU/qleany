@@ -13,6 +13,21 @@ using namespace Qt::StringLiterals;
 namespace {{ s.global.application_pascal_name }}::Common::UndoRedo
 {
 
+/**
+ * An undo-redo history that runs one command at a time.
+ *
+ * The rule everything here follows: a command whose worker has started cannot be un-started.
+ * Whatever the stack or its caller decides meanwhile (a clear, a timeout, a popCommand, a
+ * cancelAllCommands, a removeStack), when that command finishes having changed something, the
+ * change is recorded on this stack, so that it can be undone, or the command rolled it back
+ * itself (a failed command changes nothing). It is never committed and forgotten. A command that
+ * has NOT started can always be dropped cleanly: it leaves the queue, never runs, and its waiter
+ * is told at once and truthfully, by the command's finished(false) and a finishedWithResult of
+ * category UserCancelledError.
+ *
+ * A command ends each step with finished, then finishedWithResult (UndoRedoCommand::endStep). The
+ * stack follows finishedWithResult.
+ */
 class UndoRedoStack : public QObject
 {
     Q_OBJECT
@@ -20,21 +35,32 @@ class UndoRedoStack : public QObject
   public:
     explicit UndoRedoStack(QObject *parent = nullptr);
 
-    // Record a command at once: one already executed, or one execute() will run. A command that
-    // has already run and says it changed nothing is not recorded.
+    // Record a command at once, as it always has: one already executed (a group of commands run
+    // by executeDeferredCommand), or one execute() will run. A command that has already run and
+    // says it changed nothing is not recorded. Recording ends the redo branch, even if a later
+    // execute() of a not-yet-executed command fails: use run() to record only what changed.
     void push(std::shared_ptr<UndoRedoCommand> command);
     // Execute a command, and record it only once it has finished, if it changed something. The
     // stack is left as it is until then. One command runs at a time: what is asked meanwhile
-    // (run, execute, undo, redo) waits its turn.
+    // (run, execute, undo, redo) waits its turn, and the command is Queued until it starts.
     void run(std::shared_ptr<UndoRedoCommand> command);
-    // Whether a command is in flight
+    // Whether a command is in flight or a request waits its turn. In a slot connected to
+    // commandFinished, the command that finished no longer counts: true only if another waits.
     bool isBusy() const;
     bool canUndo() const;
     bool canRedo() const;
     void execute();
     void undo();
     void redo();
+    // Empty the history now. A run waiting its turn is dropped (its waiter is told at once); an
+    // undo, redo or execute waiting its turn is dropped as well. The command in flight, if any,
+    // cannot be un-started: when it finishes having changed something it is recorded on the
+    // emptied history (a run or an execute on the undo side, an undo on the redo side).
     void clear();
+    // Take a command off the stack. A run waiting its turn is dropped (true; its waiter is told at
+    // once). A command recorded on top of the undo or redo side is removed (true). The command in
+    // flight cannot be un-started: false, and it is recorded when it finishes if it changed
+    // something.
     bool popCommand(const std::shared_ptr<UndoRedoCommand> &command);
 
     int undoCount() const;
@@ -58,14 +84,12 @@ class UndoRedoStack : public QObject
     void commandFinishedWithResult(const Result<void> &result);
 
   private Q_SLOTS:
-    void onCommandFinished(bool success);
     void onCommandFinishedWithResult(const Result<void> &result);
 
   private:
     void updateState();
     void startNext();
     void record(const std::shared_ptr<UndoRedoCommand> &command);
-    void cancelInFlight();
 
     mutable QRecursiveMutex m_mutex;
     QStack<std::shared_ptr<UndoRedoCommand>> m_undoStack;
@@ -80,6 +104,9 @@ class UndoRedoStack : public QObject
         Redo
     };
     Step m_currentStep = Step::Run;
+    // Bumped by clear(): a command in flight across a clear finds its entry gone
+    quint64 m_epoch = 0;
+    quint64 m_currentEpoch = 0;
     bool m_busy = false;
     bool m_starting = false;
     // What was asked while a command was in flight, in order
@@ -97,7 +124,6 @@ class UndoRedoStack : public QObject
     QString m_emittedRedoText;
     int m_maxStackSize = -1; // -1 means unlimited
     bool m_autoCleanupEnabled = false;
-    friend class UndoRedoManager;
 };
 
 } // namespace {{ s.global.application_pascal_name }}::Common::UndoRedo

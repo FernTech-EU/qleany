@@ -41,43 +41,54 @@ class GroupCommand : public UndoRedoCommand
 
     // Override base class methods.
     //
+    // What the group covers: the commands it applied when it executed (each one whose execute
+    // succeeded, whatever the failure strategy), and the commands added already executed (the
+    // deferred-command path). A command that failed to execute changed nothing and is not covered;
+    // the commands after it are covered if they ran and succeeded (ContinueOnFailure). An undo
+    // undoes exactly the covered commands still applied, newest first; a redo redoes exactly the
+    // covered commands undone, oldest first. A second asyncExecute is a redo.
+    //
     // The failure strategy is about asyncExecute. An undo and a redo are applied whole or not at
     // all, whatever the strategy: when a command fails, the ones the step had already undone are
     // redone, oldest first (those it had redone are undone, newest first), and the group reports
     // failure. Each command announces its own step, so the ones taken back are announced twice,
     // once each way.
     //
-    // When one of those steps back fails too, the group stops there: it is left with its oldest
-    // appliedCount() commands applied and the others undone, takeBackFailed() is true, and
-    // finishedWithResult carries an error of severity Critical saying the group is left partly
-    // undone (or partly redone). An undo always starts at the newest applied command and a redo
-    // at the oldest undone one, so a later undo of a partly undone group undoes only what is
-    // still applied, and a later redo of a partly redone one redoes only what is still undone:
-    // no command is undone or redone twice in a row.
+    // When one of those steps back fails too, the group stops there: some covered commands are
+    // applied and others undone, takeBackFailed() is true, and finishedWithResult carries an
+    // error of severity Critical saying the group is left partly undone (or partly redone). A
+    // later undo undoes only what is still applied, and a later redo redoes only what is still
+    // undone: no command is undone or redone twice in a row.
+    //
+    // An undo of a group that never executed fails, as UndoRedoCommand's does; a redo of one
+    // executes it. An empty group has nothing to do: every step succeeds, and it changed nothing.
     void asyncExecute() override;
     void asyncUndo() override;
     void asyncRedo() override;
 
-    // How many of the commands, oldest first, are applied: all of them after an execute or a
-    // redo, none after an undo, fewer after a step back that failed. Commands added already
-    // executed (the deferred-command path) count as applied, so that an undo undoes them.
+    // How many commands are applied: covered by the group and not undone. All the covered ones
+    // after an execute or a redo, none after an undo, some after a step back that failed. They
+    // need not be the oldest: under ContinueOnFailure a command that failed leaves a hole.
     int appliedCount() const;
+    // Whether the command at `index` is applied (covered and not undone)
+    bool isApplied(int index) const;
 
     // Whether the store holds a change from the group: one of its applied commands changed
     // something. A group whose execute failed after some commands were applied did change
     // something; one whose commands all changed nothing did not.
     [[nodiscard]] bool changedSomething() const override;
-    // Whether the group has run: every command is applied, by its own execute or the group's
+    // Whether the group has run: it executed, or every command was added already executed. An
+    // empty group counts as run: there is nothing to run.
     [[nodiscard]] bool wasExecuted() const override;
 
     // Whether the last undo or redo failed and taking it back failed as well.
     bool takeBackFailed() const;
 
   private Q_SLOTS:
-    void onChildCommandFinished(bool success);
+    void onChildCommandFinished(const Result<void> &result);
 
   private:
-    enum class ExecutionState
+    enum class Phase
     {
         Idle,
         Executing,
@@ -86,31 +97,37 @@ class GroupCommand : public UndoRedoCommand
         RollingBack, // after a failed execute, as the failure strategy says
         TakingBack   // after a failed undo or redo
     };
+    enum class Action
+    {
+        Execute,
+        Undo,
+        Redo
+    };
 
-    void executeNextExecuteCommand();
-    void executeNextRedoCommand();
-    void executeNextUndoCommand();
-    void executeNextRollbackCommand();
-    void finishExecution(bool success);
+    // Step through m_walk, one command at a time, with `action`
+    void startWalk(Phase phase, Action action, const QList<int> &walk);
+    void stepNext();
+    void finishExecution();
     void finishStep(bool success);
-    void handleFailureCleanup();
-    void startRollback(int fromIndex);
-    void takeBackFailedUndoOrRedo();
-    // The number of leading commands already executed: what is applied of a group made of them
-    void recountApplied();
+    // Refuse a call while the group is running, without touching its state
+    void refuseWhileRunning();
 
     QList<std::shared_ptr<UndoRedoCommand>> m_commands;
-    int m_currentCommandIndex;
-    bool m_executionInProgress;
-    int m_successfulCommands;
-    int m_rollbackTargetIndex = -1; // Target index to rollback to (-1 = rollback all successful, else specific index)
-    bool m_hadFailure = false;      // Track if we had a failure that triggered rollback
-    bool m_rollbackRedoes = false;  // The rollback redoes commands, oldest first: it follows a failed undo
-    int m_applied = 0;              // How many commands, oldest first, are applied
-    int m_callStart = 0;            // m_applied when the current undo or redo started
-    int m_failedCommandIndex = -1;  // The command whose undo or redo failed
-    bool m_takeBackFailed = false;  // The last undo or redo could not be taken back
-    ExecutionState m_executionState = ExecutionState::Idle;
+    QList<bool> m_covered; // The commands the group answers for
+    QList<bool> m_applied; // The covered commands whose change is in the store
+    bool m_hasRun = false; // The group executed, or was built of executed commands
+    bool m_executionInProgress = false;
+    Phase m_phase = Phase::Idle;
+    Action m_action = Action::Execute;
+    QList<int> m_walk;          // The commands the current phase steps, in order
+    int m_walkPos = -1;         // Position in m_walk of the command stepping now
+    QList<int> m_stepped;       // The commands the current undo or redo has stepped, in order
+    QList<int> m_executeFailed; // The commands whose execute failed, in order
+    QList<int> m_rollbackFailed; // The commands a rollback could not undo
+    int m_failedCommandIndex = -1; // The command whose undo or redo failed
+    int m_takeBackIndex = -1;      // The command that could not be taken back
+    bool m_takeBackFailed = false; // The last undo or redo could not be taken back
+    bool m_undoing = false;        // The current undo/redo (or its take-back) started as an undo
     FailureStrategy m_failureStrategy = FailureStrategy::StopOnFailure;
 };
 

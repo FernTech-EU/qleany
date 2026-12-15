@@ -6,6 +6,7 @@
 #include <QPromise>
 #include <QString>
 #include <QVariant>
+#include <atomic>
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <functional>
@@ -124,6 +125,27 @@ class UndoRedoCommand : public QObject
     virtual void asyncUndo();
     virtual void asyncRedo();
 
+    /// Where the command is: Idle (not asked to run), Queued (waiting its turn on a stack),
+    /// Running (an execute, undo or redo has started and not finished), Done (the last step
+    /// finished, or the command was dropped before it started).
+    enum class ExecutionState
+    {
+        Idle,
+        Queued,
+        Running,
+        Done
+    };
+    [[nodiscard]] ExecutionState executionState() const;
+    /// Whether the last step that finished succeeded
+    [[nodiscard]] bool lastStepSucceeded() const;
+
+    /// Called by a stack that queued the command
+    void markQueued();
+    /// Called by a stack that drops the command before it started: the command finishes at once,
+    /// with failure and `reason` (category UserCancelledError). A command that has started cannot
+    /// be dropped: this does nothing then.
+    void drop(const QString &reason);
+
     /// Command merging support
     [[nodiscard]] virtual bool canMergeWith(const std::shared_ptr<UndoRedoCommand> &other) const;
     virtual void mergeWith(const std::shared_ptr<UndoRedoCommand> &other);
@@ -131,12 +153,22 @@ class UndoRedoCommand : public QObject
     [[nodiscard]] QString text() const;
     void setText(const QString &newText);
 
-    /// Cancel any running async operations
+    /// Ask the current step not to run if its worker has not started yet: it then finishes with
+    /// failure (UserCancelledError) having changed nothing. A worker that has started cannot be
+    /// stopped: it runs to its end and its true result is reported.
     void cancel();
 
   Q_SIGNALS:
     void finished(bool isSuccessful);
     void finishedWithResult(const Result<void> &result);
+    /// Emitted when executionState() changes (after finished and finishedWithResult on an end)
+    void executionStateChanged();
+
+  protected:
+    /// A step (execute, undo, redo) starts: the state is Running
+    void beginStep();
+    /// A step ends: finished, finishedWithResult, then executionStateChanged (Done)
+    void endStep(const Result<void> &result);
 
   private Q_SLOTS:
     void onExecuteFinished();
@@ -147,6 +179,9 @@ class UndoRedoCommand : public QObject
     QString m_text;
     bool m_wasAlreadyExecuted = false;
     bool m_executeSucceeded = false;
+    ExecutionState m_state = ExecutionState::Idle;
+    std::shared_ptr<std::atomic<bool>> m_cancelRequested = std::make_shared<std::atomic<bool>>(false);
+    bool m_lastStepSucceeded = false;
     std::function<void(QPromise<Result<void>> &promise)> m_executeFunction;
     std::function<Result<void>()> m_undoFunction;
     std::function<Result<void>()> m_redoFunction;

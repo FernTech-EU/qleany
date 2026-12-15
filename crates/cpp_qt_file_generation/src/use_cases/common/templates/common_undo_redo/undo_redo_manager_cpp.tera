@@ -20,18 +20,7 @@ int UndoRedoManager::createStack()
 
 void UndoRedoManager::removeStack(int stackId)
 {
-    QMutexLocker locker(&m_mutex);
-    auto it = m_stacks.find(stackId);
-    if (it != m_stacks.end())
-    {
-        it.value()->clear();
-        m_stacks.erase(it);
-
-        if (stackId == m_currentStackId)
-        {
-            updateCurrentStackSignals();
-        }
-    }
+    clearStack(stackId);
 }
 
 void UndoRedoManager::setCurrentStackId(int stackId)
@@ -194,22 +183,36 @@ void UndoRedoManager::clearStack(int stackId)
 {
     QMutexLocker locker(&m_mutex);
     auto it = m_stacks.find(stackId);
-    if (it != m_stacks.end())
-    {
-        it.value()->clear();
-        m_stacks.erase(it);
+    if (it == m_stacks.end())
+        return;
 
-        if (stackId == m_currentStackId)
-        {
-            updateCurrentStackSignals();
-        }
+    // Hold the stack: clear() tells the waiters of dropped runs, and nothing they do may free it
+    const auto stack = it.value();
+    stack->clear();
+    // A stack with a command in flight stays: that command cannot be un-started, and what it
+    // changes is recorded on this stack when it finishes. An idle one is destroyed.
+    if (!stack->isBusy())
+        m_stacks.remove(stackId);
+
+    if (stackId == m_currentStackId)
+    {
+        updateCurrentStackSignals();
     }
 }
 
 void UndoRedoManager::clearAllStacks()
 {
     QMutexLocker locker(&m_mutex);
-    m_stacks.clear();
+    const QList<int> ids = m_stacks.keys();
+    for (int stackId : ids)
+    {
+        const auto stack = m_stacks.value(stackId);
+        if (!stack)
+            continue;
+        stack->clear();
+        if (!stack->isBusy())
+            m_stacks.remove(stackId);
+    }
     updateCurrentStackSignals();
 }
 
@@ -300,18 +303,14 @@ void UndoRedoManager::cancelAllCommands()
 {
     QMutexLocker locker(&m_mutex);
 
-    // Cancel all running commands in all stacks
-    for (auto it = m_stacks.begin(); it != m_stacks.end(); ++it)
+    // Every request that has not started is dropped, its waiter told at once, and every history
+    // emptied. A command in flight cannot be stopped: it finishes, and what it changed is recorded
+    // on its (emptied) stack. The stacks themselves stay.
+    const auto stacks = m_stacks.values();
+    for (const auto &stack : stacks)
     {
-        auto stack = it.value();
         if (stack)
-        {
-            // Cancel the command in flight and what waits behind it
-            stack->cancelInFlight();
-        }
-
-        // Clear both undo and redo stacks
-        stack->clear();
+            stack->clear();
     }
 }
 

@@ -30,6 +30,13 @@ class UndoRedoSystem : public QObject
 
     // Convenience methods for command operations
     void executeCommand(std::shared_ptr<UndoRedoCommand> command, int stackId = 0);
+    // Run a command on a stack (UndoRedoStack::run) and wait for its outcome: true or false once
+    // it has finished, false at once if it was dropped before it started. The timeout (1 to
+    // 20000 ms) starts when the command starts, not while it waits its turn. When it elapses the
+    // result is nullopt and the command goes on: a started command cannot be un-started. It is
+    // then recorded when it finishes, if it changed something, and its outcome is announced by
+    // commandExecuted and commandExecutedWithResult. stackSizeChanged is emitted when the wait
+    // ends.
     QCoro::Task<std::optional<bool>> executeCommandAsync(std::shared_ptr<UndoRedoCommand> command,
                                                          int millisecondsTimeout = 500, int stackId = 0);
 

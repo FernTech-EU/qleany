@@ -21,6 +21,8 @@ class UndoRedoManager : public QObject
 
     // Stack management
     Q_INVOKABLE int createStack();
+    // The same as clearStack: an idle stack is destroyed, one with a command in flight is emptied
+    // and kept, so that what that command changes is recorded
     Q_INVOKABLE void removeStack(int stackId);
     Q_INVOKABLE void setCurrentStackId(int stackId);
     Q_INVOKABLE int currentStackId() const;
@@ -50,7 +52,10 @@ class UndoRedoManager : public QObject
     Q_INVOKABLE QString undoText(int stackId) const;
     Q_INVOKABLE QString redoText(int stackId) const;
 
-    // Stack management
+    // Stack management. Clearing empties a stack's history and drops what waits on it (the waiters
+    // of dropped runs are told at once, UndoRedoStack::clear). An idle stack is then destroyed; a
+    // stack with a command in flight is kept, empty, and that command is recorded on it when it
+    // finishes, if it changed something: a started command cannot be un-started.
     Q_INVOKABLE void clearStack(int stackId);
     Q_INVOKABLE void clearAllStacks();
 
@@ -71,10 +76,13 @@ class UndoRedoManager : public QObject
     Q_INVOKABLE void setAutoCleanupEnabled(int stackId, bool enabled);
     Q_INVOKABLE bool isAutoCleanupEnabled(int stackId) const;
 
-    // Remove a specific command from a stack (used on timeout)
+    // Take a command off a stack (UndoRedoStack::popCommand): a run that has not started is
+    // dropped and its waiter told at once; one in flight cannot be (false)
     bool popCommand(const std::shared_ptr<UndoRedoCommand> &command, int stackId);
 
-    // Cancel all running commands in all stacks
+    // Drop every request that has not started, on every stack (each waiter is told at once), and
+    // empty every history. A command in flight cannot be stopped: when it finishes it is recorded
+    // on its emptied stack if it changed something. The stacks stay.
     Q_INVOKABLE void cancelAllCommands();
 
   Q_SIGNALS:

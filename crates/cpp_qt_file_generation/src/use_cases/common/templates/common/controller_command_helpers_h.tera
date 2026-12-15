@@ -8,8 +8,8 @@
  * Helpers for entity controllers (single-command operations):
  * - executeUndoableCommand       — execute + push to undo stack (with result)
  * - executeUndoableCommandVoid   — execute + push to undo stack (void)
- * - executeNotUndoableCommand    — execute on throwaway stack (with result)
- * - executeNotUndoableCommandVoid— execute on throwaway stack (void)
+ * - executeNotUndoableCommand    — execute off any stack (with result)
+ * - executeNotUndoableCommandVoid— execute off any stack (void)
  * - executeReadQuery             — read-only query through the system
  *
  * Helpers for command composition (GroupCommand in feature controllers):
@@ -17,8 +17,16 @@
  * - executeDeferredCommandVoid   — execute + return command (void)
  * - rollbackDeferredCommands     — undo a list of deferred commands in reverse
  *
+ * Timeouts. A command whose worker has started cannot be un-started, so a
+ * timeout never turns a call into a failure: when it elapses, the helper logs
+ * that the command is still running and keeps waiting for its true outcome,
+ * which it returns. A command that changed something is recorded (undoable
+ * helpers) or returned (deferred helpers) whatever its duration, never
+ * committed and forgotten. A command dropped before it started (its stack
+ * cleared) fails at once.
+ *
  * Features:
- * - Configurable timeout per call
+ * - Configurable delay before a still-running command is reported, per call
  * - UseCase lifetime managed by direct shared_ptr capture
  * - Error callback for signal-based error reporting
  * - Type-safe, debuggable, IDE-navigable
@@ -75,10 +83,12 @@
 #pragma once
 
 #include "undo_redo/undo_redo_command.h"
+#include "undo_redo/undo_redo_system.h"
 
 #include <QCoro/QCoroSignal>
 #include <QCoro/QCoroTask>
 #include <QDebug>
+#include <QElapsedTimer>
 #include <QList>
 #include <QString>
 #include <functional>
@@ -93,6 +103,43 @@ namespace {{ s.global.application_pascal_name }}::Common::ControllerHelpers
 {
 
 namespace SCUndoRedo = {{ s.global.application_pascal_name }}::Common::UndoRedo;
+
+/**
+ * @brief Wait for the end of a command's current step (queued or started) and return whether it
+ *        succeeded.
+ *
+ * A step still running after timeoutMs (counted from its start, not from its turn in a queue) is
+ * logged once, and waited for: it cannot be un-started, and its outcome is the truth the caller
+ * needs. A command dropped before it started has ended, with failure.
+ */
+[[nodiscard]] inline QCoro::Task<bool> awaitStepOutcome(std::shared_ptr<SCUndoRedo::UndoRedoCommand> command,
+                                                         int timeoutMs)
+{
+    using State = SCUndoRedo::UndoRedoCommand::ExecutionState;
+    while (command->executionState() == State::Queued)
+        co_await qCoro(command.get(), &SCUndoRedo::UndoRedoCommand::executionStateChanged);
+
+    QElapsedTimer running;
+    running.start();
+    bool reported = false;
+    while (command->executionState() == State::Running)
+    {
+        const qint64 left = timeoutMs - running.elapsed();
+        if (left > 0)
+        {
+            co_await qCoro(command.get(), &SCUndoRedo::UndoRedoCommand::executionStateChanged,
+                           std::chrono::milliseconds(left));
+            continue;
+        }
+        if (!reported)
+        {
+            qWarning() << command->text() << "is still running after" << timeoutMs << "ms; waiting for its outcome";
+            reported = true;
+        }
+        co_await qCoro(command.get(), &SCUndoRedo::UndoRedoCommand::executionStateChanged);
+    }
+    co_return command->executionState() == State::Done && command->lastStepSucceeded();
+}
 
 // =============================================================================
 // Undoable Command — returns a result from execute()
@@ -113,8 +160,9 @@ namespace SCUndoRedo = {{ s.global.application_pascal_name }}::Common::UndoRedo;
  * @param undoRedoStackId The undo redo stack to use
  * @param commandName    Human-readable name for the command
  * @param useCase        Shared ownership of the use case
- * @param timeoutMs      Timeout in milliseconds for async execution
- * @param onError        Callback invoked on timeout or failure (commandName, message)
+ * @param timeoutMs      After this many ms of running, the command is logged as still running
+ *                       (it is waited for: a started command cannot be un-started)
+ * @param onError        Callback invoked on failure (commandName, message)
  * @param execArgs       Arguments forwarded to useCase->execute(...)
  *
  * @return The result of useCase->execute(), or a default-constructed ResultT on failure.
@@ -139,8 +187,8 @@ template <typename ResultT, typename UseCaseT, typename... ExecArgs>
     auto result = std::make_shared<ResultT>();
 
     // Capture useCase and result by shared_ptr value — both stay alive as long
-    // as the command's lambdas exist, even if the coroutine frame is destroyed
-    // on timeout.
+    // as the command's lambdas exist, even if the caller drops the task and
+    // the coroutine frame is destroyed.
     command->setExecuteFunction(
         [useCase, ...args = std::move(execArgs), result](auto & /*promise*/) {
             *result = useCase->execute(args...);
@@ -161,13 +209,10 @@ template <typename ResultT, typename UseCaseT, typename... ExecArgs>
     std::optional<bool> success =
         co_await undoRedoSystem->executeCommandAsync(command, timeoutMs, undoRedoStackId);
 
+    // Still running after the timeout: it cannot be un-started, and it is recorded when it ends
+    // if it changed something. Its true outcome is what the caller gets.
     if (!success.has_value()) [[unlikely]]
-    {
-        QString msg = commandName + " timed out"_L1;
-        qWarning() << msg;
-        if (onError) onError(commandName, msg);
-        co_return ResultT{};
-    }
+        success = co_await awaitStepOutcome(command, 0);
 
     if (!success.value()) [[unlikely]]
     {
@@ -228,13 +273,10 @@ template <typename UseCaseT, typename... ExecArgs>
     std::optional<bool> success =
         co_await undoRedoSystem->executeCommandAsync(command, timeoutMs, undoRedoStackId);
 
+    // Still running after the timeout: it cannot be un-started, and it is recorded when it ends
+    // if it changed something. Its true outcome is what the caller gets.
     if (!success.has_value()) [[unlikely]]
-    {
-        QString msg = commandName + " timed out"_L1;
-        qWarning() << msg;
-        if (onError) onError(commandName, msg);
-        co_return false;
-    }
+        success = co_await awaitStepOutcome(command, 0);
 
     if (!success.value()) [[unlikely]]
     {
@@ -255,9 +297,9 @@ template <typename UseCaseT, typename... ExecArgs>
  * @brief Execute a not-undoable command, returning the use-case result.
  *
  * Constructs the UndoRedoCommand, wires only execute (no undo/redo), and
- * co_awaits the undo-redo system on a throwaway stack. After execution the
- * stack is cleared. The UseCase is kept alive by shared_ptr capture inside
- * the lambda.
+ * runs it off any stack, as executeDeferredCommand does: nothing is recorded,
+ * and calls made at once run side by side. The UseCase is kept alive by
+ * shared_ptr capture inside the lambda.
  *
  * @tparam ResultT       Return type of the use-case execute method
  * @tparam UseCaseT      UseCase type (must have execute(...))
@@ -266,8 +308,9 @@ template <typename UseCaseT, typename... ExecArgs>
  * @param undoRedoSystem The undo-redo system to execute on
  * @param commandName    Human-readable name for the command
  * @param useCase        Shared ownership of the use case
- * @param timeoutMs      Timeout in milliseconds for async execution
- * @param onError        Callback invoked on timeout or failure (commandName, message)
+ * @param timeoutMs      After this many ms of running, the command is logged as still running
+ *                       (it is waited for: a started command cannot be un-started)
+ * @param onError        Callback invoked on failure (commandName, message)
  * @param execArgs       Arguments forwarded to useCase->execute(...)
  *
  * @return The result of useCase->execute(), or a default-constructed ResultT on failure.
@@ -291,34 +334,25 @@ template <typename ResultT, typename UseCaseT, typename... ExecArgs>
     auto result = std::make_shared<ResultT>();
 
     // Capture useCase and result by shared_ptr value — both stay alive as long
-    // as the command's lambdas exist, even if the coroutine frame is destroyed
-    // on timeout.
+    // as the command's lambdas exist, even if the caller drops the task and
+    // the coroutine frame is destroyed.
     command->setExecuteFunction(
         [useCase, ...args = std::move(execArgs), result](auto & /*promise*/) {
             *result = useCase->execute(args...);
         });
 
-    std::optional<bool> success =
-        co_await undoRedoSystem->executeCommandAsync(command, timeoutMs, -1);
+    // Off any stack, as executeDeferredCommand runs: nothing is recorded, and two calls at once
+    // do not share anything
+    command->asyncExecute();
+    const bool success = co_await awaitStepOutcome(command, timeoutMs);
 
-    if (!success.has_value()) [[unlikely]]
-    {
-        QString msg = commandName + " timed out"_L1;
-        qWarning() << msg;
-        if (onError) onError(commandName, msg);
-        co_return ResultT{};
-    }
-
-    if (!success.value()) [[unlikely]]
+    if (!success) [[unlikely]]
     {
         QString msg = "Failed to execute "_L1 + commandName;
         qWarning() << msg;
         if (onError) onError(commandName, msg);
         co_return ResultT{};
     }
-
-    // clear undo redo
-    undoRedoSystem->manager()->clearStack(-1);
 
     co_return std::move(*result);
 }
@@ -355,27 +389,18 @@ template <typename UseCaseT, typename... ExecArgs>
             useCase->execute(args...);
         });
 
-    std::optional<bool> success =
-        co_await undoRedoSystem->executeCommandAsync(command, timeoutMs, -1);
+    // Off any stack, as executeDeferredCommand runs: nothing is recorded, and two calls at once
+    // do not share anything
+    command->asyncExecute();
+    const bool success = co_await awaitStepOutcome(command, timeoutMs);
 
-    if (!success.has_value()) [[unlikely]]
-    {
-        QString msg = commandName + " timed out"_L1;
-        qWarning() << msg;
-        if (onError) onError(commandName, msg);
-        co_return false;
-    }
-
-    if (!success.value()) [[unlikely]]
+    if (!success) [[unlikely]]
     {
         QString msg = "Failed to execute "_L1 + commandName;
         qWarning() << msg;
         if (onError) onError(commandName, msg);
         co_return false;
     }
-
-    // clear undo redo
-    undoRedoSystem->manager()->clearStack(-1);
 
     co_return true;
 }
@@ -439,8 +464,9 @@ template <typename ResultT, typename QueryFn>
  *
  * @param commandName    Human-readable name for the command
  * @param useCase        Shared ownership of the use case
- * @param timeoutMs      Timeout in milliseconds for async execution
- * @param onError        Callback invoked on timeout or failure (commandName, message)
+ * @param timeoutMs      After this many ms of running, the command is logged as still running
+ *                       (it is waited for: a started command cannot be un-started)
+ * @param onError        Callback invoked on failure (commandName, message)
  * @param execArgs       Arguments forwarded to useCase->execute(...)
  *
  * @return A pair of {result, command}. On failure, command is nullptr.
@@ -460,8 +486,8 @@ executeDeferredCommand(
     auto result = std::make_shared<ResultT>();
 
     // Capture useCase and result by shared_ptr value — both stay alive as long
-    // as the command's lambdas exist, even if the coroutine frame is destroyed
-    // on timeout.
+    // as the command's lambdas exist, even if the caller drops the task and
+    // the coroutine frame is destroyed.
     command->setExecuteFunction(
         [useCase, ...args = std::move(execArgs), result](auto & /*promise*/) {
             *result = useCase->execute(args...);
@@ -479,21 +505,12 @@ executeDeferredCommand(
     if constexpr (requires { useCase->changed(); })
         command->setChangedFunction([useCase]() { return useCase->changed(); });
 
-    // Execute directly — not through any stack
+    // Execute directly — not through any stack. Waited for to its end: a command that changed
+    // something is returned, so that the caller records it, whatever it took.
     command->asyncExecute();
-    auto success =
-        co_await qCoro(command.get(), &SCUndoRedo::UndoRedoCommand::finished,
-                        std::chrono::milliseconds(timeoutMs));
+    const bool success = co_await awaitStepOutcome(command, timeoutMs);
 
-    if (!success.has_value()) [[unlikely]]
-    {
-        QString msg = commandName + " timed out"_L1;
-        qWarning() << msg;
-        if (onError) onError(commandName, msg);
-        co_return ReturnT{ResultT{}, nullptr};
-    }
-
-    if (!success.value()) [[unlikely]]
+    if (!success) [[unlikely]]
     {
         QString msg = "Failed to execute "_L1 + commandName;
         qWarning() << msg;
@@ -546,21 +563,12 @@ executeDeferredCommandVoid(
     if constexpr (requires { useCase->changed(); })
         command->setChangedFunction([useCase]() { return useCase->changed(); });
 
-    // Execute directly — not through any stack
+    // Execute directly — not through any stack. Waited for to its end: a command that changed
+    // something is returned, so that the caller records it, whatever it took.
     command->asyncExecute();
-    auto success =
-        co_await qCoro(command.get(), &SCUndoRedo::UndoRedoCommand::finished,
-                        std::chrono::milliseconds(timeoutMs));
+    const bool success = co_await awaitStepOutcome(command, timeoutMs);
 
-    if (!success.has_value()) [[unlikely]]
-    {
-        QString msg = commandName + " timed out"_L1;
-        qWarning() << msg;
-        if (onError) onError(commandName, msg);
-        co_return ReturnT{false, nullptr};
-    }
-
-    if (!success.value()) [[unlikely]]
+    if (!success) [[unlikely]]
     {
         QString msg = "Failed to execute "_L1 + commandName;
         qWarning() << msg;
@@ -584,7 +592,7 @@ executeDeferredCommandVoid(
  *
  * @param commands   The commands to undo, in the order they were executed.
  *                   They will be undone in reverse order.
- * @param timeoutMs  Timeout per individual undo operation (default 500ms).
+ * @param timeoutMs  After this many ms, an undo still running is logged (and waited for).
  *
  * @return true if all rollbacks succeeded. false at the first undo that fails: the rollback stops
  *         there, and that command and the older ones stay applied.
@@ -596,11 +604,10 @@ executeDeferredCommandVoid(
     for (auto it = commands.rbegin(); it != commands.rend(); ++it)
     {
         (*it)->asyncUndo();
-        auto success =
-            co_await qCoro(it->get(), &SCUndoRedo::UndoRedoCommand::finished,
-                            std::chrono::milliseconds(timeoutMs));
+        // Waited for to its end: the next undo must not start before this one has finished
+        const bool success = co_await awaitStepOutcome(*it, timeoutMs);
 
-        if (!success.has_value() || !success.value())
+        if (!success)
         {
             qWarning() << "Rollback failed for command:" << (*it)->text();
             co_return false;
