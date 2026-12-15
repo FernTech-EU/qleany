@@ -96,6 +96,7 @@ class TestEnhancedUndoRedo : public QObject
     void testCancelAllCommandsTellsWaitersAndRecordsTheStarted();
     void testOverlappingNotUndoableCallsBothRun();
     void testCancelOfAStartedCommandKeepsItsResult();
+    void testCancelBeforeTheWorkerStartsRunsNothing();
     void testIsBusyInsideACommandFinishedSlot();
     void testContinueOnFailureUndoCoversEveryAppliedCommand();
     void testEmptyGroupIsNotRecordedByPush();
@@ -1514,6 +1515,39 @@ void TestEnhancedUndoRedo::testCancelOfAStartedCommandKeepsItsResult()
     QVERIFY(finished.first().first().toBool());
     QCOMPARE(total.load(), 10);
     QVERIFY(command->changedSomething());
+}
+
+// cancel() of a command whose worker is scheduled but has not started: the worker does not call
+// the command's function, and the step finishes with failure, of category UserCancelledError. The
+// pool is held to one thread, which a gated command keeps busy, so the second worker cannot start
+// before the cancel.
+void TestEnhancedUndoRedo::testCancelBeforeTheWorkerStartsRunsNothing()
+{
+    std::atomic<int> total{0};
+    Gate gate;
+    auto *pool = QThreadPool::globalInstance();
+    const int threads = pool->maxThreadCount();
+    auto restore = qScopeGuard([pool, threads, &gate] {
+        gate.open = true;
+        pool->waitForDone(5000);
+        pool->setMaxThreadCount(threads);
+    });
+    pool->setMaxThreadCount(1);
+    auto holder = gatedCommand(u"Holder"_s, total, 1, gate);
+    holder->asyncExecute();
+    QVERIFY(entered(gate));
+
+    auto waiting = timedCommand(u"Waiting"_s, total, 10, 0, true);
+    QSignalSpy results(waiting.get(), &UndoRedoCommand::finishedWithResult);
+    waiting->asyncExecute();
+    waiting->cancel();
+    gate.open = true;
+    QTRY_COMPARE(results.count(), 1);
+    const auto result = results.first().first().value<Result<void>>();
+    QVERIFY(!result.isSuccess());
+    QCOMPARE(result.category(), ErrorCategory::UserCancelledError);
+    QVERIFY(!waiting->changedSomething());
+    QCOMPARE(total.load(), 1); // the holder ran; the cancelled worker did not
 }
 
 // isBusy() read false inside a slot connected to commandFinished while another request waited
