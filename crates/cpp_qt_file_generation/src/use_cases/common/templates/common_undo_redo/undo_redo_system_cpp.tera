@@ -41,8 +41,7 @@ QueryHandler *UndoRedoSystem::queryHandler() const
  */
 void UndoRedoSystem::executeCommand(std::shared_ptr<UndoRedoCommand> command, int stackId)
 {
-    m_manager->pushCommand(command, stackId);
-    m_manager->execute(stackId);
+    m_manager->runCommand(command, stackId);
 }
 
 /** DO NOT USE THIS METHOD ! Use executeQueryAsync instead. This Undo Redo system is async by nature.
@@ -149,12 +148,8 @@ QCoro::Task<std::optional<bool>> UndoRedoSystem::executeCommandAsync(std::shared
     QElapsedTimer timer;
     timer.start();
 
-    m_manager->pushCommand(command, stackId);
-
-    // Emit stack size change signal
-    Q_EMIT stackSizeChanged(stackId, m_manager->undoCount(stackId), m_manager->redoCount(stackId));
-
-    m_manager->execute(stackId);
+    // Run first, record once it has finished and changed something
+    m_manager->runCommand(command, stackId);
 
     // Wait for the specific command to finish using QCoro
     auto success =
@@ -164,15 +159,17 @@ QCoro::Task<std::optional<bool>> UndoRedoSystem::executeCommandAsync(std::shared
     qint64 executionTime = timer.elapsed();
     Q_EMIT commandExecutionTime(command->text(), executionTime);
 
+    // Emit stack size change signal
+    Q_EMIT stackSizeChanged(stackId, m_manager->undoCount(stackId), m_manager->redoCount(stackId));
+
     if (!success)
     {
         qWarning() << "Timeout reached while waiting for command to finish:" << command->text();
         qDebug() << "The command could not be completed in the allotted time.";
 
-        // Remove the timed-out command from the undo stack and disconnect it.
-        // The thread pool task may still be running, but without the stack
-        // connection its late finished signal won't interfere with subsequent
-        // commands. The database write lock prevents concurrent DB access.
+        // Abandon the timed-out command: it was not recorded, and its late finish records
+        // nothing. The thread pool task may still be running; the database write lock prevents
+        // concurrent DB access.
         m_manager->popCommand(command, stackId);
     }
 

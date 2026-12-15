@@ -78,6 +78,18 @@ void UndoRedoManager::pushCommand(std::shared_ptr<UndoRedoCommand> command, int 
     stack->push(command);
 }
 
+void UndoRedoManager::runCommand(std::shared_ptr<UndoRedoCommand> command, int stackId)
+{
+    if (!command)
+    {
+        return;
+    }
+
+    QMutexLocker locker(&m_mutex);
+    auto *stack = getOrCreateStack(stackId);
+    stack->run(command);
+}
+
 bool UndoRedoManager::canUndo() const
 {
     QMutexLocker locker(&m_mutex);
@@ -292,12 +304,10 @@ void UndoRedoManager::cancelAllCommands()
     for (auto it = m_stacks.begin(); it != m_stacks.end(); ++it)
     {
         auto stack = it.value();
-        if (stack && stack->m_currentCommand)
+        if (stack)
         {
-            // Cancel the currently executing command
-            stack->m_currentCommand->cancel();
-            // Clear the current command reference
-            stack->m_currentCommand.reset();
+            // Cancel the command in flight and what waits behind it
+            stack->cancelInFlight();
         }
 
         // Clear both undo and redo stacks

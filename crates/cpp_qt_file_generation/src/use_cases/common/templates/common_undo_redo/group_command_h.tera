@@ -59,8 +59,16 @@ class GroupCommand : public UndoRedoCommand
     void asyncRedo() override;
 
     // How many of the commands, oldest first, are applied: all of them after an execute or a
-    // redo, none after an undo, fewer after a step back that failed.
+    // redo, none after an undo, fewer after a step back that failed. Commands added already
+    // executed (the deferred-command path) count as applied, so that an undo undoes them.
     int appliedCount() const;
+
+    // Whether the store holds a change from the group: one of its applied commands changed
+    // something. A group whose execute failed after some commands were applied did change
+    // something; one whose commands all changed nothing did not.
+    [[nodiscard]] bool changedSomething() const override;
+    // Whether the group has run: every command is applied, by its own execute or the group's
+    [[nodiscard]] bool wasExecuted() const override;
 
     // Whether the last undo or redo failed and taking it back failed as well.
     bool takeBackFailed() const;
@@ -88,6 +96,8 @@ class GroupCommand : public UndoRedoCommand
     void handleFailureCleanup();
     void startRollback(int fromIndex);
     void takeBackFailedUndoOrRedo();
+    // The number of leading commands already executed: what is applied of a group made of them
+    void recountApplied();
 
     QList<std::shared_ptr<UndoRedoCommand>> m_commands;
     int m_currentCommandIndex;

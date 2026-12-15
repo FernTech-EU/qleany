@@ -16,6 +16,7 @@ void GroupCommand::addCommand(std::shared_ptr<UndoRedoCommand> command)
     if (command && !m_executionInProgress)
     {
         m_commands.append(command);
+        recountApplied();
     }
 }
 
@@ -24,6 +25,7 @@ void GroupCommand::insertCommand(int index, std::shared_ptr<UndoRedoCommand> com
     if (command && !m_executionInProgress && index >= 0 && index <= m_commands.size())
     {
         m_commands.insert(index, command);
+        recountApplied();
     }
 }
 
@@ -32,6 +34,7 @@ void GroupCommand::removeCommand(int index)
     if (!m_executionInProgress && index >= 0 && index < m_commands.size())
     {
         m_commands.removeAt(index);
+        recountApplied();
     }
 }
 
@@ -40,6 +43,7 @@ void GroupCommand::clearCommands()
     if (!m_executionInProgress)
     {
         m_commands.clear();
+        recountApplied();
     }
 }
 
@@ -145,6 +149,28 @@ void GroupCommand::asyncRedo()
 int GroupCommand::appliedCount() const
 {
     return m_applied;
+}
+
+void GroupCommand::recountApplied()
+{
+    m_applied = 0;
+    while (m_applied < m_commands.size() && m_commands.at(m_applied)->wasExecuted())
+        ++m_applied;
+}
+
+bool GroupCommand::changedSomething() const
+{
+    for (int i = 0; i < m_applied && i < m_commands.size(); ++i)
+    {
+        if (m_commands.at(i)->changedSomething())
+            return true;
+    }
+    return false;
+}
+
+bool GroupCommand::wasExecuted() const
+{
+    return !m_commands.isEmpty() && m_applied == m_commands.size();
 }
 
 bool GroupCommand::takeBackFailed() const

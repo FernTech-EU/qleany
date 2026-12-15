@@ -168,6 +168,10 @@ class TestUndoRedo : public QObject
     // A write that changed nothing leaves the redo branch alone
     void testWriteThatChangedNothingKeepsTheRedoBranch();
 
+    // Two writes on one stack, the second asked while the first is in flight
+    void testConcurrentWritesThatChangedNothingKeepTheRedoBranch();
+    void testConcurrentWriteThatChangesIsRecordedAlone();
+
   private:
     // Scaffold: Root → Workspace → Project (ready for tasks/tags)
     struct Scaffold
@@ -2319,6 +2323,56 @@ void TestUndoRedo::testWriteThatChangedNothingKeepsTheRedoBranch()
     QVERIFY(!m_manager->canUndo(0));
     doRedo();
     QCOMPARE(QCoro::waitFor(m_taskCtrl->getRelationshipIds(task, DA::Task::TaskRelationshipField::Tags)), QList<int>({a, b}));
+}
+
+// Two relationship writes on one stack through the real controllers, the second started before the
+// first has finished (QCoro tasks start at once). Both write the list held: the redo branch stays.
+// The second push used to overwrite the redo branch the first had set aside.
+void TestUndoRedo::testConcurrentWritesThatChangedNothingKeepTheRedoBranch()
+{
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"T"_s);
+    int a = createTag(s.workspaceId, u"a"_s, u"#111111"_s);
+    int b = createTag(s.workspaceId, u"b"_s, u"#222222"_s);
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {a}));
+    m_manager->clearAllStacks();
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {a, b}));
+    doUndo();
+
+    auto first = m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {a});
+    auto second = m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {a});
+    QCoro::waitFor(first);
+    QCoro::waitFor(second);
+    QTest::qWait(50);
+    QVERIFY(m_manager->canRedo(0));
+    QVERIFY(!m_manager->canUndo(0));
+    doRedo();
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->getRelationshipIds(task, DA::Task::TaskRelationshipField::Tags)), QList<int>({a, b}));
+}
+
+// The same, the second write a change: it is the one entry recorded, it ends the redo branch, and
+// its undo gives back the list it found.
+void TestUndoRedo::testConcurrentWriteThatChangesIsRecordedAlone()
+{
+    auto s = createScaffold();
+    int task = createTask(s.projectId, u"T"_s);
+    int a = createTag(s.workspaceId, u"a"_s, u"#111111"_s);
+    int b = createTag(s.workspaceId, u"b"_s, u"#222222"_s);
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {a}));
+    m_manager->clearAllStacks();
+    QCoro::waitFor(m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {a, b}));
+    doUndo();
+
+    auto first = m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {a});
+    auto second = m_taskCtrl->setRelationshipIds(task, DA::Task::TaskRelationshipField::Tags, {b});
+    QCoro::waitFor(first);
+    QCoro::waitFor(second);
+    QTest::qWait(50);
+    QCOMPARE(m_manager->undoCount(0), 1);
+    QVERIFY(!m_manager->canRedo(0));
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->getRelationshipIds(task, DA::Task::TaskRelationshipField::Tags)), QList<int>({b}));
+    doUndo();
+    QCOMPARE(QCoro::waitFor(m_taskCtrl->getRelationshipIds(task, DA::Task::TaskRelationshipField::Tags)), QList<int>({a}));
 }
 
 QTEST_MAIN(TestUndoRedo)

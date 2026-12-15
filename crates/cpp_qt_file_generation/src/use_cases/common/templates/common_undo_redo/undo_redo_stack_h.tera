@@ -4,6 +4,7 @@
 #include "undo_redo_command.h"
 #include <QRecursiveMutex>
 #include <QObject>
+#include <QList>
 #include <QStack>
 #include <memory>
 
@@ -19,7 +20,15 @@ class UndoRedoStack : public QObject
   public:
     explicit UndoRedoStack(QObject *parent = nullptr);
 
+    // Record a command at once: one already executed, or one execute() will run. A command that
+    // has already run and says it changed nothing is not recorded.
     void push(std::shared_ptr<UndoRedoCommand> command);
+    // Execute a command, and record it only once it has finished, if it changed something. The
+    // stack is left as it is until then. One command runs at a time: what is asked meanwhile
+    // (run, execute, undo, redo) waits its turn.
+    void run(std::shared_ptr<UndoRedoCommand> command);
+    // Whether a command is in flight
+    bool isBusy() const;
     bool canUndo() const;
     bool canRedo() const;
     void execute();
@@ -54,24 +63,38 @@ class UndoRedoStack : public QObject
 
   private:
     void updateState();
-    void restoreSetAsideRedo(const std::shared_ptr<UndoRedoCommand> &command);
-    void dropSetAsideRedo();
+    void startNext();
+    void record(const std::shared_ptr<UndoRedoCommand> &command);
+    void cancelInFlight();
 
     mutable QRecursiveMutex m_mutex;
     QStack<std::shared_ptr<UndoRedoCommand>> m_undoStack;
     QStack<std::shared_ptr<UndoRedoCommand>> m_redoStack;
+    // The command in flight, if any, and what it is doing
     std::shared_ptr<UndoRedoCommand> m_currentCommand;
-    // What m_currentCommand is doing, which says where a failed one goes back to
     enum class Step
     {
+        Run,
         Execute,
         Undo,
         Redo
     };
-    Step m_currentStep = Step::Execute;
-    // The redo branch the last push set aside, and the command it was set aside for
-    QStack<std::shared_ptr<UndoRedoCommand>> m_setAsideRedo;
-    std::shared_ptr<UndoRedoCommand> m_setAsideFor;
+    Step m_currentStep = Step::Run;
+    bool m_busy = false;
+    bool m_starting = false;
+    // What was asked while a command was in flight, in order
+    struct Request
+    {
+        Step step;
+        std::shared_ptr<UndoRedoCommand> command; // the command of a run
+    };
+    QList<Request> m_queue;
+    // The state last announced (an empty stack at first), so that each signal fires on a change
+    // only
+    bool m_emittedCanUndo = false;
+    bool m_emittedCanRedo = false;
+    QString m_emittedUndoText;
+    QString m_emittedRedoText;
     int m_maxStackSize = -1; // -1 means unlimited
     bool m_autoCleanupEnabled = false;
     friend class UndoRedoManager;

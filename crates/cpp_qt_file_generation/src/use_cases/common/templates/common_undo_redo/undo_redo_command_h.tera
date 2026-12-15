@@ -109,11 +109,16 @@ class UndoRedoCommand : public QObject
     void setUndoFunction(const std::function<Result<void>()> &function);
     void setRedoFunction(const std::function<Result<void>()> &function);
 
-    /// Tells, once the command has executed, whether it changed anything. A command that changed
-    /// nothing is dropped from its stack after it runs, and the redo branch its push set aside
-    /// comes back: there is nothing to undo. Without this function a command counts as a change.
+    /// Tells, once the command has executed, whether it changed anything. A command run through
+    /// UndoRedoStack::run (as the generated controllers do) is recorded only if it changed
+    /// something; one pushed after it ran is not recorded if it did not. Without this function
+    /// a command that executed successfully counts as a change.
     void setChangedFunction(const std::function<bool()> &function);
-    [[nodiscard]] bool changedSomething() const;
+    /// Whether the store holds a change from the last execute: it succeeded and, with a changed
+    /// function, that function says so.
+    [[nodiscard]] virtual bool changedSomething() const;
+    /// Whether the command has been executed (successfully or not)
+    [[nodiscard]] virtual bool wasExecuted() const;
 
     virtual void asyncExecute();
     virtual void asyncUndo();
@@ -141,6 +146,7 @@ class UndoRedoCommand : public QObject
   private:
     QString m_text;
     bool m_wasAlreadyExecuted = false;
+    bool m_executeSucceeded = false;
     std::function<void(QPromise<Result<void>> &promise)> m_executeFunction;
     std::function<Result<void>()> m_undoFunction;
     std::function<Result<void>()> m_redoFunction;

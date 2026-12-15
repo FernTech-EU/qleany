@@ -28,6 +28,9 @@ class UndoRedoManager : public QObject
     // Command operations
     void pushCommand(std::shared_ptr<UndoRedoCommand> command);
     void pushCommand(std::shared_ptr<UndoRedoCommand> command, int stackId);
+    // Execute a command on a stack, recording it only once it has finished and changed something
+    // (UndoRedoStack::run). What the generated controllers use, through UndoRedoSystem.
+    void runCommand(std::shared_ptr<UndoRedoCommand> command, int stackId);
 
     // Undo/Redo operations for current stack
     Q_INVOKABLE bool canUndo() const;
