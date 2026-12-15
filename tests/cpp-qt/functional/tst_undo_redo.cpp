@@ -44,6 +44,7 @@
 #include "project_settings/dtos.h"
 #include "project_settings/project_settings_controller.h"
 #include "task/models/single_task.h"
+#include "workspace/models/workspace_projects_list_model.h"
 #include <cmath>
 #include <limits>
 
@@ -164,6 +165,7 @@ class TestUndoRedo : public QObject
 
     // A float is the same value when its bits are
     void testSingleEntityTellsSignedZerosApartAndNaNsNot();
+    void testListModelSetDataOfFloatListTellsSignedZerosApartAndNaNsNot();
 
     // A write that changed nothing leaves the redo branch alone
     void testWriteThatChangedNothingKeepsTheRedoBranch();
@@ -2297,6 +2299,36 @@ void TestUndoRedo::testSingleEntityTellsSignedZerosApartAndNaNsNot()
     QCOMPARE(changed.count(), 2);
     single.setWeight(std::numeric_limits<float>::quiet_NaN());
     QCOMPARE(changed.count(), 2);
+}
+
+// A list model's setData of a QList<float> compares through the QList<float> / QList<QVariant>
+// operator: a NaN set again is no change (no write), a sign flip of a zero is one. The calls are
+// made back to back, before the backend's answer replaces the row: what is compared is the row as
+// setData left it. (The SQLite store keeps neither the sign of a zero nor a NaN in a list; that is
+// the store's, not this comparison's.)
+void TestUndoRedo::testListModelSetDataOfFloatListTellsSignedZerosApartAndNaNsNot()
+{
+    using Model = DA::Workspace::WorkspaceProjectsListModel;
+    auto s = createScaffold();
+    Model model;
+    model.setWorkspaceId(s.workspaceId);
+    QTRY_VERIFY(model.rowCount() >= 1);
+    int row = -1;
+    for (int i = 0; i < model.rowCount(); ++i)
+    {
+        if (model.data(model.index(i), Model::IdRole).toInt() == s.projectId)
+            row = i;
+    }
+    QVERIFY(row >= 0);
+    const auto index = model.index(row);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+
+    QVERIFY(model.setData(index, QVariantList{QVariant(0.0f)}, Model::ScoresRole));
+    QVERIFY(model.setData(index, QVariantList{QVariant(-0.0f)}, Model::ScoresRole));
+    QVERIFY(!model.setData(index, QVariantList{QVariant(-0.0f)}, Model::ScoresRole));
+    QVERIFY(model.setData(index, QVariantList{QVariant(nan)}, Model::ScoresRole));
+    QVERIFY(!model.setData(index, QVariantList{QVariant(nan)}, Model::ScoresRole));
+    QTest::qWait(200); // let the backend updates finish before the model goes
 }
 
 // A relationship write that changed nothing, made after an undo, discarded the redo branch: its
