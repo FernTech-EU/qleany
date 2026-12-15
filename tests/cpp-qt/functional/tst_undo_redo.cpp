@@ -2304,8 +2304,8 @@ void TestUndoRedo::testSingleEntityTellsSignedZerosApartAndNaNsNot()
 // A list model's setData of a QList<float> compares through the QList<float> / QList<QVariant>
 // operator: a NaN set again is no change (no write), a sign flip of a zero is one. The calls are
 // made back to back, before the backend's answer replaces the row: what is compared is the row as
-// setData left it. (The SQLite store keeps neither the sign of a zero nor a NaN in a list; that is
-// the store's, not this comparison's.)
+// setData left it. (The SQLite store keeps both, as tst_project_list_fields'
+// testFloatsKeepTheSignOfZeroAndNaN checks.)
 void TestUndoRedo::testListModelSetDataOfFloatListTellsSignedZerosApartAndNaNsNot()
 {
     using Model = DA::Workspace::WorkspaceProjectsListModel;

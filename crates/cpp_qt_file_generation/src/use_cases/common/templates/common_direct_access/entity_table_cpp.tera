@@ -60,11 +60,80 @@
 #include <QtSql/QSqlQuery>
 #include <QtSql/QSqlRecord>
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <iterator>
+#include <limits>
 
 namespace SCD{{ ent.pascal_name }} = {{ s.global.application_pascal_name }}::Common::DirectAccess::{{ ent.pascal_name }};
 using namespace {{ s.global.application_pascal_name }}::Common::Database;
 namespace SCE = {{ s.global.application_pascal_name }}::Common::Entities;
+
+namespace
+{
+// How a float is stored, so that it reads back exactly as written. SQLite has no NaN (it binds
+// one as NULL), and a column of REAL affinity stores a whole number as an integer, which loses the
+// sign of a zero. A float column is declared BLOB (no affinity): a number is stored as a REAL,
+// -0.0 included, and a NaN as the 8 bytes of its double. A list goes through JSON, which has no
+// NaN, infinity or negative zero: those are written as the strings "NaN", "Infinity",
+// "-Infinity" and "-0". Values written before this encoding read back as they always did.
+[[maybe_unused]] QVariant floatToSql(double value)
+{
+    if (std::isnan(value))
+    {
+        QByteArray bytes(sizeof(double), '\0');
+        std::memcpy(bytes.data(), &value, sizeof(double));
+        return QVariant(bytes);
+    }
+    return QVariant(value);
+}
+
+[[maybe_unused]] float floatFromSql(const QVariant &value)
+{
+    if (value.typeId() == QMetaType::QByteArray)
+    {
+        const QByteArray bytes = value.toByteArray();
+        if (bytes.size() == sizeof(double))
+        {
+            double d;
+            std::memcpy(&d, bytes.constData(), sizeof(double));
+            return static_cast<float>(d);
+        }
+    }
+    return value.toFloat();
+}
+{%- if needs_json %}
+
+[[maybe_unused]] QJsonValue floatToJson(double value)
+{
+    if (std::isnan(value))
+        return QJsonValue(u"NaN"_s);
+    if (std::isinf(value))
+        return QJsonValue(value > 0 ? u"Infinity"_s : u"-Infinity"_s);
+    if (value == 0.0 && std::signbit(value))
+        return QJsonValue(u"-0"_s);
+    return QJsonValue(value);
+}
+
+[[maybe_unused]] float floatFromJson(const QJsonValue &value)
+{
+    if (value.isString())
+    {
+        const QString text = value.toString();
+        if (text == u"NaN"_s)
+            return std::numeric_limits<float>::quiet_NaN();
+        if (text == u"Infinity"_s)
+            return std::numeric_limits<float>::infinity();
+        if (text == u"-Infinity"_s)
+            return -std::numeric_limits<float>::infinity();
+        if (text == u"-0"_s)
+            return -0.0f;
+        return text.toFloat();
+    }
+    return static_cast<float>(value.toDouble());
+}
+{%- endif %}
+} // namespace
 
 // Cache type alias (used across all methods)
 using {{ ent.pascal_name }}Cache = TableCache<SCE::{{ ent.pascal_name }}, SCD{{ ent.pascal_name }}::{{ ent.pascal_name }}RelationshipField>;
@@ -149,7 +218,7 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
             {%- elif f.cpp_qt_base_type == "bool" %}
                 arr.append(item);
             {%- elif f.cpp_qt_base_type == "float" %}
-                arr.append(static_cast<double>(item));
+                arr.append(floatToJson(item));
             {%- elif f.cpp_qt_base_type == "int" %}
                 arr.append(item);
             {%- elif f.cpp_qt_base_type == "uint" %}
@@ -171,7 +240,11 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
         {%- elif f.inner.field_type == "Enum" %}
         q.bindValue(":{{ f.snake_name }}"_L1,
             static_cast<int>(r.{{ f.camel_name }}));
-        {%- elif f.optional == true %}
+        {%- elif f.cpp_qt_base_type == "float" and f.optional == true %}
+        q.bindValue(":{{ f.snake_name }}"_L1,
+            r.{{ f.camel_name }}.has_value() ? floatToSql(r.{{ f.camel_name }}.value()) : QVariant());
+        {%- elif f.cpp_qt_type == "float" %}
+        q.bindValue(":{{ f.snake_name }}"_L1, floatToSql(r.{{ f.camel_name }}));        {%- elif f.optional == true %}
         q.bindValue(":{{ f.snake_name }}"_L1,
             r.{{ f.camel_name }}.has_value() ? QVariant(r.{{ f.camel_name }}.value()) : QVariant());
         {%- else %}
@@ -249,7 +322,7 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
             {%- elif f.cpp_qt_base_type == "bool" %}
                 arr.append(item);
             {%- elif f.cpp_qt_base_type == "float" %}
-                arr.append(static_cast<double>(item));
+                arr.append(floatToJson(item));
             {%- elif f.cpp_qt_base_type == "int" %}
                 arr.append(item);
             {%- elif f.cpp_qt_base_type == "uint" %}
@@ -271,7 +344,11 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
         {%- elif f.inner.field_type == "Enum" %}
         q.bindValue(":{{ f.snake_name }}"_L1,
             static_cast<int>(r.{{ f.camel_name }}));
-        {%- elif f.optional == true %}
+        {%- elif f.cpp_qt_base_type == "float" and f.optional == true %}
+        q.bindValue(":{{ f.snake_name }}"_L1,
+            r.{{ f.camel_name }}.has_value() ? floatToSql(r.{{ f.camel_name }}.value()) : QVariant());
+        {%- elif f.cpp_qt_type == "float" %}
+        q.bindValue(":{{ f.snake_name }}"_L1, floatToSql(r.{{ f.camel_name }}));        {%- elif f.optional == true %}
         q.bindValue(":{{ f.snake_name }}"_L1,
             r.{{ f.camel_name }}.has_value() ? QVariant(r.{{ f.camel_name }}.value()) : QVariant());
         {%- else %}
@@ -334,7 +411,7 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
             {%- elif f.cpp_qt_base_type == "bool" %}
                 arr.append(item);
             {%- elif f.cpp_qt_base_type == "float" %}
-                arr.append(static_cast<double>(item));
+                arr.append(floatToJson(item));
             {%- elif f.cpp_qt_base_type == "int" %}
                 arr.append(item);
             {%- elif f.cpp_qt_base_type == "uint" %}
@@ -356,7 +433,11 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
         {%- elif f.inner.field_type == "Enum" %}
         q.bindValue(":{{ f.snake_name }}"_L1,
             static_cast<int>(r.{{ f.camel_name }}));
-        {%- elif f.optional == true %}
+        {%- elif f.cpp_qt_base_type == "float" and f.optional == true %}
+        q.bindValue(":{{ f.snake_name }}"_L1,
+            r.{{ f.camel_name }}.has_value() ? floatToSql(r.{{ f.camel_name }}.value()) : QVariant());
+        {%- elif f.cpp_qt_type == "float" %}
+        q.bindValue(":{{ f.snake_name }}"_L1, floatToSql(r.{{ f.camel_name }}));        {%- elif f.optional == true %}
         q.bindValue(":{{ f.snake_name }}"_L1,
             r.{{ f.camel_name }}.has_value() ? QVariant(r.{{ f.camel_name }}.value()) : QVariant());
         {%- else %}
@@ -448,7 +529,7 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
                 {%- elif f.cpp_qt_base_type == "uint" %}
                     list.append(static_cast<uint>(item.toInteger()));
                 {%- elif f.cpp_qt_base_type == "float" %}
-                    list.append(static_cast<float>(item.toDouble()));
+                    list.append(floatFromJson(item));
                 {%- elif f.cpp_qt_base_type == "bool" %}
                     list.append(item.toBool());
                 {%- elif f.cpp_qt_base_type == "QString" %}
@@ -489,6 +570,11 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
             {%- elif f.inner.field_type == "Enum" %}
             {{ ent.camel_name }}.{{ f.camel_name }} = static_cast<Entities::{{ f.cpp_qt_type }}>(q.value({{ loop.index }}).toInt());
 
+            {%- elif f.cpp_qt_base_type == "float" and f.optional == true %}
+            {
+                const auto v = q.value({{ loop.index }});
+                {{ ent.camel_name }}.{{ f.camel_name }} = v.isNull() ? std::nullopt : std::optional(floatFromSql(v));
+            }
             {%- elif f.optional == true %}
             {
                 const auto v = q.value({{ loop.index }});
@@ -505,7 +591,7 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
             {{ ent.camel_name }}.{{ f.camel_name }} = q.value({{ loop.index }}).toUInt();
 
             {%- elif f.cpp_qt_type == "float" %}
-            {{ ent.camel_name }}.{{ f.camel_name }} = q.value({{ loop.index }}).toFloat();
+            {{ ent.camel_name }}.{{ f.camel_name }} = floatFromSql(q.value({{ loop.index }}));
 
             {%- elif f.cpp_qt_type == "bool" %}
             {{ ent.camel_name }}.{{ f.camel_name }} = q.value({{ loop.index }}).toBool();
@@ -609,7 +695,7 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
                 {%- elif f.cpp_qt_base_type == "uint" %}
                     list.append(static_cast<uint>(item.toInteger()));
                 {%- elif f.cpp_qt_base_type == "float" %}
-                    list.append(static_cast<float>(item.toDouble()));
+                    list.append(floatFromJson(item));
                 {%- elif f.cpp_qt_base_type == "bool" %}
                     list.append(item.toBool());
                 {%- elif f.cpp_qt_base_type == "QString" %}
@@ -650,6 +736,11 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
             {%- elif f.inner.field_type == "Enum" %}
             {{ ent.camel_name }}.{{ f.camel_name }} = static_cast<Entities::{{ f.cpp_qt_type }}>(q.value({{ loop.index }}).toInt());
 
+            {%- elif f.cpp_qt_base_type == "float" and f.optional == true %}
+            {
+                const auto v = q.value({{ loop.index }});
+                {{ ent.camel_name }}.{{ f.camel_name }} = v.isNull() ? std::nullopt : std::optional(floatFromSql(v));
+            }
             {%- elif f.optional == true %}
             {
                 const auto v = q.value({{ loop.index }});
@@ -666,7 +757,7 @@ QList<SCE::{{ ent.pascal_name }}> SCD{{ ent.pascal_name }}::{{ ent.pascal_name }
             {{ ent.camel_name }}.{{ f.camel_name }} = q.value({{ loop.index }}).toUInt();
 
             {%- elif f.cpp_qt_type == "float" %}
-            {{ ent.camel_name }}.{{ f.camel_name }} = q.value({{ loop.index }}).toFloat();
+            {{ ent.camel_name }}.{{ f.camel_name }} = floatFromSql(q.value({{ loop.index }}));
 
             {%- elif f.cpp_qt_type == "bool" %}
             {{ ent.camel_name }}.{{ f.camel_name }} = q.value({{ loop.index }}).toBool();

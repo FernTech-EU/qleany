@@ -2,6 +2,8 @@
 #include <QCoreApplication>
 #include <QTest>
 #include <QUuid>
+#include <cmath>
+#include <limits>
 #include <QCoro/QCoroTask>
 #include <QCoro/QCoroTest>
 
@@ -49,6 +51,9 @@ class TestProjectListFields : public QObject
     void testUpdateListToEmpty();
     void testUpdateAllListTypes();
 
+    // floats the store must keep exactly
+    void testFloatsKeepTheSignOfZeroAndNaN();
+
   private:
     static DA::Project::UpdateProjectDto toUpdateDto(const DA::Project::ProjectDto &p)
     {
@@ -62,6 +67,7 @@ class TestProjectListFields : public QObject
         u.isActive = p.isActive;
         u.priority = p.priority;
         u.budget = p.budget;
+        u.estimate = p.estimate;
         u.deadline = p.deadline;
         u.status = p.status;
         u.labels = p.labels;
@@ -374,6 +380,62 @@ void TestProjectListFields::testUpdateAllListTypes()
     QCOMPARE(fetched.participantCounts, QList<int>({42}));
     QCOMPARE(fetched.retryCounts, QList<uint>({7}));
     QCOMPARE(fetched.featureFlags, QList<bool>({false, true}));
+}
+
+// The SQLite store turned -0.0 into 0.0 (a column of REAL affinity stores a whole number as an
+// integer) and a NaN into NULL, which read back as 0.0, or nullopt for an optional float; a list
+// went through JSON, which has neither. Scalar, optional and list floats now read back as written.
+void TestProjectListFields::testFloatsKeepTheSignOfZeroAndNaN()
+{
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    auto s = createScaffold();
+
+    DA::Project::CreateProjectDto dto;
+    dto.title = u"Floats"_s;
+    dto.uuid = QUuid::createUuid();
+    dto.deadline = QDateTime::currentDateTimeUtc();
+    dto.budget = -0.0f;
+    dto.estimate = nan;
+    dto.scores = {-0.0f, nan, inf, -inf, 1.5f, 0.0f};
+    auto proj = QCoro::waitFor(m_projectCtrl->create({dto}, s.workspaceId)).first();
+
+    auto check = [&](const DA::Project::ProjectDto &p, bool budgetNaN) {
+        if (budgetNaN)
+            QVERIFY(std::isnan(p.budget));
+        else
+        {
+            QCOMPARE(p.budget, 0.0f);
+            QVERIFY(std::signbit(p.budget));
+        }
+        QVERIFY(p.estimate.has_value());
+        if (budgetNaN)
+        {
+            QCOMPARE(*p.estimate, 0.0f);
+            QVERIFY(std::signbit(*p.estimate));
+        }
+        else
+            QVERIFY(std::isnan(*p.estimate));
+        QCOMPARE(p.scores.size(), 6);
+        QVERIFY(p.scores[0] == 0.0f && std::signbit(p.scores[0]));
+        QVERIFY(std::isnan(p.scores[1]));
+        QCOMPARE(p.scores[2], inf);
+        QCOMPARE(p.scores[3], -inf);
+        QCOMPARE(p.scores[4], 1.5f);
+        QVERIFY(p.scores[5] == 0.0f && !std::signbit(p.scores[5]));
+    };
+
+    auto fetched = QCoro::waitFor(m_projectCtrl->get({proj.id})).first();
+    check(fetched, false);
+    if (QTest::currentTestFailed())
+        return;
+
+    // And through an update: the NaN and the negative zero swap places
+    auto updateDto = toUpdateDto(fetched);
+    updateDto.budget = nan;
+    updateDto.estimate = -0.0f;
+    QCoro::waitFor(m_projectCtrl->update({updateDto}));
+    check(QCoro::waitFor(m_projectCtrl->get({proj.id})).first(), true);
 }
 
 QTEST_MAIN(TestProjectListFields)

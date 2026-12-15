@@ -108,6 +108,9 @@ entities:
         type: integer
       - name: budget
         type: float
+      - name: estimate
+        type: float
+        optional: true
       - name: deadline
         type: datetime
       - name: status

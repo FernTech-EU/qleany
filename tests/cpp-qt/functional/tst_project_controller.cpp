@@ -94,6 +94,7 @@ class TestProjectController : public QObject
         u.isActive = p.isActive;
         u.priority = p.priority;
         u.budget = p.budget;
+        u.estimate = p.estimate;
         u.deadline = p.deadline;
         u.status = p.status;
         u.labels = p.labels;

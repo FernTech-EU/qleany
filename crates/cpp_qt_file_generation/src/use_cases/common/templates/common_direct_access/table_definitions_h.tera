@@ -22,7 +22,8 @@ inline QString getSqlTableDefinition()
         {%- elif f.cpp_qt_base_type == "QDateTime" or f.cpp_qt_base_type == "QUuid" or f.cpp_qt_base_type == "QString" %}
         "    {{ f.sql_safe_snake_name }} TEXT{% if not loop.last %},{% endif %}"
         {%- elif f.cpp_qt_base_type == "float" %}
-        "    {{ f.sql_safe_snake_name }} REAL{% if not loop.last %},{% endif %}"
+        {#- BLOB: no affinity, so a REAL keeps the sign of a zero, and a NaN fits as 8 bytes (entity_table) -#}
+        "    {{ f.sql_safe_snake_name }} BLOB{% if not loop.last %},{% endif %}"
         {%- else %}
         "    {{ f.sql_safe_snake_name }} INTEGER{% if not loop.last %},{% endif %}"
         {%- endif %}
@@ -39,7 +40,8 @@ inline QString getSqlTableDefinition()
         {%- elif f.cpp_qt_base_type == "bool" %}
         "    {{ f.sql_safe_snake_name }} INTEGER NOT NULL DEFAULT 0{% if not loop.last %},{% endif %}"
         {%- elif f.cpp_qt_base_type == "float" %}
-        "    {{ f.sql_safe_snake_name }} REAL NOT NULL DEFAULT 0.0{% if not loop.last %},{% endif %}"
+        {#- BLOB: see the optional case above -#}
+        "    {{ f.sql_safe_snake_name }} BLOB NOT NULL DEFAULT 0.0{% if not loop.last %},{% endif %}"
         {%- elif f.cpp_qt_base_type == "int" %}
         "    {{ f.sql_safe_snake_name }} INTEGER NOT NULL DEFAULT 0{% if not loop.last %},{% endif %}"
         {%- elif f.cpp_qt_base_type == "uint" %}
