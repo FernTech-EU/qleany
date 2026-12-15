@@ -297,15 +297,16 @@ Rust and C++/Qt. `move_relationship` (`moveRelationshipIds`) of an item to the
 place it has sent an `Updated` (`relationshipChanged` and `updated`) with the
 unchanged list, as did the redo of a move already in place; in C++/Qt it also
 set `updatedAt`. It now sends nothing and writes nothing. In Rust it leaves no entry on the undo stack
-either (`MoveRelationshipUseCase::moved()` tells the controller). In C++/Qt
-the command is given to the undo system before it runs; once it has run and
-changed nothing, the stack drops it again and gives back the redo branch its
-push had set aside, so C++/Qt leaves no entry either (see below). In a first
-version of this change the entry stayed, and its undo reordered the list toward
-the order the move had found, which put back the list as it was before a later
-move on another stack (tasks 1, 2, 3; move 2 to where it is; another stack
-moves 3 to the top; undo gave 1, 2, 3); in a second, it stayed and did
-nothing, but its push had discarded the redo branch.
+either (`MoveRelationshipUseCase::moved()` tells the controller). C++/Qt now
+records it the same way: the command runs first and is recorded only if it
+changed something (see below). In earlier versions of this change the entry
+stayed, and its undo reordered the list toward the order the move had found,
+which put back the list as it was before a later move on another stack (tasks
+1, 2, 3; move 2 to where it is; another stack moves 3 to the top; undo gave 1,
+2, 3); then it stayed and did nothing, but its push had discarded the redo
+branch; then the stack set the redo branch aside on the push and tried to give
+it back afterwards, which a second command, an undo or a timeout arriving
+meanwhile defeated.
 
 The same holds for the other writes whose undo writes values back. A
 `set_relationship` (`setRelationshipIds`) of the list a row already holds, and
@@ -317,25 +318,41 @@ now leaves no entry when it changed nothing
 (`UndoableSetRelationshipUseCase::changed()`, `UndoableUpdateUseCase::changed()`,
 `UndoableUpdateWithRelationshipsUseCase::changed()` tell the controller), and
 an update of several rows records only the rows it changed. A row is compared
-with `common::types::SameValues`, which every generated entity implements: its
-floats are compared with `common::types::same_f64` (the same bits, every NaN
-the same value) and its other fields with `==`; a float inside an enum by its
-`Debug` text. The derived `PartialEq` holds that a NaN differs from itself and
+with `common::types::SameValues`, which every generated entity and entity enum
+implements, field by field: a float with `common::types::same_f64` (the same
+bits, every NaN the same value), through `Option`, `Vec` and the enums and
+entities it is reached through (an enum naming another enum that holds a float
+counts, and is no longer `Eq`), and any other field with `==`. The derived `PartialEq` holds that a NaN differs from itself and
 that -0.0 equals 0.0: a rewrite of a row holding a NaN was recorded, and its
 undo wrote the NaN back over a later write; a sign flip of a zero was not
 recorded, and could not be undone. The two update use cases need `SameValues`
 on the entity (they needed `PartialEq` in a first version of this change). A
-write that changed nothing also clears `UndoRedoManager::last_pushed_seq`
-through the new `note_nothing_recorded()`: it named the previous entry, which a
-later `undo_if_head` would have undone.
+generated controller call now clears `UndoRedoManager::last_pushed_seq` first
+(the new `note_nothing_recorded()`), and a push sets it: a call that changed
+nothing, or that failed, used to leave it naming the previous entry, which a
+later `undo_if_head` would have undone. Feature controllers do the same.
 
-In C++/Qt the stack drops the command of such a `setRelationshipIds` or
-`moveRelationshipIds` once it has run (`UndoRedoCommand::setChangedFunction`
-and `changedSomething()`, which the generated controllers set from the use
-case's new `changed()`), and gives back the redo branch its push had set aside;
-a command that fails to execute gives it back too. Until a pushed command has
-run, `canRedo()` reads false. A C++/Qt `update` is never such a write: it sets
-`updatedAt`. An empty `create` or a `remove` of rows that do not exist records
+In C++/Qt a stack now runs one command at a time, and the generated controllers
+(through `UndoRedoSystem::executeCommand` and `executeCommandAsync`) use the
+new `UndoRedoStack::run` / `UndoRedoManager::runCommand`: the command executes
+first and is recorded only once it has finished, if it changed something
+(`UndoRedoCommand::changedSomething()`: it succeeded and, with the function set
+by `setChangedFunction`, which the controllers set from the use case's new
+`changed()`, that function says so; a `GroupCommand` changed something when one
+of its applied commands did). Until then nothing of the stack changes: the redo
+branch, the size limit and `canUndo()` see nothing of it. A second command, an
+undo or a redo asked while one is in flight waits its turn, in order; a command
+abandoned on a timeout leaves the stack as it was, and its late finish records
+nothing. `push` keeps recording at once (a command already run, as the groups
+of deferred commands are, or one that `execute()` will run), except a command
+already run that changed nothing, which is not recorded. A group of deferred
+commands now counts them as applied (`appliedCount()`), so its undo undoes them
+(it undid nothing). A group run on the stack that failed after applying some of
+its commands is recorded, so that they can be undone. The size limit is applied
+when a command is recorded, and only then; a limit of 0 is no limit. The four
+state signals (`canUndoChanged`, `canRedoChanged`, `undoTextChanged`,
+`redoTextChanged`) fire when their value changes, not on every update. A C++/Qt
+`update` is never a write that changes nothing: it sets `updatedAt`. An empty `create` or a `remove` of rows that do not exist records
 an undo that does nothing, in both languages.
 
 The same exact comparison now decides, in Rust, whether an update changed a

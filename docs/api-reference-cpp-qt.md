@@ -160,7 +160,7 @@ QCoro::Task<void> setRelationshipIds(
 );
 ```
 
-Replaces the relationship for a single entity. If the entity has an `updatedAt` field, it is touched. A write of the list the entity already holds is still written and announced, but leaves no entry: the command reaches the stack before it runs, and the stack drops it once it has run and changed nothing, giving back the redo branch its push had set aside (writing the old list back on undo would undo a later write of it).
+Replaces the relationship for a single entity. If the entity has an `updatedAt` field, it is touched. A write of the list the entity already holds is still written and announced, but leaves no entry and keeps the redo branch: the command runs first and is recorded only if it changed something (writing the old list back on undo would undo a later write of it).
 
 #### getRelationshipIdsMany
 
@@ -212,7 +212,7 @@ Moves specific related IDs to a new position within an ordered relationship. Ret
 
 The undo and the redo of a move reorder the list as they find it, and only the items the move found in it, among the places those items fill. The undo puts them back in the order the move found them; the redo puts them back in the order the undo found them, which is the order the move produced unless they were reordered since. A target attached since, on another stack, stays in the list at its place, and one detached since is not brought back. An undo followed at once by a redo, or a redo followed at once by an undo, gives back the list it started from.
 
-A move that leaves the list as it was emits nothing, does not touch `updatedAt`, and leaves no entry: the stack drops its command once it has run, and keeps the redo branch.
+A move that leaves the list as it was emits nothing, does not touch `updatedAt`, and leaves no entry: the command runs first and is recorded only if it changed something, so the redo branch stays.
 
 ### Usage Examples
 

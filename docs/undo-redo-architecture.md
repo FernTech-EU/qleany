@@ -630,7 +630,8 @@ Key points:
 - **Results flow between steps.** Step 2 uses `cars` from step 1 to set relationships. This is natural with sequential `co_await`.
 - **Rollback on failure.** If any step fails, `rollbackDeferredCommands` undoes all previous steps in reverse order. Each undo also runs on a background thread.
 - **No global state.** The `executed` list is local to the coroutine. Multiple feature controllers can run grouped operations concurrently without interference.
-- **The `GroupCommand` is pushed without executing.** The children were already executed by `executeDeferredCommand`. When the user undoes, `GroupCommand::asyncUndo()` undoes all children in reverse order. Redo replays them forward.
+- **The `GroupCommand` is pushed without executing.** The children were already executed by `executeDeferredCommand`, and the group counts them as applied (`appliedCount()`). When the user undoes, `GroupCommand::asyncUndo()` undoes all children in reverse order. Redo replays them forward. A group whose children all changed nothing (each says so through the changed function its controller helper set) is not recorded, and the redo branch stays.
+- **A command the system runs is recorded once it has run.** `UndoRedoSystem::executeCommand` and `executeCommandAsync` hand the command to `UndoRedoStack::run`: it executes first, one command at a time per stack (an undo, a redo or another command asked meanwhile waits its turn), and is recorded only if it changed something. Until it has finished, nothing of the stack changes. A command abandoned on a timeout leaves the stack as it was.
 - **QML sees one atomic operation.** The foreign controller wraps this method as a single `Q_INVOKABLE` returning `QCoro::QmlTask`. From QML, it is indistinguishable from any other controller call.
 
 ### How `GroupCommand` Handles Undo/Redo
