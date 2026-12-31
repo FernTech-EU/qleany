@@ -4,9 +4,15 @@ This document covers breaking changes between manifest schema versions and how t
 
 ---
 
-## v2.1.0 to next
+## v2.2.0 to next
 
 **Qleany version**: unreleased
+
+---
+
+## v2.1.0 to v2.2.0
+
+**Qleany version**: 2.2.0
 
 The manifest schema goes to **v7**, for the new `transient` entity option. The
 change is additive, so an existing manifest needs no edit: `qleany` migrates a
